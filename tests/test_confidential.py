@@ -402,3 +402,28 @@ def test_sealed_connect_reports_google_cloud_refusals(hub, provider_files, tmp_p
             ("cloud_setup", reason)
     [p] = store.setup_problems()
     assert p["reason"] == "region_blocked" and not p["resolved"]
+
+
+def test_sealed_image_offers_models_the_same_packages_as_any_other_node():
+    """A model must find on a sealed node exactly what the sandbox image gives it: the
+    absci_polyreactivity ESM-2 reference failed there with predict_import_failed because the
+    sealed image had transformers 5.20 against torch 2.5.1 (transformers needs >= 2.6, so it
+    disabled its torch backend) and no rdkit, lightgbm or xgboost at all. Both locks are
+    generated from the same list (deploy/confidential/lock.sh), so they must agree."""
+    import re
+    from pathlib import Path as P
+    root = P(__file__).resolve().parents[1]
+
+    def pins(path) -> dict:
+        return dict(re.findall(r"^([A-Za-z0-9_.-]+)==(\S+?)\s*\\?$", path.read_text(), re.M))
+
+    sealed = pins(root / "deploy" / "confidential" / "requirements.lock")
+    sandbox = pins(root / "sandbox" / "requirements.lock")
+    assert sandbox and sealed
+    wanted = [ln.split("#")[0].split(">=")[0].split("==")[0].strip().lower()
+              for ln in (root / "sandbox" / "requirements.txt").read_text().splitlines()
+              if ln.split("#")[0].strip()]
+    missing = [p for p in wanted if p not in sealed]
+    assert not missing, f"the sealed image lacks {missing}; run deploy/confidential/lock.sh"
+    differs = {p: (sealed[p], sandbox[p]) for p in sandbox if p in sealed and sealed[p] != sandbox[p]}
+    assert not differs, f"sealed vs sandbox version differs: {differs}; run deploy/confidential/lock.sh"

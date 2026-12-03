@@ -1,0 +1,14 @@
+# The sealed node image's Python packages (deploy/confidential/Dockerfile).
+#
+# Everything a submitted model may import comes from the sandbox image's list, included
+# here rather than repeated: a model must find the same packages on a sealed node as on
+# any other, which is what the task prompts promise. tests/test_confidential.py checks the
+# two locks agree on those packages.
+-r ../../sandbox/requirements.txt
+
+# What the node itself needs, which a provider-run node gets from its own install:
+google-cloud-storage>=2.14    # the provider's bucket (sealed bundle, state, quotas)
+google-cloud-kms>=2.21        # unwrapping the bundle key the provider's KMS releases
+cryptography>=42              # AES-GCM for the sealed bundle
+requests>=2.31                # the attestation token exchange
+pyseccomp>=0.1.2              # the sandbox's seccomp filter

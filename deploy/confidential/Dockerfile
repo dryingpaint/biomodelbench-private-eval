@@ -12,12 +12,13 @@ RUN printf 'Types: deb\nURIs: http://snapshot.debian.org/archive/debian/%s\nSuit
  && apt-get -o Acquire::Check-Valid-Until=false update \
  && apt-get install -y --no-install-recommends bubblewrap procps libseccomp2 \
  && rm -rf /var/lib/apt/lists/*
-# What submitted models can import (the provider-run sandbox's set), plus what the
-# node needs to reach the provider's key and bucket. Every wheel is hash-checked.
-# PyTorch is its CUDA 12.1 build: Confidential Space's GPU driver is 535 (CUDA 12.2).
+# What submitted models can import (the sandbox image's set, at the same versions:
+# deploy/confidential/requirements.txt includes sandbox/requirements.txt and locks under
+# sandbox/requirements.lock), plus what the node needs to reach the provider's key and
+# bucket. Every wheel is hash-checked. PyTorch is the standard wheel, which carries its
+# own CUDA runtime; a GPU stage needs a Confidential Space driver new enough for it.
 COPY deploy/confidential/requirements.lock /tmp/requirements.lock
 RUN pip install --no-cache-dir --require-hashes --no-deps -r /tmp/requirements.lock \
-      --extra-index-url https://download.pytorch.org/whl/cu121 \
  && rm /tmp/requirements.lock
 COPY src/bmb_eval /opt/bmb/bmb_eval
 ENV PYTHONPATH=/opt/bmb PYTHONDONTWRITEBYTECODE=1 \

@@ -265,6 +265,8 @@ def test_pilot_never_adopts_or_deletes_unknown_vm(monkeypatch, response):
 @pytest.mark.parametrize(("stderr", "missing"), [
     (b"ERROR: (gcloud.kms.keyrings.describe) NOT_FOUND: Requested entity was not found.", True),
     (b"ERROR: (gcloud.storage.buckets.describe) HTTPError 404: Not Found", True),
+    (b"ERROR: (gcloud.storage.buckets.describe) example not found: 404.\n", True),
+    (b"ERROR: (gcloud.storage.buckets.describe) another-name not found: 404.", False),
     (b"ERROR: (gcloud.storage.buckets.describe) HTTPError 403: Forbidden for project team-404", False),
     (b"ERROR: connection timed out", False),
 ])

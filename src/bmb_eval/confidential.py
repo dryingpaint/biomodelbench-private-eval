@@ -221,7 +221,10 @@ def _exists(*args: str, project: str, strict: bool = False) -> bool:
         if r.returncode == 0:
             return True
         if not _just_enabled(r.stderr):
-            if strict and not re.search(rb"(?:\) NOT_FOUND:|\bHTTP(?:Error| status)?\s*[:=]?\s*404\b|"
+            bucket_missing = (args[:3] == ("storage", "buckets", "describe") and len(args) >= 4 and
+                              r.stderr.strip() == ("ERROR: (gcloud.storage.buckets.describe) " +
+                                                   args[3] + " not found: 404.").encode())
+            if strict and not bucket_missing and not re.search(rb"(?:\) NOT_FOUND:|\bHTTP(?:Error| status)?\s*[:=]?\s*404\b|"
                                         rb"\b404 (?:Not Found|Client Error)\b)", r.stderr, re.I):
                 raise GcloudError("Cannot verify whether the dedicated resource exists. "
                                   "Check permissions and retry; its name was not assumed free.")

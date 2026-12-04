@@ -754,7 +754,10 @@ class HubStore:
         if e is None or e[2] == "revoked" or (e[2] is not None and e[2] != node_id):
             raise KeyError("code unknown or already used by another machine")
         task = e[0]
-        if isolated and not self.setting("sealed_pilot:"+task):
+        pilot = self.setting("sealed_pilot:"+task)
+        if pilot and not isolated:
+            raise KeyError("This enrollment requires the isolated uploader; no connection was claimed")
+        if isolated and not pilot:
             raise KeyError("No pilot release for this task")
         if node_id:
             pinned = self.setting("sealed_isolation:"+node_id)
@@ -1951,6 +1954,8 @@ def main(argv=None) -> None:
             raise SystemExit("give the image by digest: registry/path@sha256:...")
         if args.stream_bundles != bool(args.for_task) or (args.pilot_project and not args.for_task):
             raise SystemExit("Streaming requires an explicit --for-task; global streaming rollout is disabled")
+        if args.for_task and not args.pilot_project:
+            raise SystemExit("Pilot requires a dedicated --pilot-project")
         if args.pilot_project and not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]",args.pilot_project):
             raise SystemExit("Invalid pilot compute project")
         if args.for_task and (not re.fullmatch(r"[A-Za-z0-9_-]{1,100}",args.for_task)

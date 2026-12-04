@@ -212,6 +212,55 @@ def test_pilot_cannot_use_default_compute(monkeypatch):
         assert "error" in result and not calls
 
 
+@pytest.mark.parametrize("response", [
+    {"status": "TERMINATED", "labels": {"bmb-role": "sealed-node"}},
+    {"error": {"code": 403}},
+    {"status": "RUNNING", "labels": {"bmb-pilot-node": "another-node"}},
+])
+def test_pilot_never_adopts_or_deletes_unknown_vm(monkeypatch, response):
+    from bmb_eval import sealed_launcher as launcher
+    calls = []
+    def call(method, url, *args):
+        calls.append(method)
+        return response
+    monkeypatch.setattr(launcher, "_project", lambda: "shared-hub")
+    monkeypatch.setattr(launcher, "_call", call)
+    result = launcher.launch("node_test", {}, {"pilot_task":"example","pilot_project":"dedicated"})
+    assert "error" in result and calls == ["GET"]
+
+
+@pytest.mark.parametrize(("stderr", "missing"), [
+    (b"ERROR: (gcloud.kms.keyrings.describe) NOT_FOUND: Requested entity was not found.", True),
+    (b"ERROR: (gcloud.storage.buckets.describe) HTTPError 404: Not Found", True),
+    (b"ERROR: (gcloud.storage.buckets.describe) HTTPError 403: Forbidden for project team-404", False),
+    (b"ERROR: connection timed out", False),
+])
+def test_pilot_resource_probe_never_guesses(monkeypatch, stderr, missing):
+    monkeypatch.setattr(c.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=1, stderr=stderr))
+    if missing:
+        assert not c._exists("storage", "buckets", "describe", "example", project="team", strict=True)
+    else:
+        with pytest.raises(c.GcloudError, match="Cannot verify"):
+            c._exists("storage", "buckets", "describe", "example", project="team", strict=True)
+
+
+def test_pilot_resource_created_by_someone_else_is_never_adopted(monkeypatch):
+    calls, owned = [], []
+    def gcloud(*args, **kwargs):
+        calls.append(args)
+        if args[:3] == ("storage", "buckets", "create"):
+            raise c.GcloudError("409: occupied")
+        return ""
+    monkeypatch.setattr(c, "_gcloud", gcloud)
+    monkeypatch.setattr(c, "_exists", lambda *a, **kw: True)
+    for _attempt in range(2):
+        with pytest.raises(c.GcloudError, match="409"):
+            c.setup_provider_cloud("test-project", "digest", "sa@test", True,
+                                   namespace="0123456789abcdef", created=owned, record_created=owned.append)
+    assert owned == ["ring", "key"]
+    assert not any("update" in cmd or "add-iam-policy-binding" in cmd for cmd in calls)
+
+
 def test_opt_in_provider_preflight_and_connect(hub, provider_files, tmp_path, monkeypatch):  # noqa: F811
     from test_node import _split_task
     from bmb_eval import cli
@@ -233,6 +282,7 @@ def test_opt_in_provider_preflight_and_connect(hub, provider_files, tmp_path, mo
     pool = "bmb-s-" + hashlib.sha256(("bmb-stream:" + code).encode()).hexdigest()[:16]
     calls = []
     monkeypatch.setattr(c, "check_gcloud", lambda _: None)
+    monkeypatch.setattr(c, "_enable_provider_apis", lambda _: None)
     monkeypatch.setattr(c, "_exists", lambda *a, **kw: True)
     monkeypatch.setattr(c, "setup_provider_cloud", lambda *a, **kw: calls.append("cloud"))
     args = [
@@ -377,12 +427,18 @@ def test_scoped_publish_does_not_mutate_other_enrollment(
     with pytest.raises(SystemExit, match="global streaming"):
         hubmod.main()
     monkeypatch.setattr(sys, "argv", argv + ["--for-task", "pilot"])
+    with pytest.raises(SystemExit, match="dedicated"):
+        hubmod.main()
+    monkeypatch.setattr(sys, "argv", argv + ["--for-task", "pilot", "--pilot-project", "bmb-test-only"])
     hubmod.main()
     api = HubAPI(url)
     assert api._req("GET", "/v1/confidential") == old
     assert api._req("GET", "/v1/confidential/provenance") == {"previous": True}
     pilot = api._req("GET", "/v1/confidential?task=pilot")
     assert pilot["bundle_format"] == 2 and pilot["pilot_task"] == "pilot"
+    with pytest.raises(HubError, match="requires the isolated uploader"):
+        api.activate(code, "old-client")
+    assert store.enrollment(code)[2] is None
     with pytest.raises(KeyError, match="repurposed"):
         store.activate(code, other_id, "shared", isolated=True)
     creds = api._req("POST", "/v1/enroll/" + code, {"name": "pilot", "isolated": True})

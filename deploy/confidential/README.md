@@ -44,7 +44,8 @@ bmb-hub status                                         # node status, launches
 ### Large provider cohorts
 
 The pilot is opt-in at both ends. After verifying the new image and its
-provenance, the operator uses `confidential-image --for-task TASK --stream-bundles`.
+provenance, the operator uses `confidential-image --for-task TASK --stream-bundles
+--pilot-project DEDICATED_PROJECT`. Once scoped, old clients cannot claim the enrollment.
 Global streaming publication is refused. The pilot's scoped
 `/v1/confidential?task=TASK` must advertise `"bundle_format": 2` and the matching
 task. The default configuration and provenance are not overwritten. Keep the

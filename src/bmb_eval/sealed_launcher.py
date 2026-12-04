@@ -110,7 +110,8 @@ def instance_body(name: str, zone: str, model: str, project: str, conf: dict, po
         "serviceAccounts": [{"email": conf["workload_sa"],
                              "scopes": ["https://www.googleapis.com/auth/cloud-platform"]}],
         "metadata": {"items": [{"key": k, "value": v} for k, v in meta.items()]},
-        "labels": {"bmb-role": "sealed-node"},
+        "labels": {"bmb-role": "sealed-node", **({"bmb-pilot-node": pointers["BMB_NODE_ID"]}
+                   if conf.get("pilot_task") else {})},
         **extra,
     }
 
@@ -130,6 +131,10 @@ def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
     errors = []
     for zone in dict.fromkeys(z for z, _ in PLACES):
         inst = _call("GET", f"{API}/projects/{project}/zones/{zone}/instances/{name}")
+        if conf.get("pilot_task") and inst.get("error", {}).get("code") != 404:
+            if (inst.get("labels", {}).get("bmb-pilot-node") != node_id or
+                    inst.get("status") not in (*LIVE, "TERMINATED", "STOPPED", "SUSPENDED")):
+                return {"error": "Could not confirm pilot VM ownership; nothing was replaced."}
         if inst.get("status") in LIVE:
             return {"state": "waiting", "zone": zone, "status": inst["status"]}
         if "error" not in inst:                            # a stopped copy: replace it
@@ -148,7 +153,16 @@ def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
         errors.append(f"{zone}/{model}: {msg}")
         # A failed create can leave a stopped instance that still holds GPU quota:
         # remove it before trying the next place.
-        _wait(_call("DELETE", f"{API}/projects/{project}/zones/{zone}/instances/{name}"))
+        instance_url = f"{API}/projects/{project}/zones/{zone}/instances/{name}"
+        if conf.get("pilot_task"):
+            existing = _call("GET", instance_url)
+            if existing.get("error", {}).get("code") != 404:
+                if (existing.get("labels", {}).get("bmb-pilot-node") != node_id
+                        or existing.get("status") not in ("TERMINATED","STOPPED","SUSPENDED")):
+                    return {"error": "Pilot VM name is occupied or its state could not be verified. Stopped."}
+                _wait(_call("DELETE", instance_url))
+        else:
+            _wait(_call("DELETE", instance_url))
         if not any(k in msg for k in ("QUOTA", "Quota", "STOCKOUT", "stockout", "unavailable",
                                       "does not have enough resources", "ZONE_RESOURCE_POOL_EXHAUSTED")):
             break                                         # not a capacity problem: don't spray zones
@@ -167,7 +181,8 @@ def remove_stopped(store, now: float | None = None, project: str | None = None) 
         rec = store.setting(f"sealed_launch:{nid}") or {}
         if not rec.get("zone") or rec.get("removed") or now - rec.get("at", 0) < COOLDOWN_S:
             continue
-        if store.setting("sealed_isolation:"+nid):
+        isolated = store.setting("sealed_isolation:"+nid)
+        if isolated:
             target = rec.get("pilot_project")
             if not target or target == _project():
                 continue
@@ -179,6 +194,9 @@ def remove_stopped(store, now: float | None = None, project: str | None = None) 
         if status in LIVE or (not status and inst.get("error", {}).get("code") != 404):
             continue                                   # running, or the API call failed: later
         if status:                                     # TERMINATED, STOPPED, SUSPENDED...
+            if isolated and (inst.get("labels", {}).get("bmb-pilot-node") != nid or
+                             status not in ("TERMINATED","STOPPED","SUSPENDED")):
+                continue
             _wait(_call("DELETE", url))
             n += 1
         store.set_setting(f"sealed_launch:{nid}", {**rec, "removed": now})

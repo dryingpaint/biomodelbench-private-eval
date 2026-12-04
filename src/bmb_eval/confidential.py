@@ -33,6 +33,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -214,13 +215,26 @@ def _just_enabled(stderr: bytes) -> bool:
                                      b"it is disabled"))
 
 
-def _exists(*args: str, project: str) -> bool:
+def _exists(*args: str, project: str, strict: bool = False) -> bool:
     for _ in range(18):
         r = subprocess.run(["gcloud", *args, "--quiet", "--project", project], capture_output=True)
-        if r.returncode == 0 or not _just_enabled(r.stderr):
-            return r.returncode == 0
+        if r.returncode == 0:
+            return True
+        if not _just_enabled(r.stderr):
+            if strict and not re.search(rb"(?:\) NOT_FOUND:|\bHTTP(?:Error| status)?\s*[:=]?\s*404\b|"
+                                        rb"\b404 (?:Not Found|Client Error)\b)", r.stderr, re.I):
+                raise GcloudError("Cannot verify whether the dedicated resource exists. "
+                                  "Check permissions and retry; its name was not assumed free.")
+            return False
         time.sleep(10)
+    if strict:
+        raise GcloudError("Cannot verify the dedicated resource while its API is unavailable.")
     return False
+
+
+def _enable_provider_apis(project):
+    _gcloud("services", "enable", "cloudkms.googleapis.com", "storage.googleapis.com",
+            "iam.googleapis.com", "sts.googleapis.com", project=project)
 
 
 def check_gcloud(project: str | None = None) -> None:
@@ -253,7 +267,8 @@ def check_gcloud(project: str | None = None) -> None:
 
 
 def setup_provider_cloud(project: str, digest: str, workload_sa: str, gpu_preview: bool,
-                         region: str = LOCATION, *, namespace: str | None = None) -> dict:
+                         region: str = LOCATION, *, namespace: str | None = None,
+                         created=(), record_created=None) -> dict:
     """Key, bucket and attestation rule in the provider's project (idempotent).
     Returns the non-secret pointers the node needs."""
     if namespace is not None and (len(namespace)!=16 or any(x not in "0123456789abcdef" for x in namespace)):
@@ -261,23 +276,31 @@ def setup_provider_cloud(project: str, digest: str, workload_sa: str, gpu_previe
     ring = "bmb" if namespace is None else "bmb-s-"+namespace
     pool_id = POOL_ID if namespace is None else ring
     # First: a new project has none of these on.
-    _gcloud("services", "enable", "cloudkms.googleapis.com", "storage.googleapis.com",
-            "iam.googleapis.com", "sts.googleapis.com", project=project)
+    _enable_provider_apis(project)
     bucket = f"gs://{project}-bmb-data" if namespace is None else f"gs://{project}-{ring}"
     key = f"projects/{project}/locations/{region}/keyRings/{ring}/cryptoKeys/data"
-    if not _exists("kms", "keyrings", "describe", ring, "--location", region, project=project):
-        _gcloud("kms", "keyrings", "create", ring, "--location", region, project=project)
-    if not _exists("kms", "keys", "describe", "data", "--keyring", ring, "--location", region,
-                   project=project):
-        _gcloud("kms", "keys", "create", "data", "--keyring", ring, "--location", region,
-                "--purpose", "encryption", project=project)
-    if not _exists("storage", "buckets", "describe", bucket, project=project):
-        _gcloud("storage", "buckets", "create", bucket, "--location", region,
-                "--uniform-bucket-level-access", "--public-access-prevention", project=project)
-    if not _exists("iam", "workload-identity-pools", "describe", pool_id, "--location", "global",
-                   project=project):
-        _gcloud("iam", "workload-identity-pools", "create", pool_id, "--location", "global",
-                "--display-name", "BioModelBench evaluation", project=project)
+    def ensure(name, group, resource, shared=(), options=()):
+        describe = (*group, "describe", resource, *shared)
+        if namespace is None:
+            if _exists(*describe, project=project):
+                return
+        elif name in created:
+            if not _exists(*describe, project=project, strict=True):
+                raise GcloudError("A previously created pilot resource is missing. Stopped.")
+            return
+        # For a pilot, only successful, exclusive creates are ours. A resource
+        # appearing between the first lookup and now must never be adopted.
+        _gcloud(*group, "create", resource, *shared, *options, project=project)
+        if namespace is not None and record_created is not None:
+            record_created(name)
+
+    ensure("ring", ("kms","keyrings"), ring, ("--location",region))
+    ensure("key", ("kms","keys"), "data", ("--keyring",ring,"--location",region),
+           ("--purpose","encryption"))
+    ensure("bucket", ("storage","buckets"), bucket, options=("--location",region,
+           "--uniform-bucket-level-access","--public-access-prevention"))
+    ensure("pool", ("iam","workload-identity-pools"), pool_id, ("--location","global"),
+           ("--display-name","BioModelBench evaluation"))
     # The pool's name carries the project number ("projects/<number>/locations/..."), so
     # `projects describe` (another API and another role) isn't needed.
     pool = _gcloud("iam", "workload-identity-pools", "describe", pool_id, "--location", "global",
@@ -293,7 +316,8 @@ def setup_provider_cloud(project: str, digest: str, workload_sa: str, gpu_previe
     member = f"principalSet://iam.googleapis.com/{pool}/*"
     verb = ("update-oidc" if _exists("iam", "workload-identity-pools", "providers", "describe",
                                      PROVIDER_ID, "--location", "global",
-                                     "--workload-identity-pool", pool_id, project=project)
+                                     "--workload-identity-pool", pool_id, project=project,
+                                     strict=namespace is not None)
             else "create-oidc")
     try:
         _gcloud("iam", "workload-identity-pools", "providers", verb, PROVIDER_ID,
@@ -498,15 +522,22 @@ def _connect_with_scratch(args, steps, scratch) -> None:
         if saved and saved != reservation:
             raise SystemExit("This pilot's resource namespace belongs to a different project or region. Stopped.")
         if not saved:
-            if (_exists("storage","buckets","describe",f"gs://{project}-{ring}",project=project)
-                    or _exists("kms","keyrings","describe",ring,"--location",region,project=project)
-                    or _exists("iam","workload-identity-pools","describe",ring,"--location","global",project=project)):
+            _enable_provider_apis(project)
+            if (_exists("storage","buckets","describe",f"gs://{project}-{ring}",project=project,strict=True)
+                    or _exists("kms","keyrings","describe",ring,"--location",region,project=project,strict=True)
+                    or _exists("iam","workload-identity-pools","describe",ring,"--location","global",project=project,strict=True)):
                 raise SystemExit("Dedicated names were already in use. No resources were adopted or changed. "
                                  "Retry from the original pilot installation, or contact the operator.")
             state.setdefault("stream_resources",{})[task]=reservation
             state_path.write_text(json.dumps(state,indent=2))
             os.chmod(state_path,0o600)
-        extra={"namespace":namespace}
+        created = state.setdefault("stream_created",{}).setdefault(task,[])
+        def record_created(name):
+            created.append(name)
+            with tempfile.NamedTemporaryFile(mode="w", dir=home, delete=False) as f:
+                json.dump(state, f)
+            os.replace(f.name, state_path)
+        extra={"namespace":namespace, "created":created, "record_created":record_created}
     steps.at("activate")
     try:
         client = HubAPI(hub_url, state.get("secret"))

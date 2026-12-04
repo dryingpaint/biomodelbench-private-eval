@@ -120,6 +120,11 @@ def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
     """(Re)create a sealed node's VM wherever there's capacity, trying PLACES from
     `start_at`. Returns {zone, model, place} or {error}, or {state: "waiting"} if
     a VM (or a Flex-start request still waiting for capacity) already exists."""
+    if conf.get("pilot_task"):
+        assigned = conf.get("pilot_project")
+        if not assigned or assigned == _project() or (project and project != assigned):
+            return {"error": "Dedicated pilot compute is not configured; shared GPU capacity was not used."}
+        project = assigned
     project = project or _project()
     name = instance_name(node_id)
     errors = []
@@ -162,8 +167,13 @@ def remove_stopped(store, now: float | None = None, project: str | None = None) 
         rec = store.setting(f"sealed_launch:{nid}") or {}
         if not rec.get("zone") or rec.get("removed") or now - rec.get("at", 0) < COOLDOWN_S:
             continue
-        project = project or _project()
-        url = f"{API}/projects/{project}/zones/{rec['zone']}/instances/{instance_name(nid)}"
+        if store.setting("sealed_isolation:"+nid):
+            target = rec.get("pilot_project")
+            if not target or target == _project():
+                continue
+        else:
+            target = project or _project()
+        url = f"{API}/projects/{target}/zones/{rec['zone']}/instances/{instance_name(nid)}"
         inst = _call("GET", url)
         status = inst.get("status")
         if status in LIVE or (not status and inst.get("error", {}).get("code") != 404):
@@ -243,6 +253,7 @@ def loop(store, every_s: int = 60) -> threading.Thread:
                         continue
                     res = launch(nid, ptr, selected, start_at=start)
                     store.set_setting(f"sealed_launch:{nid}", {"at": time.time(), **res,
+                                                               "pilot_project": selected.get("pilot_project"),
                                                                "digest": selected["digest"]})
             except Exception as e:              # never take the hub down
                 store.set_setting("sealed_launch:last_error", {"at": time.time(), "error": repr(e)[:300]})

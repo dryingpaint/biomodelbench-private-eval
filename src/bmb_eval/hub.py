@@ -1791,6 +1791,7 @@ def main(argv=None) -> None:
     p.add_argument("--stream-bundles", action="store_true",
                    help="advertise the authenticated streaming reader (only after image verification)")
     p.add_argument("--for-task", help="publish only to this isolated task; never changes the default image")
+    p.add_argument("--pilot-project", help="separate GCP compute project for this task; no shared-quota fallback")
 
     p = sub.add_parser("confidential-launch", help="start a sealed node's VM now (normally automatic)")
     p.add_argument("node_id")
@@ -1947,8 +1948,10 @@ def main(argv=None) -> None:
     elif args.cmd == "confidential-image":
         if "@sha256:" not in args.image:
             raise SystemExit("give the image by digest: registry/path@sha256:...")
-        if args.stream_bundles != bool(args.for_task):
+        if args.stream_bundles != bool(args.for_task) or (args.pilot_project and not args.for_task):
             raise SystemExit("Streaming requires an explicit --for-task; global streaming rollout is disabled")
+        if args.pilot_project and not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]",args.pilot_project):
+            raise SystemExit("Invalid pilot compute project")
         if args.for_task and (not re.fullmatch(r"[A-Za-z0-9_-]{1,100}",args.for_task)
                               or not store.code_for(args.for_task) or not (args.source and args.provenance)):
             raise SystemExit("Pilot requires an enrolled task, source and provenance")
@@ -1957,7 +1960,7 @@ def main(argv=None) -> None:
             "image": args.image, "digest": args.image.split("@", 1)[1],
             "workload_sa": args.workload_sa, "hardware": args.hardware,
             "gpu_preview": args.gpu_preview, "source": args.source,
-            **({"bundle_format": 2,"pilot_task":args.for_task} if args.stream_bundles else {})}
+            **({"bundle_format": 2,"pilot_task":args.for_task,"pilot_project":args.pilot_project} if args.stream_bundles else {})}
         if args.for_task:
             for (nid,) in store.q("SELECT node_id FROM node_tasks WHERE task=?", (args.for_task,)):
                 isolation = store.setting("sealed_isolation:"+nid)
@@ -1979,8 +1982,10 @@ def main(argv=None) -> None:
         if not row or not row[0]:
             raise SystemExit(f"node {args.node_id} has no sealed data")
         pointers = json.loads(row[0])
-        res = launch(args.node_id, pointers, approved_image(store, pointers, args.node_id))
-        store.set_setting(f"sealed_launch:{args.node_id}", {"at": time.time(), **res})
+        selected = approved_image(store, pointers, args.node_id)
+        res = launch(args.node_id, pointers, selected)
+        store.set_setting(f"sealed_launch:{args.node_id}", {"at": time.time(), **res,
+                          **({"pilot_project":selected.get("pilot_project")} if selected.get("pilot_task") else {})})
         print(json.dumps(res, indent=2))
     elif args.cmd == "confidential-env":
         row = store.q("SELECT confidential FROM nodes WHERE id=?", (args.node_id,), one=True)

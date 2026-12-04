@@ -59,6 +59,11 @@ from all legacy resources even within the same project. The dedicated bucket
 retains prior object generations. Never point this rollout at an existing
 provider bucket, rebind another provider's IAM, or move old data.
 
+To run pilot jobs also specify an operator-approved, **separate**
+`--pilot-project` with its own H100 quota, networking and workload service
+account. Neither manual nor automatic pilot launches fall back to the default
+hub project's GPU. Without dedicated compute the pilot cannot run evaluations.
+
 The streamed wire format uses libsodium secretstream (XChaCha20-Poly1305)
 with 4 MiB records, the task as associated data and a required authenticated
 final record. One GCS object contains the KMS-wrapped data key and ciphertext;

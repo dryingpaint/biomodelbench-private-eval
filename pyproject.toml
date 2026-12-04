@@ -21,8 +21,8 @@ modal = ["modal>=1.6"]   # a node whose sandboxes run on Modal (sandbox.backend:
 seal = [
     "cryptography>=42; sys_platform != 'darwin' or platform_machine != 'x86_64'",
     "cryptography>=42,<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
-    "pynacl>=1.6,<2",
 ]
+stream = ["pynacl>=1.6,<2"]  # opt-in client only; unchanged dependencies for ordinary uploads
 
 [project.scripts]
 bmb-eval = "bmb_eval.cli:main"

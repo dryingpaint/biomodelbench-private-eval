@@ -199,6 +199,19 @@ def test_only_isolated_node_uses_pilot_image():
         approved_image(store, {"digest": "old"}, "pilot")
 
 
+def test_pilot_cannot_use_default_compute(monkeypatch):
+    from bmb_eval import sealed_launcher as launcher
+
+    monkeypatch.setattr(launcher, "_project", lambda: "shared-hub")
+    calls = []
+    monkeypatch.setattr(launcher, "_call", lambda *args: calls.append(args))
+    for project in (None, "shared-hub"):
+        result = launcher.launch(
+            "node_test", {}, {"pilot_task": "synthetic", "pilot_project": project}
+        )
+        assert "error" in result and not calls
+
+
 def test_opt_in_provider_preflight_and_connect(hub, provider_files, tmp_path, monkeypatch):  # noqa: F811
     from test_node import _split_task
     from bmb_eval import cli
@@ -312,7 +325,10 @@ def test_pilot_cloud_setup_never_addresses_legacy_resources(monkeypatch):
 
 
 def test_scoped_publish_does_not_mutate_other_enrollment(
-    hub, provider_files, tmp_path, monkeypatch  # noqa: F811
+    hub,
+    provider_files,
+    tmp_path,
+    monkeypatch,  # noqa: F811
 ):  # noqa: F811
     import json
     import sys

@@ -253,6 +253,8 @@ modal = [
 seal = [
     { name = "cryptography", version = "48.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'" },
     { name = "cryptography", version = "50.0.2", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform != 'darwin'" },
+]
+stream = [
     { name = "pynacl" },
 ]
 
@@ -266,13 +268,13 @@ requires-dist = [
     { name = "numpy", specifier = ">=1.26" },
     { name = "pandas", specifier = ">=2" },
     { name = "pyarrow", specifier = ">=14" },
-    { name = "pynacl", marker = "extra == 'seal'", specifier = ">=1.6,<2" },
+    { name = "pynacl", marker = "extra == 'stream'", specifier = ">=1.6,<2" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3" },
     { name = "pyyaml", specifier = ">=6" },
     { name = "scipy", specifier = ">=1.11" },
 ]
-provides-extras = ["dev", "hub", "modal", "seal"]
+provides-extras = ["dev", "hub", "modal", "seal", "stream"]
 
 [[package]]
 name = "cbor2"

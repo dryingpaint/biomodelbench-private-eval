@@ -402,6 +402,9 @@ def _connect_with_scratch(args, steps, scratch) -> None:
         raise SystemExit(f"Couldn't use that connect link: {e}")
     if isolated and (conf.get("bundle_format") != 2 or conf.get("pilot_task") != pkg["task"]):
         raise SystemExit("The certified streaming image isn't available. Nothing was uploaded.")
+    expected_image = getattr(args, "expect_image_digest", None)
+    if expected_image and conf.get("digest") != expected_image:
+        raise SystemExit("The image changed after provenance verification. Nothing was uploaded; retry verification.")
     if isolated and set(state.get("tasks",{})) - {pkg["task"]}:
         raise SystemExit("This installation serves other tasks. Use a separate BMB_DIR for this enrollment.")
     expected = getattr(args, "expect_contract_sha256", None)
@@ -888,6 +891,7 @@ def add_parsers(sub) -> None:
     p.add_argument("--project", help="your Google Cloud project id (remembered)")
     p.add_argument("--require-streaming", action="store_true", help="refuse the older single-call upload")
     p.add_argument("--expect-contract-sha256", help="refuse an unexpected task revision before preparing data")
+    p.add_argument("--expect-image-digest", help="require the verified worker image digest before any approval")
     p.add_argument("--region", help=f"where your key and encrypted data are kept (default "
                                     f"{LOCATION}; remembered)")
     p.add_argument("--dir", default=os.environ.get("BMB_CONFIDENTIAL_DIR", "~/bmb-confidential"))

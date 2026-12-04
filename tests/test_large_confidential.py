@@ -249,6 +249,10 @@ def test_opt_in_provider_preflight_and_connect(hub, provider_files, tmp_path, mo
         "--expect-contract-sha256",
         hashlib.sha256((task / "contract.yaml").read_bytes()).hexdigest(),
     ]
+    with pytest.raises(SystemExit, match="image changed"):
+        cli.main(args + ["--expect-image-digest", "sha256:" + "b" * 64])
+    assert calls == [] and store.enrollment(code)[2] is None
+    args += ["--expect-image-digest", digest]
     with pytest.raises(SystemExit, match="already in use"):
         cli.main(args)
     assert calls == [] and store.enrollment(code)[2] is None

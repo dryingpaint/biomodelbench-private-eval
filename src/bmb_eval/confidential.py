@@ -253,40 +253,51 @@ def check_gcloud(project: str | None = None) -> None:
 
 
 def setup_provider_cloud(project: str, digest: str, workload_sa: str, gpu_preview: bool,
-                         region: str = LOCATION) -> dict:
+                         region: str = LOCATION, *, namespace: str | None = None) -> dict:
     """Key, bucket and attestation rule in the provider's project (idempotent).
     Returns the non-secret pointers the node needs."""
+    if namespace is not None and (len(namespace)!=16 or any(x not in "0123456789abcdef" for x in namespace)):
+        raise ValueError("invalid dedicated resource namespace")
+    ring = "bmb" if namespace is None else "bmb-s-"+namespace
+    pool_id = POOL_ID if namespace is None else ring
     # First: a new project has none of these on.
     _gcloud("services", "enable", "cloudkms.googleapis.com", "storage.googleapis.com",
             "iam.googleapis.com", "sts.googleapis.com", project=project)
-    bucket = f"gs://{project}-bmb-data"
-    key = f"projects/{project}/locations/{region}/keyRings/bmb/cryptoKeys/data"
-    if not _exists("kms", "keyrings", "describe", "bmb", "--location", region, project=project):
-        _gcloud("kms", "keyrings", "create", "bmb", "--location", region, project=project)
-    if not _exists("kms", "keys", "describe", "data", "--keyring", "bmb", "--location", region,
+    bucket = f"gs://{project}-bmb-data" if namespace is None else f"gs://{project}-{ring}"
+    key = f"projects/{project}/locations/{region}/keyRings/{ring}/cryptoKeys/data"
+    if not _exists("kms", "keyrings", "describe", ring, "--location", region, project=project):
+        _gcloud("kms", "keyrings", "create", ring, "--location", region, project=project)
+    if not _exists("kms", "keys", "describe", "data", "--keyring", ring, "--location", region,
                    project=project):
-        _gcloud("kms", "keys", "create", "data", "--keyring", "bmb", "--location", region,
+        _gcloud("kms", "keys", "create", "data", "--keyring", ring, "--location", region,
                 "--purpose", "encryption", project=project)
     if not _exists("storage", "buckets", "describe", bucket, project=project):
         _gcloud("storage", "buckets", "create", bucket, "--location", region,
                 "--uniform-bucket-level-access", "--public-access-prevention", project=project)
-    if not _exists("iam", "workload-identity-pools", "describe", POOL_ID, "--location", "global",
+    if not _exists("iam", "workload-identity-pools", "describe", pool_id, "--location", "global",
                    project=project):
-        _gcloud("iam", "workload-identity-pools", "create", POOL_ID, "--location", "global",
+        _gcloud("iam", "workload-identity-pools", "create", pool_id, "--location", "global",
                 "--display-name", "BioModelBench evaluation", project=project)
     # The pool's name carries the project number ("projects/<number>/locations/..."), so
     # `projects describe` (another API and another role) isn't needed.
-    pool = _gcloud("iam", "workload-identity-pools", "describe", POOL_ID, "--location", "global",
+    pool = _gcloud("iam", "workload-identity-pools", "describe", pool_id, "--location", "global",
                    "--format=value(name)", project=project)
     num = pool.split("/")[1]
+    if namespace is not None:
+        # GCS names are global. Do not change even a same-named bucket outside
+        # this project. Retain previous object generations within this pilot.
+        owner = _gcloud("storage","buckets","describe",bucket,"--raw","--format=value(projectNumber)",project=project)
+        if not num.isdigit() or owner.strip()!=num:
+            raise GcloudError("Dedicated pilot bucket ownership did not match; no bucket settings changed.")
+        _gcloud("storage","buckets","update",bucket,"--versioning",project=project)
     member = f"principalSet://iam.googleapis.com/{pool}/*"
     verb = ("update-oidc" if _exists("iam", "workload-identity-pools", "providers", "describe",
                                      PROVIDER_ID, "--location", "global",
-                                     "--workload-identity-pool", POOL_ID, project=project)
+                                     "--workload-identity-pool", pool_id, project=project)
             else "create-oidc")
     try:
         _gcloud("iam", "workload-identity-pools", "providers", verb, PROVIDER_ID,
-                "--location", "global", "--workload-identity-pool", POOL_ID,
+                "--location", "global", "--workload-identity-pool", pool_id,
                 "--issuer-uri", "https://confidentialcomputing.googleapis.com/",
                 "--allowed-audiences", "https://sts.googleapis.com",
                 "--attribute-mapping", "google.subject=assertion.sub",
@@ -303,12 +314,12 @@ def setup_provider_cloud(project: str, digest: str, workload_sa: str, gpu_previe
                 f"Confidential Space) for project {project}, then run the same command again.") from None
         raise
     # Decrypt the bundle; encrypt + decrypt the node's own state (quotas, final counts).
-    _gcloud("kms", "keys", "add-iam-policy-binding", "data", "--keyring", "bmb",
+    _gcloud("kms", "keys", "add-iam-policy-binding", "data", "--keyring", ring,
             "--location", region, "--member", member,
             "--role", "roles/cloudkms.cryptoKeyEncrypterDecrypter", project=project)
     _gcloud("storage", "buckets", "add-iam-policy-binding", bucket, "--member", member,
             "--role", "roles/storage.objectAdmin", project=project)
-    return {"PROVIDER_PROJECT_NUMBER": num, "POOL": POOL_ID, "PROVIDER_ID": PROVIDER_ID,
+    return {"PROVIDER_PROJECT_NUMBER": num, "POOL": pool_id, "PROVIDER_ID": PROVIDER_ID,
             "KEY": key, "BUCKET": bucket}
 
 
@@ -381,13 +392,18 @@ def _connect_with_scratch(args, steps, scratch) -> None:
 
     steps.at("fetch_task")
     api = HubAPI(hub_url, state.get("secret"))
+    isolated = getattr(args, "require_streaming", False)
     try:
         pkg = api.enrollment(code)
-        conf = api._req("GET", "/v1/confidential")
+        from urllib.parse import quote
+        query = "?task=" + quote(pkg["task"],safe="") if isolated else ""
+        conf = api._req("GET", "/v1/confidential" + query)
     except HubError as e:
         raise SystemExit(f"Couldn't use that connect link: {e}")
-    if getattr(args, "require_streaming", False) and conf.get("bundle_format") != 2:
+    if isolated and (conf.get("bundle_format") != 2 or conf.get("pilot_task") != pkg["task"]):
         raise SystemExit("The certified streaming image isn't available. Nothing was uploaded.")
+    if isolated and set(state.get("tasks",{})) - {pkg["task"]}:
+        raise SystemExit("This installation serves other tasks. Use a separate BMB_DIR for this enrollment.")
     expected = getattr(args, "expect_contract_sha256", None)
     if expected and hashlib.sha256(pkg["files"]["contract.yaml"].encode()).hexdigest() != expected:
         raise SystemExit("The task revision changed. Nothing was uploaded; contact the operator.")
@@ -411,7 +427,7 @@ def _connect_with_scratch(args, steps, scratch) -> None:
                            "on this computer", progress.transfer_estimate(data_bytes, mb_per_s=25))
         from . import large_prepare
         source = _user_path(args.data)
-        if conf.get("bundle_format") == 2 and large_prepare.supported(contract, source):
+        if isolated and large_prepare.supported(contract, source):
             data_dir.parent.mkdir(parents=True, exist_ok=True)
             data_dir = Path(scratch.enter_context(tempfile.TemporaryDirectory(dir=data_dir.parent)))
             inputs_dir, test_dir, n_val, n_test = large_prepare.prepare_split(contract, source, data_dir)
@@ -426,7 +442,7 @@ def _connect_with_scratch(args, steps, scratch) -> None:
                                   if (data_dir / "answers_files").exists() else None, test_dir)
             if problems := data_problems(binding):
                 raise DataError(problems)
-        if conf.get("bundle_format") == 2:
+        if isolated:
             # A vector needs one float64 per label in canonical predictions,
             # irrespective of how small the predictions parquet compresses.
             vector_bytes = sum(8*f.length for f in contract.outputs if f.type=="vector")
@@ -465,14 +481,36 @@ def _connect_with_scratch(args, steps, scratch) -> None:
     if conf.get("source"):
         repo, _, commit = conf["source"].rpartition("@")
         print(f"                       built by Google Cloud Build from {repo}/tree/{commit}\n"
-              f"                       (check it: curl -fsSL {hub_url}/verify-image.sh | sh)")
+              f"                       (check it: curl -fsSL {hub_url}/verify-image.sh{query} | sh)")
     print()
     if not args.yes and _ask("Approve, encrypt and upload? [y/N] ") not in ("y", "yes"):
         raise SystemExit("Nothing was uploaded or shared. Run the same command again whenever you're ready.")
 
+    extra = {}
+    if isolated:
+        namespace = hashlib.sha256(("bmb-stream:"+code).encode()).hexdigest()[:16]
+        ring = "bmb-s-"+namespace
+        reservation = {"namespace":namespace, "project":project, "region":region}
+        saved = state.get("stream_resources",{}).get(task)
+        if saved and saved != reservation:
+            raise SystemExit("This pilot's resource namespace belongs to a different project or region. Stopped.")
+        if not saved:
+            if (_exists("storage","buckets","describe",f"gs://{project}-{ring}",project=project)
+                    or _exists("kms","keyrings","describe",ring,"--location",region,project=project)
+                    or _exists("iam","workload-identity-pools","describe",ring,"--location","global",project=project)):
+                raise SystemExit("Dedicated names were already in use. No resources were adopted or changed. "
+                                 "Retry from the original pilot installation, or contact the operator.")
+            state.setdefault("stream_resources",{})[task]=reservation
+            state_path.write_text(json.dumps(state,indent=2))
+            os.chmod(state_path,0o600)
+        extra={"namespace":namespace}
     steps.at("activate")
     try:
-        creds = HubAPI(hub_url, state.get("secret")).activate(code, f"sealed-{project}")
+        client = HubAPI(hub_url, state.get("secret"))
+        if isolated:
+            creds = client._req("POST",f"/v1/enroll/{code}",{"name":f"sealed-{project}","isolated":True})
+        else:
+            creds = client.activate(code, f"sealed-{project}")
     except HubError as e:
         raise SystemExit(f"Couldn't finish connecting: {e}")
     state.update(hub=hub_url, project=project, node_id=creds["node_id"])
@@ -488,7 +526,7 @@ def _connect_with_scratch(args, steps, scratch) -> None:
                        "1-2 minutes the first time, seconds after")
     try:
         ptr = setup_provider_cloud(project, conf["digest"], conf["workload_sa"],
-                                   bool(conf.get("gpu_preview")), region)
+                                   bool(conf.get("gpu_preview")), region, **extra)
     except GcloudError as e:
         if "constraints/gcp.resourceLocations" in str(e):
             steps.reason = "region_blocked"
@@ -501,7 +539,7 @@ def _connect_with_scratch(args, steps, scratch) -> None:
     node = {"hub": hub_url, "node_id": state["node_id"], "secret": state["secret"], "task": task,
             "package_version": int(pkg.get("version", 1))}
     steps.at("upload")
-    if conf.get("bundle_format") == 2:
+    if isolated:
         t0 = progress.step("Encrypting the cohort in chunks, then uploading to your bucket")
         upload_stream(project, ptr["KEY"], ptr["BUCKET"], task_dir, data_dir, node, pkg["files"])
     else:
@@ -519,7 +557,7 @@ def _connect_with_scratch(args, steps, scratch) -> None:
     print(f"\n✓ Connected. Task '{task}' is sealed in {ptr['BUCKET']} and goes live on "
           "BioModelBench's sealed machine.")
     print("  Nothing runs on your side. To stop everything at any time, disable your key:\n"
-          f"    gcloud kms keys versions disable 1 --key data --keyring bmb --location {region} "
+          f"    gcloud kms keys versions disable 1 --key data --keyring {ptr['KEY'].split('/')[-3] if '/' in ptr['KEY'] else 'bmb'} --location {region} "
           f"--project {project}")
 
 

@@ -746,7 +746,7 @@ class HubStore:
             "SELECT e.task, MAX(e.version) FROM enrollments e JOIN node_tasks n ON n.task = e.task "
             "WHERE n.node_id=? AND e.used_by=? GROUP BY e.task", (node_id, node_id))}
 
-    def activate(self, code: str, node_id: str | None, name: str) -> dict:
+    def activate(self, code: str, node_id: str | None, name: str, *, isolated: bool = False) -> dict:
         """Bind the code's task to a node, creating the node if needed."""
         e = self.enrollment(code)
         # Reusable by the node it's bound to (re-runs, updates); any other
@@ -754,6 +754,15 @@ class HubStore:
         if e is None or e[2] == "revoked" or (e[2] is not None and e[2] != node_id):
             raise KeyError("code unknown or already used by another machine")
         task = e[0]
+        if isolated and not self.setting("sealed_pilot:"+task):
+            raise KeyError("No pilot release for this task")
+        if node_id:
+            pinned = self.setting("sealed_isolation:"+node_id)
+            if pinned and (not isolated or pinned["task"]!=task):
+                raise KeyError("This node is dedicated to an isolated enrollment")
+            served = {x[0] for x in self.q("SELECT task FROM node_tasks WHERE node_id=?", (node_id,))}
+            if isolated and (served-{task} or (not pinned and served)):
+                raise KeyError("Existing node cannot be repurposed; use a dedicated enrollment")
         owners = {r[0] for r in self.q("SELECT node_id FROM node_tasks WHERE task=?", (task,))}
         extra = self.q("SELECT extra FROM enrollments WHERE code=?", (code,), one=True)[0]
         out = {"task": task}
@@ -768,6 +777,8 @@ class HubStore:
         if owners and node_id not in owners and not extra:
             raise KeyError("task is already served by another node")
         self.q("INSERT OR REPLACE INTO node_tasks VALUES (?,?,NULL)", (task, node_id))
+        if isolated:
+            self.set_setting("sealed_isolation:"+node_id,{"task":task,"namespace":_h("bmb-stream:"+code)[:16]})
         # Each activation (a provider re-running their command) restarts the stall clock
         # and re-arms the stall alert, so a second stalled attempt is reported too.
         self.q("UPDATE enrollments SET used_by=?, activated=? WHERE code=?", (node_id, time.time(), code))
@@ -1261,15 +1272,18 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 body = confidential_sh.read_text().replace("__BMB_HUB__", public_url).encode()
                 return self._send(200, body=body, ctype="text/x-shellscript")
             if p == "/v1/confidential/provenance":
-                prov = store.setting("confidential_provenance")
+                prov = store.setting("sealed_pilot_provenance:"+qs["task"] if "task" in qs else "confidential_provenance")
                 return self._send(200, prov) if prov else self._err(404, "not_found", "No provenance.")
             if p == "/verify-image.sh" and verify_sh.is_file():
-                body = verify_sh.read_text().replace(
+                scope = qs.get("task","")
+                if scope and not re.fullmatch(r"[A-Za-z0-9_-]{1,100}",scope):
+                    return self._err(400,"invalid","Invalid task identifier.")
+                body = verify_sh.read_text().replace("__PILOT_QUERY__", "?task="+scope if scope else "").replace(
                     '${BMB_HUB:-https://eval.biomodelbench.org}', f"${{BMB_HUB:-{public_url}}}").encode()
                 return self._send(200, body=body, ctype="text/x-shellscript")
             if p == "/v1/confidential":
                 # The sealed-node image providers approve (public: its digest is the point).
-                conf = store.setting("confidential")
+                conf = store.setting("sealed_pilot:"+qs["task"] if "task" in qs else "confidential")
                 return self._send(200, conf) if conf else self._err(
                     404, "not_found", "Confidential mode isn't set up on this hub.")
             if p.startswith("/dl/") and (m := DOWNLOAD_RE.fullmatch(urllib.parse.unquote(p))):
@@ -1390,7 +1404,8 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 try:
                     body = self._json_body()
                     node_id = store.node(self._bearer()) if self._bearer() else None
-                    out = store.activate(m.group(1), node_id, str(body.get("name", ""))[:64])
+                    out = store.activate(m.group(1), node_id, str(body.get("name", ""))[:64],
+                                         isolated=body.get("isolated") is True)
                 except (KeyError, ValueError) as e:
                     return self._err(409, "code_invalid", str(e).strip("'\""))
                 print(f"[bmb-hub] code {m.group(1)} activated for task {out['task']} by node "
@@ -1611,6 +1626,15 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 keys = ("PROVIDER_PROJECT_NUMBER", "POOL", "PROVIDER_ID", "KEY", "BUCKET", "digest")
                 if not all(isinstance(body.get(k), str) and len(body[k]) < 256 for k in keys):
                     return self._err(400, "invalid", "Missing pointers.")
+                isolation=store.setting("sealed_isolation:"+node)
+                if isolation:
+                    pilot=store.setting("sealed_pilot:"+isolation["task"])
+                    ring="bmb-s-"+isolation["namespace"]
+                    pkey=body["KEY"].split("/")
+                    if (not pilot or body["digest"]!=pilot["digest"] or len(pkey)!=8 or pkey[0]!="projects" or
+                            pkey[4:]!=["keyRings",ring,"cryptoKeys","data"] or body["POOL"]!=ring or
+                            body["BUCKET"]!="gs://"+pkey[1]+"-"+ring):
+                        return self._err(400,"invalid","Pilot pointers must use the dedicated resources.")
                 store.q("UPDATE nodes SET confidential=? WHERE id=?",
                         (json.dumps({k: body[k] for k in keys}), node))
                 return self._send(200, {"ok": True})
@@ -1766,6 +1790,7 @@ def main(argv=None) -> None:
     p.add_argument("--provenance", help="Cloud Build SLSA provenance JSON for the image")
     p.add_argument("--stream-bundles", action="store_true",
                    help="advertise the authenticated streaming reader (only after image verification)")
+    p.add_argument("--for-task", help="publish only to this isolated task; never changes the default image")
 
     p = sub.add_parser("confidential-launch", help="start a sealed node's VM now (normally automatic)")
     p.add_argument("node_id")
@@ -1922,28 +1947,39 @@ def main(argv=None) -> None:
     elif args.cmd == "confidential-image":
         if "@sha256:" not in args.image:
             raise SystemExit("give the image by digest: registry/path@sha256:...")
-        if args.stream_bundles and not (args.source and args.provenance):
-            raise SystemExit("stream-capable images must publish source and provenance")
+        if args.stream_bundles != bool(args.for_task):
+            raise SystemExit("Streaming requires an explicit --for-task; global streaming rollout is disabled")
+        if args.for_task and (not re.fullmatch(r"[A-Za-z0-9_-]{1,100}",args.for_task)
+                              or not store.code_for(args.for_task) or not (args.source and args.provenance)):
+            raise SystemExit("Pilot requires an enrolled task, source and provenance")
         provenance = json.loads(Path(args.provenance).read_text()) if args.provenance else None
-        previous = store.setting("confidential")
-        if previous:
-            store.set_setting("approved_sealed_image:" + previous["digest"], previous)
-        store.set_setting("confidential", {
+        conf = {
             "image": args.image, "digest": args.image.split("@", 1)[1],
             "workload_sa": args.workload_sa, "hardware": args.hardware,
             "gpu_preview": args.gpu_preview, "source": args.source,
-            **({"bundle_format": 2} if args.stream_bundles else {})})
+            **({"bundle_format": 2,"pilot_task":args.for_task} if args.stream_bundles else {})}
+        if args.for_task:
+            for (nid,) in store.q("SELECT node_id FROM node_tasks WHERE task=?", (args.for_task,)):
+                isolation = store.setting("sealed_isolation:"+nid)
+                if not isolation or isolation.get("task")!=args.for_task:
+                    raise SystemExit("Task already has a non-pilot provider. Its binding and data must not be repurposed.")
+            store.set_setting("sealed_pilot_provenance:"+args.for_task,provenance)
+            store.set_setting("sealed_pilot_digest:"+args.for_task+":"+conf["digest"],conf)
+            store.set_setting("sealed_pilot:"+args.for_task,conf)
+            print("Published for the named pilot only. Default image, provider bindings and stored data unchanged.")
+            return
+        store.set_setting("confidential",conf)
         if args.provenance:
             store.set_setting("confidential_provenance", provenance)
-        print(f"New approvals use {args.image.split('@', 1)[1]}; registered nodes remain pinned to "
-              "their provider-approved digest until reconnected.")
+        print(f"providers now approve {args.image.split('@', 1)[1]}; existing sealed tasks need "
+              "their providers to re-run their connect command")
     elif args.cmd == "confidential-launch":
         from .sealed_launcher import launch, approved_image
         row = store.q("SELECT confidential FROM nodes WHERE id=?", (args.node_id,), one=True)
         if not row or not row[0]:
             raise SystemExit(f"node {args.node_id} has no sealed data")
         pointers = json.loads(row[0])
-        res = launch(args.node_id, pointers, approved_image(store, pointers))
+        res = launch(args.node_id, pointers, approved_image(store, pointers, args.node_id))
         store.set_setting(f"sealed_launch:{args.node_id}", {"at": time.time(), **res})
         print(json.dumps(res, indent=2))
     elif args.cmd == "confidential-env":

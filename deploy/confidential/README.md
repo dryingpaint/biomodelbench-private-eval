@@ -43,12 +43,21 @@ bmb-hub status                                         # node status, launches
 
 ### Large provider cohorts
 
-The client and image negotiate streaming explicitly. After verifying the new
-image and its provenance, use the usual `confidential-image` command with
-`--stream-bundles`. The advertised configuration must contain
-`"bundle_format": 2` before asking a new provider to seal a large cohort.
-Previously approved nodes retain their published image digest until their
-provider approves a replacement. Keep those image digests available in the registry.
+The pilot is opt-in at both ends. After verifying the new image and its
+provenance, the operator uses `confidential-image --for-task TASK --stream-bundles`.
+Global streaming publication is refused. The pilot's scoped
+`/v1/confidential?task=TASK` must advertise `"bundle_format": 2` and the matching
+task. The default configuration and provenance are not overwritten. Keep the
+existing images available. No bucket migration, provider reapproval or worker
+restart is required for existing connections to keep their default configuration.
+
+The pilot provider uses a fresh installation directory and `--require-streaming`
+on its unclaimed connect code. The hub refuses to repurpose a bound node or
+bind other tasks to the dedicated node. The provider provisions its own
+enrollment-specific bucket, KMS key ring and workload-identity pool, distinct
+from all legacy resources even within the same project. The dedicated bucket
+retains prior object generations. Never point this rollout at an existing
+provider bucket, rebind another provider's IAM, or move old data.
 
 The streamed wire format uses libsodium secretstream (XChaCha20-Poly1305)
 with 4 MiB records, the task as associated data and a required authenticated

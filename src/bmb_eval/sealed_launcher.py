@@ -191,14 +191,14 @@ def reclaim(store, now: float | None = None) -> int:
     return n
 
 
-def approved_image(store, pointers):
-    """Look up a provider's chosen digest only among operator-published images."""
-    current = store.setting("confidential")
-    wanted = pointers.get("digest")
-    if current and wanted == current["digest"]:
-        return current
-    history = store.setting("approved_sealed_image:" + wanted) if isinstance(wanted,str) else None
-    if history and history["digest"] == wanted:
+def approved_image(store, pointers, node_id):
+    """Only explicitly isolated nodes use a pilot image. All other routing stays unchanged."""
+    isolated = store.setting("sealed_isolation:"+node_id)
+    if not isolated:
+        return store.setting("confidential")
+    wanted = pointers.get("digest","")
+    history = store.setting("sealed_pilot_digest:"+isolated["task"]+":"+wanted)
+    if history and history["digest"] == wanted and history["pilot_task"]==isolated["task"]:
         return history
     raise ValueError("no registered image matches the provider-approved digest; reapprove before launch")
 
@@ -215,7 +215,7 @@ def due(store, now: float | None = None, digest: str | None = None) -> list[tupl
                          "WHERE t.node_id=? AND s.status='queued'", (nid,), one=True)[0]
         rec = store.setting(f"sealed_launch:{nid}") or {}
         wait = RETRY_S if rec.get("error") else COOLDOWN_S
-        desired = json.loads(ptr).get("digest") or digest
+        desired = json.loads(ptr).get("digest") if store.setting("sealed_isolation:"+nid) else digest
         if "refused" in json.loads(st or "{}") and desired and rec.get("digest") == desired:
             continue
         if queued and (not seen or now - seen > OFFLINE_S) and now - rec.get("at", 0) > wait:
@@ -237,7 +237,7 @@ def loop(store, every_s: int = 60) -> threading.Thread:
                     # Reuse the place that last worked; after a failure, start after it.
                     start = prev.get("place", 0) + (1 if prev.get("error") else 0)
                     try:
-                        selected = approved_image(store, ptr)
+                        selected = approved_image(store, ptr, nid)
                     except ValueError as e:
                         store.set_setting(f"sealed_launch:{nid}", {"at":time.time(),"error":str(e)})
                         continue

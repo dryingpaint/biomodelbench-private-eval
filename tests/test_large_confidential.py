@@ -14,6 +14,7 @@ from bmb_eval import sealed_stream as framing
 from bmb_eval.contract import Contract
 from bmb_eval.prepare import DataError
 from bmb_eval.sealed_launcher import approved_image
+from test_node import hub, provider_files  # noqa: F401 (shared fixtures)
 
 
 def test_multiple_records_roundtrip_and_final(monkeypatch):
@@ -180,13 +181,219 @@ def test_streamed_parquet_fixed_split(tmp_path):
         lp.prepare_split(contract, data, second)
 
 
-def test_previous_image_remains_pinned():
+def test_only_isolated_node_uses_pilot_image():
     store = Mock()
     store.setting = {
-        "confidential": {"digest": "new", "image": "b"},
-        "approved_sealed_image:old": {"digest": "old", "image": "a"},
+        "confidential": {"digest": "old", "image": "a"},
+        "sealed_isolation:pilot": {"task": "synthetic"},
+        "sealed_pilot_digest:synthetic:new": {
+            "digest": "new",
+            "image": "b",
+            "pilot_task": "synthetic",
+        },
     }.get
-    assert approved_image(store, {"digest": "old"})["image"] == "a"
-    assert approved_image(store, {"digest": "new"})["image"] == "b"
+    assert approved_image(store, {"digest": "old"}, "existing")["image"] == "a"
+    assert approved_image(store, {"digest": "new"}, "existing")["image"] == "a"
+    assert approved_image(store, {"digest": "new"}, "pilot")["image"] == "b"
     with pytest.raises(ValueError):
-        approved_image(store, {"digest": "unknown"})
+        approved_image(store, {"digest": "old"}, "pilot")
+
+
+def test_opt_in_provider_preflight_and_connect(hub, provider_files, tmp_path, monkeypatch):  # noqa: F811
+    from test_node import _split_task
+    from bmb_eval import cli
+    import hashlib
+
+    store, url = hub
+    source, _ = provider_files
+    task = _split_task(tmp_path, name="stream_demo")
+    code, _ = store.add_enrollment(task)
+    digest = "sha256:" + "a" * 64
+    feature = {
+        "digest": digest,
+        "gpu_preview": True,
+        "workload_sa": "sim@sim",
+        "pilot_task": "stream_demo",
+        "bundle_format": 2,
+    }
+    store.set_setting("sealed_pilot:stream_demo", feature)
+    pool = "bmb-s-" + hashlib.sha256(("bmb-stream:" + code).encode()).hexdigest()[:16]
+    calls = []
+    monkeypatch.setattr(c, "check_gcloud", lambda _: None)
+    monkeypatch.setattr(c, "_exists", lambda *a, **kw: True)
+    monkeypatch.setattr(c, "setup_provider_cloud", lambda *a, **kw: calls.append("cloud"))
+    args = [
+        "connect-confidential",
+        f"{url}/c/{code}",
+        "--dir",
+        str(tmp_path / "new"),
+        "--project",
+        "sim",
+        "--data",
+        str(source),
+        "--yes",
+        "--require-streaming",
+        "--expect-contract-sha256",
+        hashlib.sha256((task / "contract.yaml").read_bytes()).hexdigest(),
+    ]
+    with pytest.raises(SystemExit, match="already in use"):
+        cli.main(args)
+    assert calls == [] and store.enrollment(code)[2] is None
+    monkeypatch.setattr(c, "_exists", lambda *a, **kw: False)
+
+    def cloud(*a, **kw):
+        assert "bmb-s-" + kw["namespace"] == pool
+        return {
+            "PROVIDER_PROJECT_NUMBER": "123",
+            "POOL": pool,
+            "PROVIDER_ID": "attestation",
+            "KEY": "projects/sim/locations/test/keyRings/" + pool + "/cryptoKeys/data",
+            "BUCKET": "gs://sim-" + pool,
+        }
+
+    monkeypatch.setattr(c, "setup_provider_cloud", cloud)
+
+    def upload(project, key, bucket, td, dd, node, files):
+        out = io.BytesIO()
+        dek = os.urandom(32)
+        c.pack_stream(out, td, dd, node, dek, b"wrap", files)
+        out.seek(len(framing.MAGIC))
+        n = c.unpack_stream(
+            out, node["task"], lambda _: dek, tmp_path / "unsealed/task", tmp_path / "unsealed/data"
+        )
+        calls.append(n["node_id"])
+
+    monkeypatch.setattr(c, "upload_stream", upload)
+    cli.main(args)
+    assert calls == [store.enrollment(code)[2]]
+    assert store.setting("sealed_isolation:" + calls[0])["task"] == "stream_demo"
+    assert store.setting("confidential") is None
+
+
+def test_pilot_cloud_setup_never_addresses_legacy_resources(monkeypatch):
+    ns = "0123456789abcdef"
+    pool = "bmb-s-" + ns
+    bucket = "gs://example-" + pool
+    calls = []
+
+    def gcloud(*args, **kw):
+        calls.append(args)
+        if args[:3] == ("iam", "workload-identity-pools", "describe"):
+            return "projects/123/locations/global/workloadIdentityPools/" + pool
+        if args[:3] == ("storage", "buckets", "describe"):
+            return "123"
+        return ""
+
+    monkeypatch.setattr(c, "_gcloud", gcloud)
+    monkeypatch.setattr(c, "_exists", lambda *args, **kw: False)
+    pointers = c.setup_provider_cloud(
+        "example", "sha256:" + 64 * "1", "sa@test", True, namespace=ns
+    )
+    assert pointers["BUCKET"] == bucket
+    assert pointers["POOL"] == pool and "/keyRings/" + pool + "/" in pointers["KEY"]
+    assert ("storage", "buckets", "update", bucket, "--versioning") in calls
+    for cmd in calls:
+        assert not set(cmd) & {
+            "gs://example-bmb-data",
+            "bmb-eval",
+            "bmb",
+            "delete",
+            "remove-iam-policy-binding",
+        }
+    calls.clear()
+    monkeypatch.setattr(
+        c,
+        "_gcloud",
+        lambda *a, **k: "999" if a[:3] == ("storage", "buckets", "describe") else gcloud(*a, **k),
+    )
+    with pytest.raises(c.GcloudError, match="ownership"):
+        c.setup_provider_cloud("example", "sha256:" + 64 * "1", "sa@test", True, namespace=ns)
+    assert not any("add-iam-policy-binding" in cmd or "--versioning" in cmd for cmd in calls)
+
+
+def test_scoped_publish_does_not_mutate_other_enrollment(
+    hub, provider_files, tmp_path, monkeypatch  # noqa: F811
+):  # noqa: F811
+    import json
+    import sys
+    from bmb_eval import hub as hubmod
+    from bmb_eval.node import HubAPI, HubError
+    from test_node import _split_task
+
+    store, url = hub
+    old = {"image": "legacy@sha256:" + "1" * 64, "digest": "sha256:" + "1" * 64}
+    store.set_setting("confidential", old)
+    store.set_setting("confidential_provenance", {"previous": True})
+    _, other = provider_files
+    oldcode, _ = store.add_enrollment(other)
+    other_id = HubAPI(url).activate(oldcode, "existing")["node_id"]
+    store.q(
+        "UPDATE nodes SET confidential=? WHERE id=?",
+        (json.dumps({"BUCKET": "gs://old", "digest": old["digest"]}), other_id),
+    )
+    code, _ = store.add_enrollment(_split_task(tmp_path, name="pilot"))
+    before = (
+        store.enrollment(oldcode),
+        store.q("SELECT * FROM node_tasks WHERE node_id=?", (other_id,)),
+        store.q("SELECT * FROM nodes WHERE id=?", (other_id,)),
+    )
+    prov = tmp_path / "test-provenance.json"
+    prov.write_text('{"synthetic":true}')
+    argv = [
+        "bmb-hub",
+        "--state",
+        str(store.state),
+        "confidential-image",
+        "r/pilot@sha256:" + "2" * 64,
+        "--source",
+        "example@fixture",
+        "--provenance",
+        str(prov),
+        "--workload-sa",
+        "synthetic",
+        "--stream-bundles",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit, match="global streaming"):
+        hubmod.main()
+    monkeypatch.setattr(sys, "argv", argv + ["--for-task", "pilot"])
+    hubmod.main()
+    api = HubAPI(url)
+    assert api._req("GET", "/v1/confidential") == old
+    assert api._req("GET", "/v1/confidential/provenance") == {"previous": True}
+    pilot = api._req("GET", "/v1/confidential?task=pilot")
+    assert pilot["bundle_format"] == 2 and pilot["pilot_task"] == "pilot"
+    with pytest.raises(KeyError, match="repurposed"):
+        store.activate(code, other_id, "shared", isolated=True)
+    creds = api._req("POST", "/v1/enroll/" + code, {"name": "pilot", "isolated": True})
+    new_id = creds["node_id"]
+    with pytest.raises(KeyError):
+        store.activate(oldcode, new_id, "second")
+    nid = HubAPI(url, creds["secret"])
+    pointers = {
+        "PROVIDER_PROJECT_NUMBER": "123",
+        "POOL": "bmb-eval",
+        "PROVIDER_ID": "attestation",
+        "KEY": "projects/example/locations/us-central1/keyRings/bmb/cryptoKeys/data",
+        "BUCKET": "gs://example-bmb-data",
+        "digest": pilot["digest"],
+    }
+    with pytest.raises(HubError):
+        nid._req("POST", "/v1/node/confidential", pointers)
+    ns = store.setting("sealed_isolation:" + new_id)["namespace"]
+    ring = "bmb-s-" + ns
+    nid._req(
+        "POST",
+        "/v1/node/confidential",
+        {
+            **pointers,
+            "POOL": ring,
+            "BUCKET": "gs://example-" + ring,
+            "KEY": "projects/example/locations/us-central1/keyRings/" + ring + "/cryptoKeys/data",
+        },
+    )
+    assert before == (
+        store.enrollment(oldcode),
+        store.q("SELECT * FROM node_tasks WHERE node_id=?", (other_id,)),
+        store.q("SELECT * FROM nodes WHERE id=?", (other_id,)),
+    )

@@ -916,7 +916,8 @@ def code_tarball(root: Path, rel: dict | None = None) -> bytes | None:
     timestamps or owners), so its sha256 identifies the release (GET /release)."""
     if not (root / "setup.sh").is_file():
         return None
-    include = ["pyproject.toml", "README.md", "setup.sh", "bmb-eval", "sandbox", "src", "docs"]
+    include = ["pyproject.toml", "README.md", "setup.sh", "bmb-eval", "sandbox", "src", "docs",
+               "deploy/confidential/verify-image.sh"]
 
     def clean(ti: tarfile.TarInfo) -> tarfile.TarInfo | None:
         if "__pycache__" in ti.name or ti.name.endswith(".pyc"):
@@ -1795,7 +1796,10 @@ def main(argv=None) -> None:
     p.add_argument("--stream-bundles", action="store_true",
                    help="advertise the authenticated streaming reader (only after image verification)")
     p.add_argument("--for-task", help="publish only to this isolated task; never changes the default image")
-    p.add_argument("--pilot-project", help="separate GCP compute project for this task; no shared-quota fallback")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--pilot-project", help="separate GCP compute project for this task; no shared-quota fallback")
+    mode.add_argument("--upload-only", action="store_true",
+                      help="register isolated encrypted intake without enabling any evaluation compute")
 
     p = sub.add_parser("confidential-launch", help="start a sealed node's VM now (normally automatic)")
     p.add_argument("node_id")
@@ -1952,10 +1956,10 @@ def main(argv=None) -> None:
     elif args.cmd == "confidential-image":
         if "@sha256:" not in args.image:
             raise SystemExit("give the image by digest: registry/path@sha256:...")
-        if args.stream_bundles != bool(args.for_task) or (args.pilot_project and not args.for_task):
+        if args.stream_bundles != bool(args.for_task) or ((args.pilot_project or args.upload_only) and not args.for_task):
             raise SystemExit("Streaming requires an explicit --for-task; global streaming rollout is disabled")
-        if args.for_task and not args.pilot_project:
-            raise SystemExit("Pilot requires a dedicated --pilot-project")
+        if args.for_task and not (args.pilot_project or args.upload_only):
+            raise SystemExit("Pilot requires a dedicated --pilot-project or explicit --upload-only")
         if args.pilot_project and not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]",args.pilot_project):
             raise SystemExit("Invalid pilot compute project")
         if args.for_task and (not re.fullmatch(r"[A-Za-z0-9_-]{1,100}",args.for_task)
@@ -1966,12 +1970,16 @@ def main(argv=None) -> None:
             "image": args.image, "digest": args.image.split("@", 1)[1],
             "workload_sa": args.workload_sa, "hardware": args.hardware,
             "gpu_preview": args.gpu_preview, "source": args.source,
-            **({"bundle_format": 2,"pilot_task":args.for_task,"pilot_project":args.pilot_project} if args.stream_bundles else {})}
+            **({"bundle_format": 2,"pilot_task":args.for_task,"pilot_project":args.pilot_project} if args.stream_bundles else {}),
+            **({"upload_only": True} if args.upload_only else {})}
         if args.for_task:
+            previous = store.setting("sealed_pilot:"+args.for_task) or {}
             for (nid,) in store.q("SELECT node_id FROM node_tasks WHERE task=?", (args.for_task,)):
                 isolation = store.setting("sealed_isolation:"+nid)
                 if not isolation or isolation.get("task")!=args.for_task:
                     raise SystemExit("Task already has a non-pilot provider. Its binding and data must not be repurposed.")
+                if args.upload_only and not previous.get("upload_only"):
+                    raise SystemExit("Refusing to turn an active evaluation node into an intake-only connection.")
             store.set_setting("sealed_pilot_provenance:"+args.for_task,provenance)
             store.set_setting("sealed_pilot_digest:"+args.for_task+":"+conf["digest"],conf)
             store.set_setting("sealed_pilot:"+args.for_task,conf)

@@ -46,6 +46,17 @@ bmb-hub status                                         # node status, launches
 The pilot is opt-in at both ends. After verifying the new image and its
 provenance, the operator uses `confidential-image --for-task TASK --stream-bundles
 --pilot-project DEDICATED_PROJECT`. Once scoped, old clients cannot claim the enrollment.
+If only receiving data, use `--upload-only` instead of `--pilot-project`. This
+still requires an official digest and provenance, a fresh isolated enrollment
+namespace, and the provider's approval. Manual and automatic evaluation launches
+are disabled. Enable dedicated compute separately after testing the scoring path.
+
+For an enrolled, reviewed Atlas export adapter, the provider adds
+`--atlas-mapping /path/to/mapping.csv` to the usual sealed command and passes the
+unmodified export directory as `--data`. The installer creates an enrollment-specific
+local directory, checks signed image provenance, validates and converts the export
+in private local scratch, and asks for approval. Only normalized encrypted data
+is uploaded. No separate script, manual file conversion or second connect code.
 Global streaming publication is refused. The pilot's scoped
 `/v1/confidential?task=TASK` must advertise `"bundle_format": 2` and the matching
 task. The default configuration and provenance are not overwritten. Keep the

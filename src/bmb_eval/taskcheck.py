@@ -96,14 +96,59 @@ def real_data(c: Contract, data: Path, tmp: Path) -> tuple[pd.DataFrame, pd.Data
             private if private.exists() else None)
 
 
+def one_partition(c: Contract, inputs: pd.DataFrame, answers: pd.DataFrame
+                  ) -> tuple[pd.DataFrame, pd.DataFrame, str | None]:
+    """The rows one evaluation sees. With a `by_column` split the node scores the validation
+    rows and the test rows in separate runs, so the scorer never sees both at once and may
+    refuse a mix. Check it on the half the benchmark uses."""
+    if not (c.split and c.split.by_column):
+        return inputs, answers, None
+    col = answers[c.split.by_column].astype(str).str.strip().str.lower()
+    if not len(col):
+        return inputs, answers, None
+    want = "validation" if (col == "validation").any() else col.iloc[0]
+    answers = answers[col == want].reset_index(drop=True)
+    inputs = inputs.merge(answers[c.key], on=c.key).reset_index(drop=True)
+    return inputs, answers, (f"split '{c.split.by_column}': checking the {len(answers):,} {want} "
+                             "rows, the way one evaluation scores one half at a time")
+
+
+def _first_number(values):
+    for v in values:
+        if isinstance(v, dict):
+            v = next(iter(v.values()), None)
+        if isinstance(v, (list, tuple, np.ndarray)) and len(v):
+            v = v[0]
+        if isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, bool):
+            return float(v)
+    return None
+
+
+def _same_shape_constant(v, value: float):
+    """One value everywhere, every row's own shape kept: a list answer's width can carry
+    meaning (e.g. 'the panel's intensities, in order'), and a scorer may require it."""
+    if isinstance(v, dict):
+        return {k: _same_shape_constant(x, value) for k, x in v.items()}
+    if isinstance(v, (list, tuple, np.ndarray)):
+        return [_same_shape_constant(x, value) for x in v]
+    if isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, bool):
+        return value
+    return v
+
+
 def cases(c: Contract, inputs: pd.DataFrame, answers: pd.DataFrame) -> list[Case]:
     out = [Case("random predictions", inputs, answers),
            Case("constant predictions", inputs, answers, constant_preds=True)]
     rng = np.random.default_rng(0)
     one_class = answers.copy()
     for f in c.answers:
-        if f.name not in c.key and not (c.split and f.name == c.split.by_column):
+        if f.name in c.key or (c.split and f.name == c.split.by_column):
+            continue
+        const = _first_number(answers[f.name]) if f.type == "list" else None
+        if const is None:
             one_class[f.name] = synth_column(f, inputs, rng, constant=True)
+        else:
+            one_class[f.name] = [_same_shape_constant(v, const) for v in answers[f.name]]
     out.append(Case("answers all one value (e.g. one class)", inputs, one_class))
     # A group with no rows: scorers that skip it emit fewer metrics than the contract
     # declares, which the gate rejects. Real validation halves and small tasks have them.
@@ -244,6 +289,9 @@ def check(task_dir: Path, data: Path | None = None, n: int = 300, seed: int = 0)
                 answers_dir.mkdir()
                 print("  note: the scorer-only files (data.private) are missing in synthetic data; "
                       "pass --data <folder> to check a scorer that reads them")
+        inputs, answers, note = one_partition(c, inputs, answers)
+        if note:
+            print(f"  {note}")
         seen = {}
         for case in cases(c, inputs, answers):
             out, why = run_scorer(c, task_dir, case, answers_dir, tmp, seed, synthetic=data is None)

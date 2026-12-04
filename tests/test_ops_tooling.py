@@ -96,6 +96,38 @@ def test_check_task_uses_real_shaped_rows_when_given(tmp_path, capsys):
     assert "40 rows from" in out and "check-task passed" in out
 
 
+def test_check_task_scores_one_half_of_a_by_column_split(tmp_path, capsys):
+    # An evaluation scores the validation rows or the test rows, never a mix, so a scorer
+    # may refuse one (the H&E per-cell task does). check-task has to do the same.
+    split = ("  - {name: partition, type: string, allowed: [validation, test]}\n"
+             "split: {by_column: partition, final_evaluations: 3}\n")
+    d = _draft(tmp_path,
+               contract=lambda s: s.replace("metrics:\n", split + "metrics:\n"),
+               score=lambda s: s.replace(
+                   "def score(df):\n",
+                   "def score(df):\n"
+                   "    if df['partition'].nunique() != 1:\n"
+                   "        raise ValueError('mixed partitions')\n"))
+    assert taskcheck.check(d) == 0, capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "split 'partition': checking the" in out and "validation rows" in out
+    assert "check-task passed" in out
+
+
+def test_check_task_keeps_each_rows_width_when_answers_are_all_one_value(tmp_path, capsys):
+    # List answers can carry meaning in their width (a panel's markers, in order). The
+    # one-value case flattens the values and leaves each row's own length alone.
+    c, _, _ = taskcheck.load(EX / "msms_peaks")
+    inputs, answers = taskcheck.synth_data(c, n=12, seed=0)
+    one = next(x for x in taskcheck.cases(c, inputs, answers)
+               if x.name.startswith("answers all one value"))
+    widths = [len(v["mz"]) for v in answers["true_peaks"]]
+    assert [len(v["mz"]) for v in one.answers["true_peaks"]] == widths
+    assert len(set(widths)) > 1, "synthetic peak lists should vary in length"
+    assert {x for v in one.answers["true_peaks"] for x in v["mz"] + v["intensity"]} == {
+        taskcheck._first_number(answers["true_peaks"])}
+
+
 def test_quoted_whole_number_versions_still_load(tmp_path):
     from bmb_eval.contract import Contract
     d = _draft(tmp_path, contract=lambda s: s.replace("version: 1", 'version: "3"'))

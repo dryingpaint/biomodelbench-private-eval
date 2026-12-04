@@ -199,6 +199,39 @@ def test_only_isolated_node_uses_pilot_image():
         approved_image(store, {"digest": "old"}, "pilot")
 
 
+def test_atlas_requires_reviewed_pair_before_executing(tmp_path):
+    from contextlib import ExitStack
+    from bmb_eval import atlas_intake
+    with ExitStack() as stack, pytest.raises(SystemExit, match="No reviewed"):
+        atlas_intake.convert(tmp_path, tmp_path, tmp_path, {"files":{"prepare_atlas.py":"unexpected"}}, stack)
+
+
+def test_atlas_uses_only_temporary_normalized_output(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    import hashlib
+    from bmb_eval import atlas_intake
+    pkg={"files":{"contract.yaml":"example","prepare_atlas.py":"# fixture"}}
+    monkeypatch.setattr(atlas_intake, "APPROVED", {tuple(hashlib.sha256(v.encode()).hexdigest()
+                                                   for v in pkg["files"].values())})
+    raw=tmp_path/"raw"
+    raw.mkdir()
+    (raw/"paired_images.csv").touch()
+    mapping=tmp_path/"mapping.csv"
+    mapping.touch()
+    home=tmp_path/"client"
+    home.mkdir()
+    def prepare(argv, **kw):
+        assert argv[:3]==[str(home/"bin/uv"), "run","--script"]
+        assert Path(argv[3]).read_text()=="# fixture"
+        assert argv[4:8]==["--atlas",str(raw),"--mapping",str(mapping)]
+        Path(argv[-1]).mkdir()
+    monkeypatch.setattr(atlas_intake.subprocess,"run",prepare)
+    with ExitStack() as stack:
+        dest=atlas_intake.convert(home,raw,mapping,pkg,stack)
+        assert dest.is_dir() and dest.is_relative_to(home)
+    assert not dest.exists() and list(raw.iterdir())==[raw/"paired_images.csv"]
+
+
 def test_pilot_cannot_use_default_compute(monkeypatch):
     from bmb_eval import sealed_launcher as launcher
 
@@ -429,13 +462,14 @@ def test_scoped_publish_does_not_mutate_other_enrollment(
     monkeypatch.setattr(sys, "argv", argv + ["--for-task", "pilot"])
     with pytest.raises(SystemExit, match="dedicated"):
         hubmod.main()
-    monkeypatch.setattr(sys, "argv", argv + ["--for-task", "pilot", "--pilot-project", "bmb-test-only"])
+    monkeypatch.setattr(sys, "argv", argv + ["--for-task", "pilot", "--upload-only"])
     hubmod.main()
     api = HubAPI(url)
     assert api._req("GET", "/v1/confidential") == old
     assert api._req("GET", "/v1/confidential/provenance") == {"previous": True}
     pilot = api._req("GET", "/v1/confidential?task=pilot")
     assert pilot["bundle_format"] == 2 and pilot["pilot_task"] == "pilot"
+    assert pilot["upload_only"] is True and pilot["pilot_project"] is None
     with pytest.raises(HubError, match="requires the isolated uploader"):
         api.activate(code, "old-client")
     assert store.enrollment(code)[2] is None
@@ -468,6 +502,23 @@ def test_scoped_publish_does_not_mutate_other_enrollment(
             "KEY": "projects/example/locations/us-central1/keyRings/" + ring + "/cryptoKeys/data",
         },
     )
+    from bmb_eval import sealed_launcher as launcher
+    store.q("INSERT INTO submissions(id,task,agent,created,status,manifest_id) VALUES(?,?,?,?,?,?)",
+            ("queued-example","pilot","example-agent",1,"queued","example-manifest"))
+    future = 10**10
+    assert new_id not in dict(launcher.due(store, now=future))
+    with pytest.raises(ValueError, match="Upload only"):
+        launcher.approved_image(store, {"digest": pilot["digest"]}, new_id)
+    monkeypatch.setattr(launcher, "_project", lambda: pytest.fail("looked up GPU project"))
+    assert "Upload only" in launcher.launch(new_id, {}, pilot, project="shared")["error"]
+    # Enabling compute is a separate operator decision, using the already-approved image.
+    monkeypatch.setattr(sys, "argv", argv + ["--for-task", "pilot", "--pilot-project", "bmb-test-only"])
+    hubmod.main()
+    assert launcher.approved_image(store, {"digest": pilot["digest"]}, new_id)["pilot_project"] == "bmb-test-only"
+    assert new_id in dict(launcher.due(store, now=future))
+    monkeypatch.setattr(sys, "argv", argv + ["--for-task", "pilot", "--upload-only"])
+    with pytest.raises(SystemExit, match="active evaluation node"):
+        hubmod.main()
     assert before == (
         store.enrollment(oldcode),
         store.q("SELECT * FROM node_tasks WHERE node_id=?", (other_id,)),

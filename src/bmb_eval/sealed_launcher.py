@@ -121,6 +121,8 @@ def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
     """(Re)create a sealed node's VM wherever there's capacity, trying PLACES from
     `start_at`. Returns {zone, model, place} or {error}, or {state: "waiting"} if
     a VM (or a Flex-start request still waiting for capacity) already exists."""
+    if conf.get("upload_only"):
+        return {"error": "Upload only: evaluation compute is disabled."}
     if conf.get("pilot_task"):
         assigned = conf.get("pilot_project")
         if not assigned or assigned == _project() or (project and project != assigned):
@@ -224,6 +226,8 @@ def approved_image(store, pointers, node_id):
     isolated = store.setting("sealed_isolation:"+node_id)
     if not isolated:
         return store.setting("confidential")
+    if (store.setting("sealed_pilot:" + isolated["task"]) or {}).get("upload_only"):
+        raise ValueError("Upload only: evaluation compute is disabled.")
     wanted = pointers.get("digest","")
     history = store.setting("sealed_pilot_digest:"+isolated["task"]+":"+wanted)
     if history and history["digest"] == wanted and history["pilot_task"]==isolated["task"]:
@@ -243,7 +247,10 @@ def due(store, now: float | None = None, digest: str | None = None) -> list[tupl
                          "WHERE t.node_id=? AND s.status='queued'", (nid,), one=True)[0]
         rec = store.setting(f"sealed_launch:{nid}") or {}
         wait = RETRY_S if rec.get("error") else COOLDOWN_S
-        desired = json.loads(ptr).get("digest") if store.setting("sealed_isolation:"+nid) else digest
+        isolated = store.setting("sealed_isolation:"+nid)
+        if isolated and (store.setting("sealed_pilot:" + isolated["task"]) or {}).get("upload_only"):
+            continue
+        desired = json.loads(ptr).get("digest") if isolated else digest
         if "refused" in json.loads(st or "{}") and desired and rec.get("digest") == desired:
             continue
         if queued and (not seen or now - seen > OFFLINE_S) and now - rec.get("at", 0) > wait:

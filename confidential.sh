@@ -7,6 +7,15 @@
 set -eu
 HUB="${BMB_HUB:-__BMB_HUB__}"
 DIR="${BMB_DIR:-$HOME/bmb-confidential}"
+extras=seal
+for arg do
+  case "$arg" in
+    --require-streaming) extras=seal,stream ;;
+    --atlas-mapping|--atlas-mapping=*)
+      NS=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(("bmb-stream:"+sys.argv[1]).encode()).hexdigest()[:16])' "$1")
+      DIR="$DIR/isolated/$NS"; extras=seal,stream; break ;;
+  esac
+done
 say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 
 if ! command -v gcloud >/dev/null; then
@@ -60,10 +69,6 @@ if [ ! -x "$DIR/.venv/bin/python" ] && ! "$DIR/bin/uv" venv -q --python 3.12 "$D
   echo "Couldn't install Python 3.12 (downloaded through $HUB)." >&2
   exit 1
 fi
-extras=seal
-for arg do
-  if [ "$arg" = "--require-streaming" ]; then extras=seal,stream; fi
-done
 if ! VIRTUAL_ENV="$DIR/.venv" "$DIR/bin/uv" pip install -q "$DIR/app[$extras]"; then
   echo "Couldn't download Python packages from ${UV_DEFAULT_INDEX:-PyPI (pypi.org, files.pythonhosted.org)}." >&2
   echo "If your network uses a PyPI mirror, run: export PIP_INDEX_URL=<its URL>, then the same command again." >&2

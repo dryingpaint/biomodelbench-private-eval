@@ -416,7 +416,8 @@ def _connect_with_scratch(args, steps, scratch) -> None:
 
     steps.at("fetch_task")
     api = HubAPI(hub_url, state.get("secret"))
-    isolated = getattr(args, "require_streaming", False)
+    atlas_mapping = getattr(args, "atlas_mapping", None)
+    isolated = getattr(args, "require_streaming", False) or atlas_mapping is not None
     try:
         pkg = api.enrollment(code)
         from urllib.parse import quote
@@ -434,6 +435,11 @@ def _connect_with_scratch(args, steps, scratch) -> None:
     expected = getattr(args, "expect_contract_sha256", None)
     if expected and hashlib.sha256(pkg["files"]["contract.yaml"].encode()).hexdigest() != expected:
         raise SystemExit("The task revision changed. Nothing was uploaded; contact the operator.")
+    if atlas_mapping is not None:
+        from .atlas_intake import verify_release
+        if args.yes:
+            raise SystemExit("Atlas uploads require interactive review.")
+        verify_release(home, hub_url, pkg, conf, project, scratch)
     # Remember the hub and project now, so the next task's bare code works even if
     # this one stops at a data problem or isn't approved.
     state.update(hub=hub_url, project=project, region=region)
@@ -449,17 +455,22 @@ def _connect_with_scratch(args, steps, scratch) -> None:
     try:
         contract = Contract.load(task_dir / "contract.yaml")
         steps.at("data_check")
-        data_bytes = progress.size_of(_user_path(args.data)) if _user_path(args.data).exists() else 0
+        source = _user_path(args.data)
+        if atlas_mapping is not None:
+            from .atlas_intake import convert
+            source = convert(home, source, _user_path(atlas_mapping), pkg, scratch)
+        data_bytes = progress.size_of(source) if source.exists() else 0
         t0 = progress.step(f"Checking your data ({progress.human_bytes(data_bytes)}) and preparing it "
                            "on this computer", progress.transfer_estimate(data_bytes, mb_per_s=25))
         from . import large_prepare
-        source = _user_path(args.data)
         if isolated and large_prepare.supported(contract, source):
             data_dir.parent.mkdir(parents=True, exist_ok=True)
             data_dir = Path(scratch.enter_context(tempfile.TemporaryDirectory(dir=data_dir.parent)))
             inputs_dir, test_dir, n_val, n_test = large_prepare.prepare_split(contract, source, data_dir)
             n_rows = n_val + n_test
         else:
+            if atlas_mapping is not None:
+                raise SystemExit("Converted export does not match the fixed-split schema; nothing uploaded.")
             inputs_dir, answers, n_rows = prepare(contract, source, data_dir)
             test_dir = None
             if contract.split:
@@ -500,6 +511,8 @@ def _connect_with_scratch(args, steps, scratch) -> None:
 
     steps.at("review")
     progress.step("Your review: what you're agreeing to")
+    if conf.get("upload_only"):
+        print("Encrypted upload only. Evaluation compute is disabled; no job will run on upload.")
     print("\n" + _summary(contract, n_rows))
     print(f"  Runs on:             BioModelBench's sealed machine (Google Confidential Space, "
           f"{conf.get('hardware', 'NVIDIA H100')}). Your data is encrypted with your own key in\n"
@@ -588,8 +601,11 @@ def _connect_with_scratch(args, steps, scratch) -> None:
                                               {**ptr, "digest": conf["digest"]})
     except HubError as e:
         raise SystemExit(f"Uploaded, but couldn't tell BioModelBench: {e}. Run the same command again.")
-    print(f"\n✓ Connected. Task '{task}' is sealed in {ptr['BUCKET']} and goes live on "
-          "BioModelBench's sealed machine.")
+    if conf.get("upload_only"):
+        print(f"\n✓ Upload registered. Task '{task}' is sealed in {ptr['BUCKET']}. No evaluation was started.")
+    else:
+        print(f"\n✓ Connected. Task '{task}' is sealed in {ptr['BUCKET']} and goes live on "
+              "BioModelBench's sealed machine.")
     print("  Nothing runs on your side. To stop everything at any time, disable your key:\n"
           f"    gcloud kms keys versions disable 1 --key data --keyring {ptr['KEY'].split('/')[-3] if '/' in ptr['KEY'] else 'bmb'} --location {region} "
           f"--project {project}")
@@ -919,6 +935,7 @@ def add_parsers(sub) -> None:
                        help="seal a task's data for BioModelBench's sealed machine (no node to run)")
     p.add_argument("code", help="the code from BioModelBench's email")
     p.add_argument("--data", required=True, help="your data file or folder")
+    p.add_argument("--atlas-mapping", help="convert an approved native Atlas directory locally using its panel and split CSV")
     p.add_argument("--project", help="your Google Cloud project id (remembered)")
     p.add_argument("--require-streaming", action="store_true", help="refuse the older single-call upload")
     p.add_argument("--expect-contract-sha256", help="refuse an unexpected task revision before preparing data")

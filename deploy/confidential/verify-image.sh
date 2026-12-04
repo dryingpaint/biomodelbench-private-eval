@@ -24,11 +24,14 @@ case "$query" in \?task=*) ;; *) query='' ;; esac
 curl -fsSL "$HUB/v1/confidential$query" -o "$TMP/conf.json"
 curl -fsSL "$HUB/v1/confidential/provenance$query" -o "$TMP/provenance.json"
 python3 - "$TMP" <<'PY'
-import base64, json, subprocess, sys
+import base64, json, os, subprocess, sys
 from pathlib import Path
 tmp = Path(sys.argv[1])
 conf = json.loads((tmp / "conf.json").read_text())
 digest, source = conf["digest"], conf.get("source") or ""
+if ((os.environ.get("BMB_EXPECT_DIGEST") and os.environ["BMB_EXPECT_DIGEST"] != digest)
+        or (os.environ.get("BMB_EXPECT_SOURCE") and os.environ["BMB_EXPECT_SOURCE"] != source)):
+    sys.exit("FAILED: the release changed before provenance verification.")
 repo, _, commit = source.rpartition("@")
 if not commit:
     sys.exit("The hub didn't publish the source commit for this image.")

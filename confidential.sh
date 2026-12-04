@@ -12,6 +12,9 @@ for arg do
   case "$arg" in
     --require-streaming) extras=seal,stream ;;
     --atlas-mapping|--atlas-mapping=*)
+      # One resumable object, with no temporary composite components or macOS SDK worker pool.
+      export CLOUDSDK_STORAGE_PROCESS_COUNT=1 CLOUDSDK_STORAGE_THREAD_COUNT=1
+      export CLOUDSDK_STORAGE_PARALLEL_COMPOSITE_UPLOAD_ENABLED=False
       NS=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(("bmb-stream:"+sys.argv[1]).encode()).hexdigest()[:16])' "$1")
       DIR="$DIR/isolated/$NS"; extras=seal,stream; break ;;
   esac

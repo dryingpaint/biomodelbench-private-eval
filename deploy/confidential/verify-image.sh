@@ -19,8 +19,10 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEg9KII7kzr/30HBluf00y9WwtMFkE
 qc3oCcFVH3QJ37IBLUv/MUApbnNHFfD75ayJ/a0F45xa+MLv5zoep+GxsA==
 -----END PUBLIC KEY-----
 KEY
-curl -fsSL "$HUB/v1/confidential" -o "$TMP/conf.json"
-curl -fsSL "$HUB/v1/confidential/provenance" -o "$TMP/provenance.json"
+query='__PILOT_QUERY__'
+case "$query" in \?task=*) ;; *) query='' ;; esac
+curl -fsSL "$HUB/v1/confidential$query" -o "$TMP/conf.json"
+curl -fsSL "$HUB/v1/confidential/provenance$query" -o "$TMP/provenance.json"
 python3 - "$TMP" <<'PY'
 import base64, json, subprocess, sys
 from pathlib import Path

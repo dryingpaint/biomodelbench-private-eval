@@ -27,9 +27,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
+import gzip
+import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -84,13 +88,20 @@ def pack(task_dir: Path, data_dir: Path, node: dict) -> bytes:
 def unpack(plaintext: bytes, task_dest: Path, data_dest: Path) -> dict:
     """Extract a sealed bundle; returns node.json. Rejects links and paths
     outside task/ and data/."""
+    with gzip.GzipFile(fileobj=io.BytesIO(plaintext), mode="rb") as src:
+        return _unpack_tar(src, task_dest, data_dest)
+
+
+def _unpack_tar(src, task_dest, data_dest):
     node = None
-    with tarfile.open(fileobj=io.BytesIO(plaintext), mode="r:gz") as tar:
-        for m in tar.getmembers():
+    with tarfile.open(fileobj=src, mode="r|", bufsize=256 << 10) as tar:
+        for m in tar:
             parts = Path(m.name).parts
             if m.name.startswith("/") or ".." in parts or not (m.isfile() or m.isdir()):
                 raise ValueError(f"unsafe member in sealed bundle: {m.name!r}")
             if m.name == "node.json":
+                if node is not None or not m.isfile() or m.size > 64 << 10:
+                    raise ValueError("invalid sealed bundle metadata")
                 node = json.loads(tar.extractfile(m).read())
                 continue
             top, rest = parts[0], Path(*parts[1:]) if len(parts) > 1 else Path()
@@ -108,6 +119,51 @@ def unpack(plaintext: bytes, task_dest: Path, data_dest: Path) -> dict:
     if node is None:
         raise ValueError("sealed bundle has no node.json")
     return node
+
+
+def pack_stream(out, task_dir, data_dir, node, key, wrapped, task_files):
+    """Only authenticated ciphertext reaches out; no full tar or plaintext copy on disk."""
+    from .sealed_stream import Writer
+    enc = Writer(out, node["task"], key, wrapped)
+    with gzip.GzipFile(fileobj=enc, mode="wb", compresslevel=1, mtime=0) as gz, \
+            tarfile.open(fileobj=gz, mode="w|", bufsize=256 << 10, dereference=True) as tar:
+        def add(path, name, base):
+            if path.is_symlink() or not path.resolve().is_relative_to(base.resolve()):
+                raise ValueError("link in approved data or task")
+            if not path.is_dir() and not path.is_file():
+                raise ValueError("expected regular file or directory")
+            tar.add(path, name, recursive=False)
+        for name in sorted(task_files):
+            if Path(name).is_absolute() or ".." in Path(name).parts:
+                raise ValueError("invalid task file name")
+            add(task_dir / name, "task/" + name, task_dir)
+        for name in ("inputs_validation","inputs_test","inputs","answers.parquet","answers_files"):
+            top = data_dir / name
+            if top.exists():
+                add(top, "data/" + name, data_dir)
+                if top.is_dir():
+                    for path in sorted(top.rglob("*")):
+                        add(path, "data/" + path.relative_to(data_dir).as_posix(), data_dir)
+        raw = json.dumps(node).encode()
+        ti = tarfile.TarInfo("node.json")
+        ti.size = len(raw)
+        tar.addfile(ti, io.BytesIO(raw))
+    enc.finish()
+
+
+def unpack_stream(src, task, unwrap, task_dir, data_dir):
+    """Caller uses a fresh enclave-only staging folder; never serve a partial result."""
+    from .sealed_stream import Reader
+    with io.BufferedReader(Reader(src, task, unwrap)) as frames, \
+            gzip.GzipFile(fileobj=frames, mode="rb") as gz:
+        node = _unpack_tar(gz, task_dir, data_dir)
+        # Tar readers stop at an end marker. Also check gzip's checksum and
+        # secretstream's required final record before publishing extracted files.
+        while gz.read(1 << 20):
+            pass
+        if not frames.raw.done or node.get("task") != task:
+            raise ValueError("incomplete or mismatched sealed bundle")
+        return node
 
 
 def attestation_condition(digest: str, workload_sa: str, gpu_preview: bool) -> str:
@@ -159,13 +215,26 @@ def _just_enabled(stderr: bytes) -> bool:
                                      b"it is disabled"))
 
 
-def _exists(*args: str, project: str) -> bool:
+def _exists(*args: str, project: str, strict: bool = False) -> bool:
     for _ in range(18):
         r = subprocess.run(["gcloud", *args, "--quiet", "--project", project], capture_output=True)
-        if r.returncode == 0 or not _just_enabled(r.stderr):
-            return r.returncode == 0
+        if r.returncode == 0:
+            return True
+        if not _just_enabled(r.stderr):
+            if strict and not re.search(rb"(?:\) NOT_FOUND:|\bHTTP(?:Error| status)?\s*[:=]?\s*404\b|"
+                                        rb"\b404 (?:Not Found|Client Error)\b)", r.stderr, re.I):
+                raise GcloudError("Cannot verify whether the dedicated resource exists. "
+                                  "Check permissions and retry; its name was not assumed free.")
+            return False
         time.sleep(10)
+    if strict:
+        raise GcloudError("Cannot verify the dedicated resource while its API is unavailable.")
     return False
+
+
+def _enable_provider_apis(project):
+    _gcloud("services", "enable", "cloudkms.googleapis.com", "storage.googleapis.com",
+            "iam.googleapis.com", "sts.googleapis.com", project=project)
 
 
 def check_gcloud(project: str | None = None) -> None:
@@ -198,40 +267,61 @@ def check_gcloud(project: str | None = None) -> None:
 
 
 def setup_provider_cloud(project: str, digest: str, workload_sa: str, gpu_preview: bool,
-                         region: str = LOCATION) -> dict:
+                         region: str = LOCATION, *, namespace: str | None = None,
+                         created=(), record_created=None) -> dict:
     """Key, bucket and attestation rule in the provider's project (idempotent).
     Returns the non-secret pointers the node needs."""
+    if namespace is not None and (len(namespace)!=16 or any(x not in "0123456789abcdef" for x in namespace)):
+        raise ValueError("invalid dedicated resource namespace")
+    ring = "bmb" if namespace is None else "bmb-s-"+namespace
+    pool_id = POOL_ID if namespace is None else ring
     # First: a new project has none of these on.
-    _gcloud("services", "enable", "cloudkms.googleapis.com", "storage.googleapis.com",
-            "iam.googleapis.com", "sts.googleapis.com", project=project)
-    bucket = f"gs://{project}-bmb-data"
-    key = f"projects/{project}/locations/{region}/keyRings/bmb/cryptoKeys/data"
-    if not _exists("kms", "keyrings", "describe", "bmb", "--location", region, project=project):
-        _gcloud("kms", "keyrings", "create", "bmb", "--location", region, project=project)
-    if not _exists("kms", "keys", "describe", "data", "--keyring", "bmb", "--location", region,
-                   project=project):
-        _gcloud("kms", "keys", "create", "data", "--keyring", "bmb", "--location", region,
-                "--purpose", "encryption", project=project)
-    if not _exists("storage", "buckets", "describe", bucket, project=project):
-        _gcloud("storage", "buckets", "create", bucket, "--location", region,
-                "--uniform-bucket-level-access", "--public-access-prevention", project=project)
-    if not _exists("iam", "workload-identity-pools", "describe", POOL_ID, "--location", "global",
-                   project=project):
-        _gcloud("iam", "workload-identity-pools", "create", POOL_ID, "--location", "global",
-                "--display-name", "BioModelBench evaluation", project=project)
+    _enable_provider_apis(project)
+    bucket = f"gs://{project}-bmb-data" if namespace is None else f"gs://{project}-{ring}"
+    key = f"projects/{project}/locations/{region}/keyRings/{ring}/cryptoKeys/data"
+    def ensure(name, group, resource, shared=(), options=()):
+        describe = (*group, "describe", resource, *shared)
+        if namespace is None:
+            if _exists(*describe, project=project):
+                return
+        elif name in created:
+            if not _exists(*describe, project=project, strict=True):
+                raise GcloudError("A previously created pilot resource is missing. Stopped.")
+            return
+        # For a pilot, only successful, exclusive creates are ours. A resource
+        # appearing between the first lookup and now must never be adopted.
+        _gcloud(*group, "create", resource, *shared, *options, project=project)
+        if namespace is not None and record_created is not None:
+            record_created(name)
+
+    ensure("ring", ("kms","keyrings"), ring, ("--location",region))
+    ensure("key", ("kms","keys"), "data", ("--keyring",ring,"--location",region),
+           ("--purpose","encryption"))
+    ensure("bucket", ("storage","buckets"), bucket, options=("--location",region,
+           "--uniform-bucket-level-access","--public-access-prevention"))
+    ensure("pool", ("iam","workload-identity-pools"), pool_id, ("--location","global"),
+           ("--display-name","BioModelBench evaluation"))
     # The pool's name carries the project number ("projects/<number>/locations/..."), so
     # `projects describe` (another API and another role) isn't needed.
-    pool = _gcloud("iam", "workload-identity-pools", "describe", POOL_ID, "--location", "global",
+    pool = _gcloud("iam", "workload-identity-pools", "describe", pool_id, "--location", "global",
                    "--format=value(name)", project=project)
     num = pool.split("/")[1]
+    if namespace is not None:
+        # GCS names are global. Do not change even a same-named bucket outside
+        # this project. Retain previous object generations within this pilot.
+        owner = _gcloud("storage","buckets","describe",bucket,"--raw","--format=value(projectNumber)",project=project)
+        if not num.isdigit() or owner.strip()!=num:
+            raise GcloudError("Dedicated pilot bucket ownership did not match; no bucket settings changed.")
+        _gcloud("storage","buckets","update",bucket,"--versioning",project=project)
     member = f"principalSet://iam.googleapis.com/{pool}/*"
     verb = ("update-oidc" if _exists("iam", "workload-identity-pools", "providers", "describe",
                                      PROVIDER_ID, "--location", "global",
-                                     "--workload-identity-pool", POOL_ID, project=project)
+                                     "--workload-identity-pool", pool_id, project=project,
+                                     strict=namespace is not None)
             else "create-oidc")
     try:
         _gcloud("iam", "workload-identity-pools", "providers", verb, PROVIDER_ID,
-                "--location", "global", "--workload-identity-pool", POOL_ID,
+                "--location", "global", "--workload-identity-pool", pool_id,
                 "--issuer-uri", "https://confidentialcomputing.googleapis.com/",
                 "--allowed-audiences", "https://sts.googleapis.com",
                 "--attribute-mapping", "google.subject=assertion.sub",
@@ -248,12 +338,12 @@ def setup_provider_cloud(project: str, digest: str, workload_sa: str, gpu_previe
                 f"Confidential Space) for project {project}, then run the same command again.") from None
         raise
     # Decrypt the bundle; encrypt + decrypt the node's own state (quotas, final counts).
-    _gcloud("kms", "keys", "add-iam-policy-binding", "data", "--keyring", "bmb",
+    _gcloud("kms", "keys", "add-iam-policy-binding", "data", "--keyring", ring,
             "--location", region, "--member", member,
             "--role", "roles/cloudkms.cryptoKeyEncrypterDecrypter", project=project)
     _gcloud("storage", "buckets", "add-iam-policy-binding", bucket, "--member", member,
             "--role", "roles/storage.objectAdmin", project=project)
-    return {"PROVIDER_PROJECT_NUMBER": num, "POOL": POOL_ID, "PROVIDER_ID": PROVIDER_ID,
+    return {"PROVIDER_PROJECT_NUMBER": num, "POOL": pool_id, "PROVIDER_ID": PROVIDER_ID,
             "KEY": key, "BUCKET": bucket}
 
 
@@ -272,6 +362,22 @@ def upload_sealed(project: str, key: str, bucket: str, task: str, plaintext: byt
                 project=project)
 
 
+def upload_stream(project, key, bucket, task_dir, data_dir, node, task_files):
+    """Publish key envelope and payload as one atomically finalized GCS object."""
+    dek = os.urandom(32)
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        # The previous provider client used a temporary plaintext DEK file.
+        # Pass it via stdin instead. Only its KMS ciphertext is written here.
+        _gcloud("kms","encrypt","--key",key,"--plaintext-file=-",
+                "--ciphertext-file",str(t/"wrapped"),project=project,input=dek)
+        path = t/"bundle.sealed"
+        with path.open("xb") as f:
+            pack_stream(f, task_dir, data_dir, node, dek, (t/"wrapped").read_bytes(), task_files)
+        print(f"Encrypted {progress.human_bytes(path.stat().st_size)} locally. Uploading to your bucket.", flush=True)
+        _gcloud("storage","cp",str(path),f"{bucket}/{PREFIX}/{node['task']}.tar.enc",project=project)
+
+
 def cmd_connect_confidential(args) -> None:
     from .cli import SetupSteps
     steps = SetupSteps()
@@ -283,6 +389,11 @@ def cmd_connect_confidential(args) -> None:
 
 
 def _connect_confidential(args, steps) -> None:
+    with contextlib.ExitStack() as scratch:
+        _connect_with_scratch(args, steps, scratch)
+
+
+def _connect_with_scratch(args, steps, scratch) -> None:
     from .cli import _ask, _summary, _user_path, data_problems, write_task_files
     from .config import TaskBinding
     from .contract import Contract
@@ -305,11 +416,24 @@ def _connect_confidential(args, steps) -> None:
 
     steps.at("fetch_task")
     api = HubAPI(hub_url, state.get("secret"))
+    isolated = getattr(args, "require_streaming", False)
     try:
         pkg = api.enrollment(code)
-        conf = api._req("GET", "/v1/confidential")
+        from urllib.parse import quote
+        query = "?task=" + quote(pkg["task"],safe="") if isolated else ""
+        conf = api._req("GET", "/v1/confidential" + query)
     except HubError as e:
         raise SystemExit(f"Couldn't use that connect link: {e}")
+    if isolated and (conf.get("bundle_format") != 2 or conf.get("pilot_task") != pkg["task"]):
+        raise SystemExit("The certified streaming image isn't available. Nothing was uploaded.")
+    expected_image = getattr(args, "expect_image_digest", None)
+    if expected_image and conf.get("digest") != expected_image:
+        raise SystemExit("The image changed after provenance verification. Nothing was uploaded; retry verification.")
+    if isolated and set(state.get("tasks",{})) - {pkg["task"]}:
+        raise SystemExit("This installation serves other tasks. Use a separate BMB_DIR for this enrollment.")
+    expected = getattr(args, "expect_contract_sha256", None)
+    if expected and hashlib.sha256(pkg["files"]["contract.yaml"].encode()).hexdigest() != expected:
+        raise SystemExit("The task revision changed. Nothing was uploaded; contact the operator.")
     # Remember the hub and project now, so the next task's bare code works even if
     # this one stops at a data problem or isn't approved.
     state.update(hub=hub_url, project=project, region=region)
@@ -328,15 +452,41 @@ def _connect_confidential(args, steps) -> None:
         data_bytes = progress.size_of(_user_path(args.data)) if _user_path(args.data).exists() else 0
         t0 = progress.step(f"Checking your data ({progress.human_bytes(data_bytes)}) and preparing it "
                            "on this computer", progress.transfer_estimate(data_bytes, mb_per_s=25))
-        inputs_dir, answers, n_rows = prepare(contract, _user_path(args.data), data_dir)
-        test_dir = None
-        if contract.split:
-            inputs_dir, test_dir, n_val, n_test = apply_split(contract, data_dir)
-        binding = TaskBinding(task, task_dir, inputs_dir / "samples.parquet", answers, contract,
-                              inputs_dir, data_dir / "answers_files"
-                              if (data_dir / "answers_files").exists() else None, test_dir)
-        if problems := data_problems(binding):
-            raise DataError(problems)
+        from . import large_prepare
+        source = _user_path(args.data)
+        if isolated and large_prepare.supported(contract, source):
+            data_dir.parent.mkdir(parents=True, exist_ok=True)
+            data_dir = Path(scratch.enter_context(tempfile.TemporaryDirectory(dir=data_dir.parent)))
+            inputs_dir, test_dir, n_val, n_test = large_prepare.prepare_split(contract, source, data_dir)
+            n_rows = n_val + n_test
+        else:
+            inputs_dir, answers, n_rows = prepare(contract, source, data_dir)
+            test_dir = None
+            if contract.split:
+                inputs_dir, test_dir, n_val, n_test = apply_split(contract, data_dir)
+            binding = TaskBinding(task, task_dir, inputs_dir / "samples.parquet", answers, contract,
+                                  inputs_dir, data_dir / "answers_files"
+                                  if (data_dir / "answers_files").exists() else None, test_dir)
+            if problems := data_problems(binding):
+                raise DataError(problems)
+        if isolated:
+            # A vector needs one float64 per label in canonical predictions,
+            # irrespective of how small the predictions parquet compresses.
+            vector_bytes = sum(8*f.length for f in contract.outputs if f.type=="vector")
+            counts = (("validation", n_val), ("test", n_test)) if contract.split else (("validation", n_rows),)
+            for split, count in counts:
+                if count * vector_bytes > contract.limits_for(split,sealed=True).max_predictions_mb << 20:
+                    raise DataError([f"Full {split} predictions exceed this task's output limit. "
+                                     "Contact the benchmark operator; do not trim the cohort."])
+            dirs = ("inputs_validation","inputs_test","inputs","answers.parquet","answers_files")
+            footprint = sum(progress.size_of(data_dir / d) for d in dirs if (data_dir/d).exists())
+            footprint += sum((task_dir / name).stat().st_size for name in pkg["files"])
+            if footprint > 88 << 30:
+                raise DataError(["Cohort exceeds the streamed worker's plaintext capacity. "
+                                 "Contact the operator; nothing was uploaded."])
+            if shutil.disk_usage(tempfile.gettempdir()).free < footprint + (128 << 20):
+                raise DataError(["Insufficient local scratch space for the encrypted upload. "
+                                 "Set TMPDIR to a private volume with more space and retry."])
     except DataError as e:
         print("\nThere's a problem with your data:")
         for p in e.problems:
@@ -344,7 +494,8 @@ def _connect_confidential(args, steps) -> None:
         raise SystemExit("\nFix it and run the same command again.")
     progress.done(t0, f"Your data looks good ({n_rows:,} rows)")
     if contract.split:
-        print(f"✓ Split at random on this machine: {n_val:,} validation rows (scored during the "
+        method = "Used your split" if contract.split.by_column else "Split at random"
+        print(f"✓ {method} on this machine: {n_val:,} validation rows (scored during the "
               f"benchmark), {n_test:,} test rows (held out for final evaluations)")
 
     steps.at("review")
@@ -357,14 +508,43 @@ def _connect_confidential(args, steps) -> None:
     if conf.get("source"):
         repo, _, commit = conf["source"].rpartition("@")
         print(f"                       built by Google Cloud Build from {repo}/tree/{commit}\n"
-              f"                       (check it: curl -fsSL {hub_url}/verify-image.sh | sh)")
+              f"                       (check it: curl -fsSL {hub_url}/verify-image.sh{query} | sh)")
     print()
     if not args.yes and _ask("Approve, encrypt and upload? [y/N] ") not in ("y", "yes"):
         raise SystemExit("Nothing was uploaded or shared. Run the same command again whenever you're ready.")
 
+    extra = {}
+    if isolated:
+        namespace = hashlib.sha256(("bmb-stream:"+code).encode()).hexdigest()[:16]
+        ring = "bmb-s-"+namespace
+        reservation = {"namespace":namespace, "project":project, "region":region}
+        saved = state.get("stream_resources",{}).get(task)
+        if saved and saved != reservation:
+            raise SystemExit("This pilot's resource namespace belongs to a different project or region. Stopped.")
+        if not saved:
+            _enable_provider_apis(project)
+            if (_exists("storage","buckets","describe",f"gs://{project}-{ring}",project=project,strict=True)
+                    or _exists("kms","keyrings","describe",ring,"--location",region,project=project,strict=True)
+                    or _exists("iam","workload-identity-pools","describe",ring,"--location","global",project=project,strict=True)):
+                raise SystemExit("Dedicated names were already in use. No resources were adopted or changed. "
+                                 "Retry from the original pilot installation, or contact the operator.")
+            state.setdefault("stream_resources",{})[task]=reservation
+            state_path.write_text(json.dumps(state,indent=2))
+            os.chmod(state_path,0o600)
+        created = state.setdefault("stream_created",{}).setdefault(task,[])
+        def record_created(name):
+            created.append(name)
+            with tempfile.NamedTemporaryFile(mode="w", dir=home, delete=False) as f:
+                json.dump(state, f)
+            os.replace(f.name, state_path)
+        extra={"namespace":namespace, "created":created, "record_created":record_created}
     steps.at("activate")
     try:
-        creds = HubAPI(hub_url, state.get("secret")).activate(code, f"sealed-{project}")
+        client = HubAPI(hub_url, state.get("secret"))
+        if isolated:
+            creds = client._req("POST",f"/v1/enroll/{code}",{"name":f"sealed-{project}","isolated":True})
+        else:
+            creds = client.activate(code, f"sealed-{project}")
     except HubError as e:
         raise SystemExit(f"Couldn't finish connecting: {e}")
     state.update(hub=hub_url, project=project, node_id=creds["node_id"])
@@ -380,7 +560,7 @@ def _connect_confidential(args, steps) -> None:
                        "1-2 minutes the first time, seconds after")
     try:
         ptr = setup_provider_cloud(project, conf["digest"], conf["workload_sa"],
-                                   bool(conf.get("gpu_preview")), region)
+                                   bool(conf.get("gpu_preview")), region, **extra)
     except GcloudError as e:
         if "constraints/gcp.resourceLocations" in str(e):
             steps.reason = "region_blocked"
@@ -393,10 +573,14 @@ def _connect_confidential(args, steps) -> None:
     node = {"hub": hub_url, "node_id": state["node_id"], "secret": state["secret"], "task": task,
             "package_version": int(pkg.get("version", 1))}
     steps.at("upload")
-    sealed = pack(task_dir, data_dir, node)
-    t0 = progress.step(f"Encrypting on this computer and uploading {progress.human_bytes(len(sealed))}",
-                       progress.transfer_estimate(len(sealed), mb_per_s=10))
-    upload_sealed(project, ptr["KEY"], ptr["BUCKET"], task, sealed)
+    if isolated:
+        t0 = progress.step("Encrypting the cohort in chunks, then uploading to your bucket")
+        upload_stream(project, ptr["KEY"], ptr["BUCKET"], task_dir, data_dir, node, pkg["files"])
+    else:
+        sealed = pack(task_dir, data_dir, node)
+        t0 = progress.step(f"Encrypting on this computer and uploading {progress.human_bytes(len(sealed))}",
+                           progress.transfer_estimate(len(sealed), mb_per_s=10))
+        upload_sealed(project, ptr["KEY"], ptr["BUCKET"], task, sealed)
     progress.done(t0, "Encrypted copy uploaded")
     steps.at("notify")
     try:
@@ -407,7 +591,7 @@ def _connect_confidential(args, steps) -> None:
     print(f"\n✓ Connected. Task '{task}' is sealed in {ptr['BUCKET']} and goes live on "
           "BioModelBench's sealed machine.")
     print("  Nothing runs on your side. To stop everything at any time, disable your key:\n"
-          f"    gcloud kms keys versions disable 1 --key data --keyring bmb --location {region} "
+          f"    gcloud kms keys versions disable 1 --key data --keyring {ptr['KEY'].split('/')[-3] if '/' in ptr['KEY'] else 'bmb'} --location {region} "
           f"--project {project}")
 
 
@@ -514,11 +698,29 @@ def unseal(env: dict, root: Path):
         if not blob.name.endswith(".tar.enc"):
             continue
         task = blob.name[len(PREFIX) + 1:-len(".tar.enc")]
-        wrapped = bucket.blob(f"{PREFIX}/{task}.dek.enc").download_as_bytes()
-        dek = kms.decrypt(name=env["KEY"], ciphertext=wrapped).plaintext
-        plaintext = decrypt(dek, blob.download_as_bytes(), aad=task)
+        if not task or task in (".", "..") or Path(task).name != task or "\\" in task:
+            raise ValueError("invalid sealed task object name")
         task_dir, data_dir = root / "tasks" / task, root / "private" / task
-        node = unpack(plaintext, task_dir, data_dir)
+        from .sealed_stream import MAGIC
+        def unwrap(wrapped):
+            return kms.decrypt(name=env["KEY"], ciphertext=wrapped).plaintext
+        # Pin every ranged read to the exact generation returned by list_blobs.
+        if blob.generation is None:
+            raise ValueError("cannot pin sealed object generation")
+        with tempfile.TemporaryDirectory(dir=root) as tmp, \
+                blob.open("rb",chunk_size=8 << 20,if_generation_match=blob.generation) as src:
+            td, dd = Path(tmp)/"task", Path(tmp)/"data"
+            prefix = src.read(len(MAGIC))
+            if prefix == MAGIC:
+                node = unpack_stream(src,task,unwrap,td,dd)
+            else:
+                wrapped = bucket.blob(f"{PREFIX}/{task}.dek.enc").download_as_bytes()
+                node = unpack(decrypt(unwrap(wrapped),prefix + src.read(),aad=task),td,dd)
+            if node.get("task") != task:
+                raise ValueError("sealed task mismatch")
+            for source, target in ((td,task_dir),(dd,data_dir)):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source.rename(target)
         if node.get("task") != task:
             raise ValueError(f"sealed bundle {task} names task {node.get('task')}")
         tasks[task] = (task_dir, data_dir, node)
@@ -718,6 +920,9 @@ def add_parsers(sub) -> None:
     p.add_argument("code", help="the code from BioModelBench's email")
     p.add_argument("--data", required=True, help="your data file or folder")
     p.add_argument("--project", help="your Google Cloud project id (remembered)")
+    p.add_argument("--require-streaming", action="store_true", help="refuse the older single-call upload")
+    p.add_argument("--expect-contract-sha256", help="refuse an unexpected task revision before preparing data")
+    p.add_argument("--expect-image-digest", help="require the verified worker image digest before any approval")
     p.add_argument("--region", help=f"where your key and encrypted data are kept (default "
                                     f"{LOCATION}; remembered)")
     p.add_argument("--dir", default=os.environ.get("BMB_CONFIDENTIAL_DIR", "~/bmb-confidential"))

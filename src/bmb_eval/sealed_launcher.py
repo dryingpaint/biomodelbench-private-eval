@@ -36,6 +36,7 @@ FLEX_WAIT_S = 20 * 60    # how long a Flex-start request waits for capacity
 MAX_RUN_S = 3 * 24 * 3600   # Flex-start VMs end after this (the node normally exits when idle)
 LIVE = ("PROVISIONING", "STAGING", "RUNNING", "PENDING", "REPAIRING")
 TMPFS_BYTES = 32 << 30
+STREAM_TMPFS_BYTES = 96 << 30   # ceiling, not a reservation; only for the opt-in image
 API = "https://compute.googleapis.com/compute/v1"
 
 
@@ -81,7 +82,8 @@ def instance_name(node_id: str) -> str:
 def instance_body(name: str, zone: str, model: str, project: str, conf: dict, pointers: dict) -> dict:
     meta = {"tee-image-reference": conf["image"], "tee-restart-policy": "Never",
             "tee-install-gpu-driver": "true",
-            "tee-mount": f"type=tmpfs,source=tmpfs,destination=/run/tmp,size={TMPFS_BYTES}",
+            "tee-mount": "type=tmpfs,source=tmpfs,destination=/run/tmp,size=" +
+                         str(STREAM_TMPFS_BYTES if conf.get("bundle_format") == 2 else TMPFS_BYTES),
             **{f"tee-env-{k}": v for k, v in pointers.items() if k != "digest"}}
     sched = {"onHostMaintenance": "TERMINATE", "provisioningModel": model, "automaticRestart": False,
              "instanceTerminationAction": "DELETE"}
@@ -108,7 +110,8 @@ def instance_body(name: str, zone: str, model: str, project: str, conf: dict, po
         "serviceAccounts": [{"email": conf["workload_sa"],
                              "scopes": ["https://www.googleapis.com/auth/cloud-platform"]}],
         "metadata": {"items": [{"key": k, "value": v} for k, v in meta.items()]},
-        "labels": {"bmb-role": "sealed-node"},
+        "labels": {"bmb-role": "sealed-node", **({"bmb-pilot-node": pointers["BMB_NODE_ID"]}
+                   if conf.get("pilot_task") else {})},
         **extra,
     }
 
@@ -118,11 +121,20 @@ def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
     """(Re)create a sealed node's VM wherever there's capacity, trying PLACES from
     `start_at`. Returns {zone, model, place} or {error}, or {state: "waiting"} if
     a VM (or a Flex-start request still waiting for capacity) already exists."""
+    if conf.get("pilot_task"):
+        assigned = conf.get("pilot_project")
+        if not assigned or assigned == _project() or (project and project != assigned):
+            return {"error": "Dedicated pilot compute is not configured; shared GPU capacity was not used."}
+        project = assigned
     project = project or _project()
     name = instance_name(node_id)
     errors = []
     for zone in dict.fromkeys(z for z, _ in PLACES):
         inst = _call("GET", f"{API}/projects/{project}/zones/{zone}/instances/{name}")
+        if conf.get("pilot_task") and inst.get("error", {}).get("code") != 404:
+            if (inst.get("labels", {}).get("bmb-pilot-node") != node_id or
+                    inst.get("status") not in (*LIVE, "TERMINATED", "STOPPED", "SUSPENDED")):
+                return {"error": "Could not confirm pilot VM ownership; nothing was replaced."}
         if inst.get("status") in LIVE:
             return {"state": "waiting", "zone": zone, "status": inst["status"]}
         if "error" not in inst:                            # a stopped copy: replace it
@@ -141,7 +153,16 @@ def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
         errors.append(f"{zone}/{model}: {msg}")
         # A failed create can leave a stopped instance that still holds GPU quota:
         # remove it before trying the next place.
-        _wait(_call("DELETE", f"{API}/projects/{project}/zones/{zone}/instances/{name}"))
+        instance_url = f"{API}/projects/{project}/zones/{zone}/instances/{name}"
+        if conf.get("pilot_task"):
+            existing = _call("GET", instance_url)
+            if existing.get("error", {}).get("code") != 404:
+                if (existing.get("labels", {}).get("bmb-pilot-node") != node_id
+                        or existing.get("status") not in ("TERMINATED","STOPPED","SUSPENDED")):
+                    return {"error": "Pilot VM name is occupied or its state could not be verified. Stopped."}
+                _wait(_call("DELETE", instance_url))
+        else:
+            _wait(_call("DELETE", instance_url))
         if not any(k in msg for k in ("QUOTA", "Quota", "STOCKOUT", "stockout", "unavailable",
                                       "does not have enough resources", "ZONE_RESOURCE_POOL_EXHAUSTED")):
             break                                         # not a capacity problem: don't spray zones
@@ -160,13 +181,22 @@ def remove_stopped(store, now: float | None = None, project: str | None = None) 
         rec = store.setting(f"sealed_launch:{nid}") or {}
         if not rec.get("zone") or rec.get("removed") or now - rec.get("at", 0) < COOLDOWN_S:
             continue
-        project = project or _project()
-        url = f"{API}/projects/{project}/zones/{rec['zone']}/instances/{instance_name(nid)}"
+        isolated = store.setting("sealed_isolation:"+nid)
+        if isolated:
+            target = rec.get("pilot_project")
+            if not target or target == _project():
+                continue
+        else:
+            target = project or _project()
+        url = f"{API}/projects/{target}/zones/{rec['zone']}/instances/{instance_name(nid)}"
         inst = _call("GET", url)
         status = inst.get("status")
         if status in LIVE or (not status and inst.get("error", {}).get("code") != 404):
             continue                                   # running, or the API call failed: later
         if status:                                     # TERMINATED, STOPPED, SUSPENDED...
+            if isolated and (inst.get("labels", {}).get("bmb-pilot-node") != nid or
+                             status not in ("TERMINATED","STOPPED","SUSPENDED")):
+                continue
             _wait(_call("DELETE", url))
             n += 1
         store.set_setting(f"sealed_launch:{nid}", {**rec, "removed": now})
@@ -189,6 +219,18 @@ def reclaim(store, now: float | None = None) -> int:
     return n
 
 
+def approved_image(store, pointers, node_id):
+    """Only explicitly isolated nodes use a pilot image. All other routing stays unchanged."""
+    isolated = store.setting("sealed_isolation:"+node_id)
+    if not isolated:
+        return store.setting("confidential")
+    wanted = pointers.get("digest","")
+    history = store.setting("sealed_pilot_digest:"+isolated["task"]+":"+wanted)
+    if history and history["digest"] == wanted and history["pilot_task"]==isolated["task"]:
+        return history
+    raise ValueError("no registered image matches the provider-approved digest; reapprove before launch")
+
+
 def due(store, now: float | None = None, digest: str | None = None) -> list[tuple[str, dict]]:
     """Sealed nodes with queued work that are offline and not launched recently.
     A node that refused work (e.g. its self-test failed) on the current image
@@ -201,7 +243,8 @@ def due(store, now: float | None = None, digest: str | None = None) -> list[tupl
                          "WHERE t.node_id=? AND s.status='queued'", (nid,), one=True)[0]
         rec = store.setting(f"sealed_launch:{nid}") or {}
         wait = RETRY_S if rec.get("error") else COOLDOWN_S
-        if "refused" in json.loads(st or "{}") and digest and rec.get("digest") == digest:
+        desired = json.loads(ptr).get("digest") if store.setting("sealed_isolation:"+nid) else digest
+        if "refused" in json.loads(st or "{}") and desired and rec.get("digest") == desired:
             continue
         if queued and (not seen or now - seen > OFFLINE_S) and now - rec.get("at", 0) > wait:
             out.append((nid, json.loads(ptr)))
@@ -221,9 +264,16 @@ def loop(store, every_s: int = 60) -> threading.Thread:
                     store.set_setting(f"sealed_launch:{nid}", {**prev, "at": time.time(), "state": "launching"})
                     # Reuse the place that last worked; after a failure, start after it.
                     start = prev.get("place", 0) + (1 if prev.get("error") else 0)
-                    res = launch(nid, ptr, conf, start_at=start)
+                    try:
+                        selected = approved_image(store, ptr, nid)
+                    except ValueError as e:
+                        store.set_setting(f"sealed_launch:{nid}", {"at":time.time(),"error":str(e)})
+                        continue
+                    res = launch(nid, ptr, selected, start_at=start)
                     store.set_setting(f"sealed_launch:{nid}", {"at": time.time(), **res,
-                                                               "digest": conf.get("digest")})
+                                                               **({"pilot_project":selected.get("pilot_project")}
+                                                                  if selected.get("pilot_task") else {}),
+                                                               "digest": selected["digest"]})
             except Exception as e:              # never take the hub down
                 store.set_setting("sealed_launch:last_error", {"at": time.time(), "error": repr(e)[:300]})
             time.sleep(every_s)

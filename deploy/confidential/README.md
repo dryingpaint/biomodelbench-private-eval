@@ -41,6 +41,52 @@ bmb-hub status                                         # node status, launches
 
 ## Limits
 
+### Large provider cohorts
+
+The pilot is opt-in at both ends. After verifying the new image and its
+provenance, the operator uses `confidential-image --for-task TASK --stream-bundles
+--pilot-project DEDICATED_PROJECT`. Once scoped, old clients cannot claim the enrollment.
+Global streaming publication is refused. The pilot's scoped
+`/v1/confidential?task=TASK` must advertise `"bundle_format": 2` and the matching
+task. The default configuration and provenance are not overwritten. Keep the
+existing images available. No bucket migration, provider reapproval or worker
+restart is required for existing connections to keep their default configuration.
+
+The pilot provider uses a fresh installation directory and `--require-streaming`
+on its unclaimed connect code. The hub refuses to repurpose a bound node or
+bind other tasks to the dedicated node. The provider provisions its own
+enrollment-specific bucket, KMS key ring and workload-identity pool, distinct
+from all legacy resources even within the same project. The dedicated bucket
+retains prior object generations. Never point this rollout at an existing
+provider bucket, rebind another provider's IAM, or move old data.
+
+To run pilot jobs also specify an operator-approved, **separate**
+`--pilot-project` with its own H100 quota, networking and workload service
+account. Neither manual nor automatic pilot launches fall back to the default
+hub project's GPU. Without dedicated compute the pilot cannot run evaluations.
+
+The streamed wire format uses libsodium secretstream (XChaCha20-Poly1305)
+with 4 MiB records, the task as associated data and a required authenticated
+final record. One GCS object contains the KMS-wrapped data key and ciphertext;
+an incomplete replacement is not published as a new object. Readers pin
+the object generation, unpack into fresh enclave tmpfs, check completion,
+and only then expose task/data paths to the worker. The new reader also
+accepts existing AES-GCM bundles. The client needs local temporary disk for
+one encrypted copy (`TMPDIR` may be set); use the same **prepared** folder on
+retry. A new invocation may reseal/retransfer; no cross-invocation resume guarantee.
+
+Stream-enabled H100 workers get a 96 GiB tmpfs ceiling. The client declines
+cohorts above 88 GiB of uncompressed task/data files (leaving reserve for
+the node), or fixed-vector outputs guaranteed to exceed the task budget.
+Confirm inference, compressor scratch, memory, scorer timeout and prediction
+limits separately: a successful upload is not a successful evaluation.
+
+Offline load probe (synthetic only, needs about 56 GiB free):
+`python deploy/confidential/probe/large_bundle.py --gib 24`.
+Before rollout, run the same workflow against the simulator provider in GCP
+on the **production attested** digest, with a fresh key, a validation run and
+a held-out final. Check an existing connection still launches its approved digest.
+
 - **GPU Confidential Space is a Google preview** (`EXPERIMENTAL` image).
   Providers opt in, and their rule then also requires the H100 to attest
   confidential mode.

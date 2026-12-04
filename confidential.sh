@@ -60,7 +60,11 @@ if [ ! -x "$DIR/.venv/bin/python" ] && ! "$DIR/bin/uv" venv -q --python 3.12 "$D
   echo "Couldn't install Python 3.12 (downloaded through $HUB)." >&2
   exit 1
 fi
-if ! VIRTUAL_ENV="$DIR/.venv" "$DIR/bin/uv" pip install -q "$DIR/app[seal]"; then
+extras=seal
+for arg do
+  if [ "$arg" = "--require-streaming" ]; then extras=seal,stream; fi
+done
+if ! VIRTUAL_ENV="$DIR/.venv" "$DIR/bin/uv" pip install -q "$DIR/app[$extras]"; then
   echo "Couldn't download Python packages from ${UV_DEFAULT_INDEX:-PyPI (pypi.org, files.pythonhosted.org)}." >&2
   echo "If your network uses a PyPI mirror, run: export PIP_INDEX_URL=<its URL>, then the same command again." >&2
   exit 1

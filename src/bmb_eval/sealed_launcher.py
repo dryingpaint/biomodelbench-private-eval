@@ -253,7 +253,8 @@ def loop(store, every_s: int = 60) -> threading.Thread:
                         continue
                     res = launch(nid, ptr, selected, start_at=start)
                     store.set_setting(f"sealed_launch:{nid}", {"at": time.time(), **res,
-                                                               "pilot_project": selected.get("pilot_project"),
+                                                               **({"pilot_project":selected.get("pilot_project")}
+                                                                  if selected.get("pilot_task") else {}),
                                                                "digest": selected["digest"]})
             except Exception as e:              # never take the hub down
                 store.set_setting("sealed_launch:last_error", {"at": time.time(), "error": repr(e)[:300]})

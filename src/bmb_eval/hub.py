@@ -760,9 +760,10 @@ class HubStore:
             pinned = self.setting("sealed_isolation:"+node_id)
             if pinned and (not isolated or pinned["task"]!=task):
                 raise KeyError("This node is dedicated to an isolated enrollment")
-            served = {x[0] for x in self.q("SELECT task FROM node_tasks WHERE node_id=?", (node_id,))}
-            if isolated and (served-{task} or (not pinned and served)):
-                raise KeyError("Existing node cannot be repurposed; use a dedicated enrollment")
+            if isolated:
+                served = {x[0] for x in self.q("SELECT task FROM node_tasks WHERE node_id=?", (node_id,))}
+                if served-{task} or (not pinned and served):
+                    raise KeyError("Existing node cannot be repurposed; use a dedicated enrollment")
         owners = {r[0] for r in self.q("SELECT node_id FROM node_tasks WHERE task=?", (task,))}
         extra = self.q("SELECT extra FROM enrollments WHERE code=?", (code,), one=True)[0]
         out = {"task": task}

@@ -240,6 +240,7 @@ def due(store, now: float | None = None, digest: str | None = None) -> list[tupl
     A node that refused work (e.g. its self-test failed) on the current image
     isn't relaunched: it would only refuse again, on an H100, every cooldown."""
     now = now or time.time()
+    from .enable_canary import TASK as manual_canary
     out = []
     for nid, seen, ptr, st in store.q("SELECT id, last_seen, confidential, status FROM nodes "
                                       "WHERE confidential IS NOT NULL"):
@@ -248,6 +249,8 @@ def due(store, now: float | None = None, digest: str | None = None) -> list[tupl
         rec = store.setting(f"sealed_launch:{nid}") or {}
         wait = RETRY_S if rec.get("error") else COOLDOWN_S
         isolated = store.setting("sealed_isolation:"+nid)
+        if isolated and isolated.get("task") == manual_canary:
+            continue  # manual only: never retry on the shared GPU
         if isolated and (store.setting("sealed_pilot:" + isolated["task"]) or {}).get("upload_only"):
             continue
         desired = json.loads(ptr).get("digest") if isolated else digest

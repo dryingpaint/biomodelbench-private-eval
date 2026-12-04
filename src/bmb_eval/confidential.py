@@ -517,6 +517,9 @@ def _connect_with_scratch(args, steps, scratch) -> None:
     if conf.get("upload_only"):
         print("Encrypted upload only. Evaluation compute is disabled; no job will run on upload.")
     print("\n" + _summary(contract, n_rows))
+    if atlas_mapping is not None and contract.split:
+        visible = ", ".join(m.name for m in contract.metrics if not m.final_only)
+        print(f"  Validation returns:  {visible}. All other listed metrics are final-test only.")
     print(f"  Runs on:             BioModelBench's sealed machine (Google Confidential Space, "
           f"{conf.get('hardware', 'NVIDIA H100')}). Your data is encrypted with your own key in\n"
           f"                       your own Google Cloud project, and only this exact software can "

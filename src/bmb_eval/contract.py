@@ -425,6 +425,14 @@ def _check_numbers(f: Field, arr: np.ndarray) -> str | None:
 
 def _check_column(f: Field, s: pd.Series) -> str | None:
     """Return a reason code if the column violates the field spec, else None."""
+    # Stacking one vector (or flattening a nested list) per sample can create
+    # multiple cohort-sized temporaries. These checks are independent by row.
+    if f.type in ("vector", "list") and len(s) > 4096:
+        for start in range(0,len(s),4096):
+            reason = _check_column(f,s.iloc[start:start+4096])
+            if reason:
+                return reason
+        return None
     if f.type == "any":
         return None
     if f.type == "vector":

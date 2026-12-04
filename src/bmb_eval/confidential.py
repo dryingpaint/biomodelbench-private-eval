@@ -27,6 +27,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
+import gzip
+import hashlib
 import io
 import json
 import os
@@ -84,13 +87,20 @@ def pack(task_dir: Path, data_dir: Path, node: dict) -> bytes:
 def unpack(plaintext: bytes, task_dest: Path, data_dest: Path) -> dict:
     """Extract a sealed bundle; returns node.json. Rejects links and paths
     outside task/ and data/."""
+    with gzip.GzipFile(fileobj=io.BytesIO(plaintext), mode="rb") as src:
+        return _unpack_tar(src, task_dest, data_dest)
+
+
+def _unpack_tar(src, task_dest, data_dest):
     node = None
-    with tarfile.open(fileobj=io.BytesIO(plaintext), mode="r:gz") as tar:
-        for m in tar.getmembers():
+    with tarfile.open(fileobj=src, mode="r|", bufsize=256 << 10) as tar:
+        for m in tar:
             parts = Path(m.name).parts
             if m.name.startswith("/") or ".." in parts or not (m.isfile() or m.isdir()):
                 raise ValueError(f"unsafe member in sealed bundle: {m.name!r}")
             if m.name == "node.json":
+                if node is not None or not m.isfile() or m.size > 64 << 10:
+                    raise ValueError("invalid sealed bundle metadata")
                 node = json.loads(tar.extractfile(m).read())
                 continue
             top, rest = parts[0], Path(*parts[1:]) if len(parts) > 1 else Path()
@@ -108,6 +118,51 @@ def unpack(plaintext: bytes, task_dest: Path, data_dest: Path) -> dict:
     if node is None:
         raise ValueError("sealed bundle has no node.json")
     return node
+
+
+def pack_stream(out, task_dir, data_dir, node, key, wrapped, task_files):
+    """Only authenticated ciphertext reaches out; no full tar or plaintext copy on disk."""
+    from .sealed_stream import Writer
+    enc = Writer(out, node["task"], key, wrapped)
+    with gzip.GzipFile(fileobj=enc, mode="wb", compresslevel=1, mtime=0) as gz, \
+            tarfile.open(fileobj=gz, mode="w|", bufsize=256 << 10, dereference=True) as tar:
+        def add(path, name, base):
+            if path.is_symlink() or not path.resolve().is_relative_to(base.resolve()):
+                raise ValueError("link in approved data or task")
+            if not path.is_dir() and not path.is_file():
+                raise ValueError("expected regular file or directory")
+            tar.add(path, name, recursive=False)
+        for name in sorted(task_files):
+            if Path(name).is_absolute() or ".." in Path(name).parts:
+                raise ValueError("invalid task file name")
+            add(task_dir / name, "task/" + name, task_dir)
+        for name in ("inputs_validation","inputs_test","inputs","answers.parquet","answers_files"):
+            top = data_dir / name
+            if top.exists():
+                add(top, "data/" + name, data_dir)
+                if top.is_dir():
+                    for path in sorted(top.rglob("*")):
+                        add(path, "data/" + path.relative_to(data_dir).as_posix(), data_dir)
+        raw = json.dumps(node).encode()
+        ti = tarfile.TarInfo("node.json")
+        ti.size = len(raw)
+        tar.addfile(ti, io.BytesIO(raw))
+    enc.finish()
+
+
+def unpack_stream(src, task, unwrap, task_dir, data_dir):
+    """Caller uses a fresh enclave-only staging folder; never serve a partial result."""
+    from .sealed_stream import Reader
+    with io.BufferedReader(Reader(src, task, unwrap)) as frames, \
+            gzip.GzipFile(fileobj=frames, mode="rb") as gz:
+        node = _unpack_tar(gz, task_dir, data_dir)
+        # Tar readers stop at an end marker. Also check gzip's checksum and
+        # secretstream's required final record before publishing extracted files.
+        while gz.read(1 << 20):
+            pass
+        if not frames.raw.done or node.get("task") != task:
+            raise ValueError("incomplete or mismatched sealed bundle")
+        return node
 
 
 def attestation_condition(digest: str, workload_sa: str, gpu_preview: bool) -> str:
@@ -272,6 +327,22 @@ def upload_sealed(project: str, key: str, bucket: str, task: str, plaintext: byt
                 project=project)
 
 
+def upload_stream(project, key, bucket, task_dir, data_dir, node, task_files):
+    """Publish key envelope and payload as one atomically finalized GCS object."""
+    dek = os.urandom(32)
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        # The previous provider client used a temporary plaintext DEK file.
+        # Pass it via stdin instead. Only its KMS ciphertext is written here.
+        _gcloud("kms","encrypt","--key",key,"--plaintext-file=-",
+                "--ciphertext-file",str(t/"wrapped"),project=project,input=dek)
+        path = t/"bundle.sealed"
+        with path.open("xb") as f:
+            pack_stream(f, task_dir, data_dir, node, dek, (t/"wrapped").read_bytes(), task_files)
+        print(f"Encrypted {progress.human_bytes(path.stat().st_size)} locally. Uploading to your bucket.", flush=True)
+        _gcloud("storage","cp",str(path),f"{bucket}/{PREFIX}/{node['task']}.tar.enc",project=project)
+
+
 def cmd_connect_confidential(args) -> None:
     from .cli import SetupSteps
     steps = SetupSteps()
@@ -283,6 +354,11 @@ def cmd_connect_confidential(args) -> None:
 
 
 def _connect_confidential(args, steps) -> None:
+    with contextlib.ExitStack() as scratch:
+        _connect_with_scratch(args, steps, scratch)
+
+
+def _connect_with_scratch(args, steps, scratch) -> None:
     from .cli import _ask, _summary, _user_path, data_problems, write_task_files
     from .config import TaskBinding
     from .contract import Contract
@@ -310,6 +386,11 @@ def _connect_confidential(args, steps) -> None:
         conf = api._req("GET", "/v1/confidential")
     except HubError as e:
         raise SystemExit(f"Couldn't use that connect link: {e}")
+    if getattr(args, "require_streaming", False) and conf.get("bundle_format") != 2:
+        raise SystemExit("The certified streaming image isn't available. Nothing was uploaded.")
+    expected = getattr(args, "expect_contract_sha256", None)
+    if expected and hashlib.sha256(pkg["files"]["contract.yaml"].encode()).hexdigest() != expected:
+        raise SystemExit("The task revision changed. Nothing was uploaded; contact the operator.")
     # Remember the hub and project now, so the next task's bare code works even if
     # this one stops at a data problem or isn't approved.
     state.update(hub=hub_url, project=project, region=region)
@@ -328,15 +409,41 @@ def _connect_confidential(args, steps) -> None:
         data_bytes = progress.size_of(_user_path(args.data)) if _user_path(args.data).exists() else 0
         t0 = progress.step(f"Checking your data ({progress.human_bytes(data_bytes)}) and preparing it "
                            "on this computer", progress.transfer_estimate(data_bytes, mb_per_s=25))
-        inputs_dir, answers, n_rows = prepare(contract, _user_path(args.data), data_dir)
-        test_dir = None
-        if contract.split:
-            inputs_dir, test_dir, n_val, n_test = apply_split(contract, data_dir)
-        binding = TaskBinding(task, task_dir, inputs_dir / "samples.parquet", answers, contract,
-                              inputs_dir, data_dir / "answers_files"
-                              if (data_dir / "answers_files").exists() else None, test_dir)
-        if problems := data_problems(binding):
-            raise DataError(problems)
+        from . import large_prepare
+        source = _user_path(args.data)
+        if conf.get("bundle_format") == 2 and large_prepare.supported(contract, source):
+            data_dir.parent.mkdir(parents=True, exist_ok=True)
+            data_dir = Path(scratch.enter_context(tempfile.TemporaryDirectory(dir=data_dir.parent)))
+            inputs_dir, test_dir, n_val, n_test = large_prepare.prepare_split(contract, source, data_dir)
+            n_rows = n_val + n_test
+        else:
+            inputs_dir, answers, n_rows = prepare(contract, source, data_dir)
+            test_dir = None
+            if contract.split:
+                inputs_dir, test_dir, n_val, n_test = apply_split(contract, data_dir)
+            binding = TaskBinding(task, task_dir, inputs_dir / "samples.parquet", answers, contract,
+                                  inputs_dir, data_dir / "answers_files"
+                                  if (data_dir / "answers_files").exists() else None, test_dir)
+            if problems := data_problems(binding):
+                raise DataError(problems)
+        if conf.get("bundle_format") == 2:
+            # A vector needs one float64 per label in canonical predictions,
+            # irrespective of how small the predictions parquet compresses.
+            vector_bytes = sum(8*f.length for f in contract.outputs if f.type=="vector")
+            counts = (("validation", n_val), ("test", n_test)) if contract.split else (("validation", n_rows),)
+            for split, count in counts:
+                if count * vector_bytes > contract.limits_for(split,sealed=True).max_predictions_mb << 20:
+                    raise DataError([f"Full {split} predictions exceed this task's output limit. "
+                                     "Contact the benchmark operator; do not trim the cohort."])
+            dirs = ("inputs_validation","inputs_test","inputs","answers.parquet","answers_files")
+            footprint = sum(progress.size_of(data_dir / d) for d in dirs if (data_dir/d).exists())
+            footprint += sum((task_dir / name).stat().st_size for name in pkg["files"])
+            if footprint > 88 << 30:
+                raise DataError(["Cohort exceeds the streamed worker's plaintext capacity. "
+                                 "Contact the operator; nothing was uploaded."])
+            if shutil.disk_usage(tempfile.gettempdir()).free < footprint + (128 << 20):
+                raise DataError(["Insufficient local scratch space for the encrypted upload. "
+                                 "Set TMPDIR to a private volume with more space and retry."])
     except DataError as e:
         print("\nThere's a problem with your data:")
         for p in e.problems:
@@ -344,7 +451,8 @@ def _connect_confidential(args, steps) -> None:
         raise SystemExit("\nFix it and run the same command again.")
     progress.done(t0, f"Your data looks good ({n_rows:,} rows)")
     if contract.split:
-        print(f"✓ Split at random on this machine: {n_val:,} validation rows (scored during the "
+        method = "Used your split" if contract.split.by_column else "Split at random"
+        print(f"✓ {method} on this machine: {n_val:,} validation rows (scored during the "
               f"benchmark), {n_test:,} test rows (held out for final evaluations)")
 
     steps.at("review")
@@ -393,10 +501,14 @@ def _connect_confidential(args, steps) -> None:
     node = {"hub": hub_url, "node_id": state["node_id"], "secret": state["secret"], "task": task,
             "package_version": int(pkg.get("version", 1))}
     steps.at("upload")
-    sealed = pack(task_dir, data_dir, node)
-    t0 = progress.step(f"Encrypting on this computer and uploading {progress.human_bytes(len(sealed))}",
-                       progress.transfer_estimate(len(sealed), mb_per_s=10))
-    upload_sealed(project, ptr["KEY"], ptr["BUCKET"], task, sealed)
+    if conf.get("bundle_format") == 2:
+        t0 = progress.step("Encrypting the cohort in chunks, then uploading to your bucket")
+        upload_stream(project, ptr["KEY"], ptr["BUCKET"], task_dir, data_dir, node, pkg["files"])
+    else:
+        sealed = pack(task_dir, data_dir, node)
+        t0 = progress.step(f"Encrypting on this computer and uploading {progress.human_bytes(len(sealed))}",
+                           progress.transfer_estimate(len(sealed), mb_per_s=10))
+        upload_sealed(project, ptr["KEY"], ptr["BUCKET"], task, sealed)
     progress.done(t0, "Encrypted copy uploaded")
     steps.at("notify")
     try:
@@ -514,11 +626,29 @@ def unseal(env: dict, root: Path):
         if not blob.name.endswith(".tar.enc"):
             continue
         task = blob.name[len(PREFIX) + 1:-len(".tar.enc")]
-        wrapped = bucket.blob(f"{PREFIX}/{task}.dek.enc").download_as_bytes()
-        dek = kms.decrypt(name=env["KEY"], ciphertext=wrapped).plaintext
-        plaintext = decrypt(dek, blob.download_as_bytes(), aad=task)
+        if not task or task in (".", "..") or Path(task).name != task or "\\" in task:
+            raise ValueError("invalid sealed task object name")
         task_dir, data_dir = root / "tasks" / task, root / "private" / task
-        node = unpack(plaintext, task_dir, data_dir)
+        from .sealed_stream import MAGIC
+        def unwrap(wrapped):
+            return kms.decrypt(name=env["KEY"], ciphertext=wrapped).plaintext
+        # Pin every ranged read to the exact generation returned by list_blobs.
+        if blob.generation is None:
+            raise ValueError("cannot pin sealed object generation")
+        with tempfile.TemporaryDirectory(dir=root) as tmp, \
+                blob.open("rb",chunk_size=8 << 20,if_generation_match=blob.generation) as src:
+            td, dd = Path(tmp)/"task", Path(tmp)/"data"
+            prefix = src.read(len(MAGIC))
+            if prefix == MAGIC:
+                node = unpack_stream(src,task,unwrap,td,dd)
+            else:
+                wrapped = bucket.blob(f"{PREFIX}/{task}.dek.enc").download_as_bytes()
+                node = unpack(decrypt(unwrap(wrapped),prefix + src.read(),aad=task),td,dd)
+            if node.get("task") != task:
+                raise ValueError("sealed task mismatch")
+            for source, target in ((td,task_dir),(dd,data_dir)):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source.rename(target)
         if node.get("task") != task:
             raise ValueError(f"sealed bundle {task} names task {node.get('task')}")
         tasks[task] = (task_dir, data_dir, node)
@@ -718,6 +848,8 @@ def add_parsers(sub) -> None:
     p.add_argument("code", help="the code from BioModelBench's email")
     p.add_argument("--data", required=True, help="your data file or folder")
     p.add_argument("--project", help="your Google Cloud project id (remembered)")
+    p.add_argument("--require-streaming", action="store_true", help="refuse the older single-call upload")
+    p.add_argument("--expect-contract-sha256", help="refuse an unexpected task revision before preparing data")
     p.add_argument("--region", help=f"where your key and encrypted data are kept (default "
                                     f"{LOCATION}; remembered)")
     p.add_argument("--dir", default=os.environ.get("BMB_CONFIDENTIAL_DIR", "~/bmb-confidential"))

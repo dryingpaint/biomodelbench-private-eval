@@ -41,6 +41,37 @@ bmb-hub status                                         # node status, launches
 
 ## Limits
 
+### Large provider cohorts
+
+The client and image negotiate streaming explicitly. After verifying the new
+image and its provenance, use the usual `confidential-image` command with
+`--stream-bundles`. The advertised configuration must contain
+`"bundle_format": 2` before asking a new provider to seal a large cohort.
+Previously approved nodes retain their published image digest until their
+provider approves a replacement. Keep those image digests available in the registry.
+
+The streamed wire format uses libsodium secretstream (XChaCha20-Poly1305)
+with 4 MiB records, the task as associated data and a required authenticated
+final record. One GCS object contains the KMS-wrapped data key and ciphertext;
+an incomplete replacement is not published as a new object. Readers pin
+the object generation, unpack into fresh enclave tmpfs, check completion,
+and only then expose task/data paths to the worker. The new reader also
+accepts existing AES-GCM bundles. The client needs local temporary disk for
+one encrypted copy (`TMPDIR` may be set); use the same **prepared** folder on
+retry. A new invocation may reseal/retransfer; no cross-invocation resume guarantee.
+
+Stream-enabled H100 workers get a 96 GiB tmpfs ceiling. The client declines
+cohorts above 88 GiB of uncompressed task/data files (leaving reserve for
+the node), or fixed-vector outputs guaranteed to exceed the task budget.
+Confirm inference, compressor scratch, memory, scorer timeout and prediction
+limits separately: a successful upload is not a successful evaluation.
+
+Offline load probe (synthetic only, needs about 56 GiB free):
+`python deploy/confidential/probe/large_bundle.py --gib 24`.
+Before rollout, run the same workflow against the simulator provider in GCP
+on the **production attested** digest, with a fresh key, a validation run and
+a held-out final. Check an existing connection still launches its approved digest.
+
 - **GPU Confidential Space is a Google preview** (`EXPERIMENTAL` image).
   Providers opt in, and their rule then also requires the H100 to attest
   confidential mode.

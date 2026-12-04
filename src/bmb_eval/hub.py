@@ -1764,6 +1764,8 @@ def main(argv=None) -> None:
                    help="ask providers to accept the GPU preview image (H100 in confidential mode)")
     p.add_argument("--source", help="repo@commit the image was built from (deploy/confidential/build.sh)")
     p.add_argument("--provenance", help="Cloud Build SLSA provenance JSON for the image")
+    p.add_argument("--stream-bundles", action="store_true",
+                   help="advertise the authenticated streaming reader (only after image verification)")
 
     p = sub.add_parser("confidential-launch", help="start a sealed node's VM now (normally automatic)")
     p.add_argument("node_id")
@@ -1920,20 +1922,28 @@ def main(argv=None) -> None:
     elif args.cmd == "confidential-image":
         if "@sha256:" not in args.image:
             raise SystemExit("give the image by digest: registry/path@sha256:...")
+        if args.stream_bundles and not (args.source and args.provenance):
+            raise SystemExit("stream-capable images must publish source and provenance")
+        provenance = json.loads(Path(args.provenance).read_text()) if args.provenance else None
+        previous = store.setting("confidential")
+        if previous:
+            store.set_setting("approved_sealed_image:" + previous["digest"], previous)
         store.set_setting("confidential", {
             "image": args.image, "digest": args.image.split("@", 1)[1],
             "workload_sa": args.workload_sa, "hardware": args.hardware,
-            "gpu_preview": args.gpu_preview, "source": args.source})
+            "gpu_preview": args.gpu_preview, "source": args.source,
+            **({"bundle_format": 2} if args.stream_bundles else {})})
         if args.provenance:
-            store.set_setting("confidential_provenance", json.loads(Path(args.provenance).read_text()))
-        print(f"providers now approve {args.image.split('@', 1)[1]}; existing sealed tasks need "
-              "their providers to re-run their connect command")
+            store.set_setting("confidential_provenance", provenance)
+        print(f"New approvals use {args.image.split('@', 1)[1]}; registered nodes remain pinned to "
+              "their provider-approved digest until reconnected.")
     elif args.cmd == "confidential-launch":
-        from .sealed_launcher import launch
+        from .sealed_launcher import launch, approved_image
         row = store.q("SELECT confidential FROM nodes WHERE id=?", (args.node_id,), one=True)
         if not row or not row[0]:
             raise SystemExit(f"node {args.node_id} has no sealed data")
-        res = launch(args.node_id, json.loads(row[0]), store.setting("confidential"))
+        pointers = json.loads(row[0])
+        res = launch(args.node_id, pointers, approved_image(store, pointers))
         store.set_setting(f"sealed_launch:{args.node_id}", {"at": time.time(), **res})
         print(json.dumps(res, indent=2))
     elif args.cmd == "confidential-env":

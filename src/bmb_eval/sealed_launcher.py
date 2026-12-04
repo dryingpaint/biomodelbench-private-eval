@@ -36,6 +36,7 @@ FLEX_WAIT_S = 20 * 60    # how long a Flex-start request waits for capacity
 MAX_RUN_S = 3 * 24 * 3600   # Flex-start VMs end after this (the node normally exits when idle)
 LIVE = ("PROVISIONING", "STAGING", "RUNNING", "PENDING", "REPAIRING")
 TMPFS_BYTES = 32 << 30
+STREAM_TMPFS_BYTES = 96 << 30   # ceiling, not a reservation; only for the opt-in image
 API = "https://compute.googleapis.com/compute/v1"
 
 
@@ -81,7 +82,8 @@ def instance_name(node_id: str) -> str:
 def instance_body(name: str, zone: str, model: str, project: str, conf: dict, pointers: dict) -> dict:
     meta = {"tee-image-reference": conf["image"], "tee-restart-policy": "Never",
             "tee-install-gpu-driver": "true",
-            "tee-mount": f"type=tmpfs,source=tmpfs,destination=/run/tmp,size={TMPFS_BYTES}",
+            "tee-mount": "type=tmpfs,source=tmpfs,destination=/run/tmp,size=" +
+                         str(STREAM_TMPFS_BYTES if conf.get("bundle_format") == 2 else TMPFS_BYTES),
             **{f"tee-env-{k}": v for k, v in pointers.items() if k != "digest"}}
     sched = {"onHostMaintenance": "TERMINATE", "provisioningModel": model, "automaticRestart": False,
              "instanceTerminationAction": "DELETE"}
@@ -189,6 +191,18 @@ def reclaim(store, now: float | None = None) -> int:
     return n
 
 
+def approved_image(store, pointers):
+    """Look up a provider's chosen digest only among operator-published images."""
+    current = store.setting("confidential")
+    wanted = pointers.get("digest")
+    if current and wanted == current["digest"]:
+        return current
+    history = store.setting("approved_sealed_image:" + wanted) if isinstance(wanted,str) else None
+    if history and history["digest"] == wanted:
+        return history
+    raise ValueError("no registered image matches the provider-approved digest; reapprove before launch")
+
+
 def due(store, now: float | None = None, digest: str | None = None) -> list[tuple[str, dict]]:
     """Sealed nodes with queued work that are offline and not launched recently.
     A node that refused work (e.g. its self-test failed) on the current image
@@ -201,7 +215,8 @@ def due(store, now: float | None = None, digest: str | None = None) -> list[tupl
                          "WHERE t.node_id=? AND s.status='queued'", (nid,), one=True)[0]
         rec = store.setting(f"sealed_launch:{nid}") or {}
         wait = RETRY_S if rec.get("error") else COOLDOWN_S
-        if "refused" in json.loads(st or "{}") and digest and rec.get("digest") == digest:
+        desired = json.loads(ptr).get("digest") or digest
+        if "refused" in json.loads(st or "{}") and desired and rec.get("digest") == desired:
             continue
         if queued and (not seen or now - seen > OFFLINE_S) and now - rec.get("at", 0) > wait:
             out.append((nid, json.loads(ptr)))
@@ -221,9 +236,14 @@ def loop(store, every_s: int = 60) -> threading.Thread:
                     store.set_setting(f"sealed_launch:{nid}", {**prev, "at": time.time(), "state": "launching"})
                     # Reuse the place that last worked; after a failure, start after it.
                     start = prev.get("place", 0) + (1 if prev.get("error") else 0)
-                    res = launch(nid, ptr, conf, start_at=start)
+                    try:
+                        selected = approved_image(store, ptr)
+                    except ValueError as e:
+                        store.set_setting(f"sealed_launch:{nid}", {"at":time.time(),"error":str(e)})
+                        continue
+                    res = launch(nid, ptr, selected, start_at=start)
                     store.set_setting(f"sealed_launch:{nid}", {"at": time.time(), **res,
-                                                               "digest": conf.get("digest")})
+                                                               "digest": selected["digest"]})
             except Exception as e:              # never take the hub down
                 store.set_setting("sealed_launch:last_error", {"at": time.time(), "error": repr(e)[:300]})
             time.sleep(every_s)

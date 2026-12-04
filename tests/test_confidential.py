@@ -63,6 +63,10 @@ def test_bwrap_sandbox_command(tmp_path):
                                                                                cmd.index("/bundle") + 1]
     assert not any("nvidia" in c for c in cmd)
     assert "/" not in [cmd[i + 1] for i, c in enumerate(cmd) if c == "--ro-bind"]   # never the whole root
+    assert ["--ro-bind", "/proc", "/proc"] == cmd[cmd.index("/proc") - 1:cmd.index("/proc") + 2]
+    gpu = BwrapSandbox().cmd(entry="predict", mounts=[], env={}, limits=Limits(), gpus=1)
+    # CUDA's confidential-computing mode needs a writable /proc (cuInit 304 otherwise)
+    assert ["--bind", "/proc", "/proc"] == gpu[gpu.index("/proc") - 1:gpu.index("/proc") + 2]
 
 
 def test_gpu_stage_memory_is_watched(tmp_path):

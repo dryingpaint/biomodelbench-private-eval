@@ -76,6 +76,10 @@ To run pilot jobs also specify an operator-approved, **separate**
 account. Neither manual nor automatic pilot launches fall back to the default
 hub project's GPU. Without dedicated compute the pilot cannot run evaluations.
 
+There is a separate [manual synthetic fixture check](enable-fixture/README.md)
+for testing Enable v6 on BMB's H100. It does not enable shared compute for any
+provider, or turn a provider's upload approval into scoring consent.
+
 The streamed wire format uses libsodium secretstream (XChaCha20-Poly1305)
 with 4 MiB records, the task as associated data and a required authenticated
 final record. One GCS object contains the KMS-wrapped data key and ciphertext;

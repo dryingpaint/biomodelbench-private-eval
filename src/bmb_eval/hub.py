@@ -1803,6 +1803,7 @@ def main(argv=None) -> None:
 
     p = sub.add_parser("confidential-launch", help="start a sealed node's VM now (normally automatic)")
     p.add_argument("node_id")
+    sub.add_parser("enable-synthetic-canary", help="manually request one bounded H100 for the BMB-owned v6 fixture")
 
     p = sub.add_parser("confidential-env", help="launch settings for a sealed node (KEY=value lines)")
     p.add_argument("node_id")
@@ -1990,6 +1991,12 @@ def main(argv=None) -> None:
             store.set_setting("confidential_provenance", provenance)
         print(f"providers now approve {args.image.split('@', 1)[1]}; existing sealed tasks need "
               "their providers to re-run their connect command")
+    elif args.cmd == "enable-synthetic-canary":
+        from .enable_canary import run
+        try:
+            print(json.dumps(run(store), indent=2))
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
     elif args.cmd == "confidential-launch":
         from .sealed_launcher import launch, approved_image
         row = store.q("SELECT confidential FROM nodes WHERE id=?", (args.node_id,), one=True)

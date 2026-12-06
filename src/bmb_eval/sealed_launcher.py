@@ -25,6 +25,8 @@ import time
 import urllib.error
 import urllib.request
 
+from . import enable_shared
+
 PLACES = [  # where a3-highgpu-1g Confidential VMs exist: Flex-start first, then Spot
     ("us-central1-a", "FLEX_START"), ("us-east5-a", "FLEX_START"), ("europe-west4-c", "FLEX_START"),
     ("us-central1-a", "SPOT"), ("us-east5-a", "SPOT"), ("europe-west4-c", "SPOT"),
@@ -125,7 +127,10 @@ def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
         return {"error": "Upload only: evaluation compute is disabled."}
     if conf.get("pilot_task"):
         assigned = conf.get("pilot_project")
-        if not assigned or assigned == _project() or (project and project != assigned):
+        host = _project()
+        shared = host == enable_shared.PROJECT and enable_shared.matches(node_id, pointers, conf)
+        if (not assigned or (assigned == host and not shared) or
+                (conf.get("shared_enable_v6") and not shared) or (project and project != assigned)):
             return {"error": "Dedicated pilot compute is not configured; shared GPU capacity was not used."}
         project = assigned
     project = project or _project()
@@ -184,9 +189,14 @@ def remove_stopped(store, now: float | None = None, project: str | None = None) 
         if not rec.get("zone") or rec.get("removed") or now - rec.get("at", 0) < COOLDOWN_S:
             continue
         isolated = store.setting("sealed_isolation:"+nid)
+        if nid == enable_shared.NODE and isolated != enable_shared.ISOLATION:
+            continue
         if isolated:
             target = rec.get("pilot_project")
-            if not target or target == _project():
+            shared = (target == enable_shared.PROJECT and nid == enable_shared.NODE
+                      and isolated == enable_shared.ISOLATION and rec.get("shared_enable_v6") is True
+                      and rec["zone"] in {z for z, _ in PLACES})
+            if not target or (target == _project() and not shared):
                 continue
         else:
             target = project or _project()
@@ -224,12 +234,26 @@ def reclaim(store, now: float | None = None) -> int:
 def approved_image(store, pointers, node_id):
     """Only explicitly isolated nodes use a pilot image. All other routing stays unchanged."""
     isolated = store.setting("sealed_isolation:"+node_id)
+    if node_id == enable_shared.NODE and isolated != enable_shared.ISOLATION:
+        raise ValueError("Enable node no longer has its original isolated enrollment.")
     if not isolated:
         return store.setting("confidential")
-    if (store.setting("sealed_pilot:" + isolated["task"]) or {}).get("upload_only"):
+    current = store.setting("sealed_pilot:" + isolated["task"]) or {}
+    if current.get("upload_only"):
         raise ValueError("Upload only: evaluation compute is disabled.")
     wanted = pointers.get("digest","")
     history = store.setting("sealed_pilot_digest:"+isolated["task"]+":"+wanted)
+    if current.get("shared_enable_v6"):
+        if (isolated != enable_shared.ISOLATION or history != enable_shared.INTAKE
+                or not enable_shared.matches(node_id, pointers, current)
+                or store.q("SELECT node_id,task FROM node_tasks WHERE node_id=? OR task=?",
+                           (node_id, enable_shared.TASK)) != [(node_id, enable_shared.TASK)]
+                or store.q("SELECT version FROM enrollments WHERE task=? AND used_by=? AND extra=0",
+                           (enable_shared.TASK,node_id)) != [(6,)]):
+            raise ValueError("Shared dispatch requires the original Enable v6 binding and release.")
+        if enable_shared.other_work(store):
+            raise ValueError("Other scoring work is waiting or running; defer Enable launch.")
+        return current
     if history and history["digest"] == wanted and history["pilot_task"]==isolated["task"]:
         return history
     raise ValueError("no registered image matches the provider-approved digest; reapprove before launch")
@@ -248,8 +272,10 @@ def due(store, now: float | None = None, digest: str | None = None) -> list[tupl
         rec = store.setting(f"sealed_launch:{nid}") or {}
         wait = RETRY_S if rec.get("error") else COOLDOWN_S
         isolated = store.setting("sealed_isolation:"+nid)
-        if isolated and (store.setting("sealed_pilot:" + isolated["task"]) or {}).get("upload_only"):
-            continue
+        if isolated:
+            current = store.setting("sealed_pilot:" + isolated["task"]) or {}
+            if current.get("upload_only") or (current.get("shared_enable_v6") and enable_shared.other_work(store)):
+                continue
         desired = json.loads(ptr).get("digest") if isolated else digest
         if "refused" in json.loads(st or "{}") and desired and rec.get("digest") == desired:
             continue
@@ -278,6 +304,7 @@ def loop(store, every_s: int = 60) -> threading.Thread:
                         continue
                     res = launch(nid, ptr, selected, start_at=start)
                     store.set_setting(f"sealed_launch:{nid}", {"at": time.time(), **res,
+                                                               **({"shared_enable_v6":True} if selected.get("shared_enable_v6") else {}),
                                                                **({"pilot_project":selected.get("pilot_project")}
                                                                   if selected.get("pilot_task") else {}),
                                                                "digest": selected["digest"]})

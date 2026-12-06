@@ -1806,6 +1806,8 @@ def main(argv=None) -> None:
 
     p = sub.add_parser("confidential-env", help="launch settings for a sealed node (KEY=value lines)")
     p.add_argument("node_id")
+    p = sub.add_parser("enable-shared-scoring", help="check, enable or pause shared H100 dispatch for the existing Enable v6 connection")
+    p.add_argument("mode", choices=["check", "activate", "pause"])
 
     p = sub.add_parser("final", help="evaluate a submission's model on the held-out test set")
     p.add_argument("submission_id")
@@ -1990,6 +1992,12 @@ def main(argv=None) -> None:
             store.set_setting("confidential_provenance", provenance)
         print(f"providers now approve {args.image.split('@', 1)[1]}; existing sealed tasks need "
               "their providers to re-run their connect command")
+    elif args.cmd == "enable-shared-scoring":
+        from .enable_shared import set_mode
+        try:
+            print(set_mode(store, args.mode))
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
     elif args.cmd == "confidential-launch":
         from .sealed_launcher import launch, approved_image
         row = store.q("SELECT confidential FROM nodes WHERE id=?", (args.node_id,), one=True)
@@ -1999,6 +2007,7 @@ def main(argv=None) -> None:
         selected = approved_image(store, pointers, args.node_id)
         res = launch(args.node_id, pointers, selected)
         store.set_setting(f"sealed_launch:{args.node_id}", {"at": time.time(), **res,
+                          **({"shared_enable_v6":True} if selected.get("shared_enable_v6") else {}),
                           **({"pilot_project":selected.get("pilot_project")} if selected.get("pilot_task") else {})})
         print(json.dumps(res, indent=2))
     elif args.cmd == "confidential-env":

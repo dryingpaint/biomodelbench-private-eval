@@ -1,0 +1,104 @@
+import json
+
+import pytest
+
+from bmb_eval import enable_shared as e, sealed_launcher as vm
+from bmb_eval.hub import HubStore
+
+
+@pytest.fixture
+def store(tmp_path):
+    s = HubStore(tmp_path)
+    s.q("INSERT INTO nodes(id,name,secret_sha256,created,confidential) VALUES (?,'fixture','unused',0,?)",
+        (e.NODE,json.dumps(e.POINTERS)))
+    s.q("INSERT INTO node_tasks VALUES (?,?,NULL)", (e.TASK,e.NODE))
+    s.q("INSERT INTO enrollments(code,task,files,created,used_by,version) VALUES ('fixture',?,'{}',0,?,6)",
+        (e.TASK,e.NODE))
+    for key, value in [(e.SETTING,e.INTAKE),(e.HISTORY,e.INTAKE),("sealed_isolation:"+e.NODE,e.ISOLATION),
+                       ("confidential",{"image":"existing-default"}),("sealed_pilot:other",{"upload_only":True})]:
+        s.set_setting(key,value)
+    return s
+
+
+def test_only_compute_setting_changes_and_rolls_back(store):
+    snapshot = lambda: dict(store.q("SELECT key,value FROM settings"))
+    original = snapshot()
+    assert e.set_mode(store,"check") == "upload only" and snapshot() == original
+    with pytest.raises(ValueError,match="Upload only"):
+        vm.approved_image(store,e.POINTERS,e.NODE)
+    assert e.set_mode(store,"activate") == "shared scoring enabled"
+    assert {k for k,v in snapshot().items() if v != original[k]} == {e.SETTING}
+    assert vm.approved_image(store,e.POINTERS,e.NODE) == e.ACTIVE
+    assert vm.approved_image(store,{}, "legacy") == {"image":"existing-default"}
+    e.set_mode(store,"pause")
+    assert snapshot() == original
+
+
+@pytest.mark.parametrize("drift",["identity","digest","bucket","additional-task","additional-node","revision","isolation"])
+def test_rejects_drift_on_activation_and_dispatch(store,drift):
+    e.set_mode(store,"activate")
+    ptr = dict(e.POINTERS)
+    if drift in ("digest","bucket"):
+        ptr["BUCKET" if drift=="bucket" else "digest"]="unexpected"
+        store.q("UPDATE nodes SET confidential=?", (json.dumps(ptr),))
+    elif drift == "additional-task":
+        store.q("INSERT INTO node_tasks VALUES (?,?,NULL)", ("other",e.NODE))
+    elif drift == "additional-node":
+        store.q("INSERT INTO node_tasks VALUES (?,?,NULL)", (e.TASK,"other"))
+    elif drift == "revision":
+        store.q("UPDATE enrollments SET version=7")
+    elif drift == "identity":
+        store.set_setting(e.HISTORY,{**e.INTAKE,"workload_sa":"other"})
+    else:
+        store.set_setting("sealed_isolation:"+e.NODE, {**e.ISOLATION,"namespace":"other"})
+    with pytest.raises(ValueError):
+        e.set_mode(store,"activate")
+    with pytest.raises(ValueError):
+        vm.approved_image(store,ptr,e.NODE)
+
+
+def test_competing_job_delays_launch(store):
+    e.set_mode(store,"activate")
+    store.q("INSERT INTO submissions(id,agent,task,created,status,manifest_id) VALUES ('s','a','other',0,'queued','m')")
+    with pytest.raises(ValueError,match="defer"):
+        vm.approved_image(store,e.POINTERS,e.NODE)
+    assert store.q("SELECT status FROM submissions") == [("queued",)]
+
+
+def test_vm_uses_only_enrolled_metadata_and_identity(store,monkeypatch):
+    e.set_mode(store,"activate")
+    conf=vm.approved_image(store,e.POINTERS,e.NODE)
+    monkeypatch.setattr(vm,"_project",lambda:e.PROJECT)
+    calls=[]
+    def cloud(method,url,body=None):
+        calls.append((method,url,body))
+        return {"error":{"code":404}} if method=="GET" else {"status":"DONE"}
+    monkeypatch.setattr(vm,"_call",cloud)
+    assert "error" not in vm.launch(e.NODE,e.POINTERS,conf)
+    posts=[b for m,_,b in calls if m=="POST"]
+    assert len(posts)==1 and all(m!="DELETE" for m,_,_ in calls)
+    assert all(f"/projects/{e.PROJECT}/zones/" in u for _,u,_ in calls)
+    body=posts[0]
+    assert body["confidentialInstanceConfig"]["confidentialInstanceType"]=="TDX"
+    assert body["serviceAccounts"][0]["email"]==e.RELEASE["workload_sa"]
+    meta={it["key"]:it["value"] for it in body["metadata"]["items"]}
+    assert meta["tee-env-KEY"]==e.POINTERS["KEY"] and meta["tee-env-BUCKET"]==e.POINTERS["BUCKET"]
+    assert meta["tee-image-reference"]==e.RELEASE["image"]
+    calls.clear()
+    for node, ptr, settings in [("other",e.POINTERS,conf), (e.NODE,{},conf),
+                                (e.NODE,e.POINTERS,{**conf,"pilot_task":"other"})]:
+        assert "error" in vm.launch(node,ptr,settings) and not calls
+
+
+def test_foreign_vm_never_removed(store,monkeypatch):
+    monkeypatch.setattr(vm,"_project",lambda:e.PROJECT)
+    e.set_mode(store,"activate")
+    conf=vm.approved_image(store,e.POINTERS,e.NODE)
+    calls=[]
+    def occupied(method,url):
+        calls.append(method)
+        return {"status":"TERMINATED","labels":{"bmb-pilot-node":"other"}}
+    monkeypatch.setattr(vm,"_call",occupied)
+    assert "error" in vm.launch(e.NODE,e.POINTERS,conf)
+    store.set_setting("sealed_launch:"+e.NODE,{"at":1,"zone":vm.PLACES[0][0],"pilot_project":e.PROJECT,"shared_enable_v6":True})
+    assert vm.remove_stopped(store,now=999999)==0 and calls==["GET","GET"]

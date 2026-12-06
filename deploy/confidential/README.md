@@ -76,6 +76,17 @@ To run pilot jobs also specify an operator-approved, **separate**
 account. Neither manual nor automatic pilot launches fall back to the default
 hub project's GPU. Without dedicated compute the pilot cannot run evaluations.
 
+**Existing Enable v6 enrollment only:** once this launcher is deployed, run
+`PROJECT=biomodelbench deploy/gcp/hub enable-shared-scoring check` to check the
+registered binding without changing it. After the synthetic H100 scoring test
+passes, replace `check` with `activate` to enable dispatch on the shared H100.
+`pause` stops new dispatch; it does not recall a running job. No reconnect,
+upload, IAM edit or change to the sealed image is part of this switch.
+The hub verifies the original task, node, image, workload account, provider key,
+bucket, namespace and v6 enrollment. It defers new Enable launches when other
+work is queued or assigned. GPU capacity is shared: work arriving after launch
+may wait. Other enrollments retain their existing compute rules.
+
 The streamed wire format uses libsodium secretstream (XChaCha20-Poly1305)
 with 4 MiB records, the task as associated data and a required authenticated
 final record. One GCS object contains the KMS-wrapped data key and ciphertext;

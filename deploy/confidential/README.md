@@ -80,7 +80,8 @@ hub project's GPU. Without dedicated compute the pilot cannot run evaluations.
 `PROJECT=biomodelbench deploy/gcp/hub enable-shared-scoring check` to check the
 registered binding without changing it. After the synthetic H100 scoring test
 passes, replace `check` with `activate` to enable dispatch on the shared H100.
-`pause` stops new dispatch; it does not recall a running job. No reconnect,
+`pause` prevents a running worker from claiming another job (including a family
+sibling); work claimed before pause may finish and report its result. No reconnect,
 upload, IAM edit or change to the sealed image is part of this switch.
 The hub verifies the original task, node, image, workload account, provider key,
 bucket, namespace and v6 enrollment. It defers new Enable launches when other

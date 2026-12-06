@@ -1,6 +1,7 @@
 import json
 
 import pytest
+from test_hub_store import _req, hub, NODE_SECRET
 
 from bmb_eval import enable_shared as e, sealed_launcher as vm
 from bmb_eval.hub import HubStore
@@ -9,6 +10,11 @@ from bmb_eval.hub import HubStore
 @pytest.fixture
 def store(tmp_path):
     s = HubStore(tmp_path)
+    install_fixture(s)
+    return s
+
+
+def install_fixture(s):
     s.q("INSERT INTO nodes(id,name,secret_sha256,created,confidential) VALUES (?,'fixture','unused',0,?)",
         (e.NODE,json.dumps(e.POINTERS)))
     s.q("INSERT INTO node_tasks VALUES (?,?,NULL)", (e.TASK,e.NODE))
@@ -17,7 +23,29 @@ def store(tmp_path):
     for key, value in [(e.SETTING,e.INTAKE),(e.HISTORY,e.INTAKE),("sealed_isolation:"+e.NODE,e.ISOLATION),
                        ("confidential",{"image":"existing-default"}),("sealed_pilot:other",{"upload_only":True})]:
         s.set_setting(key,value)
-    return s
+
+
+def test_pause_drains_worker_and_keeps_other_nodes_working(hub):
+    from bmb_eval.hub import _h
+    s, url, _, _ = hub
+    install_fixture(s)
+    s.q("UPDATE nodes SET secret_sha256=? WHERE id=?", (_h("enable-test"),e.NODE))
+    s.q("INSERT INTO node_tasks VALUES ('other','node_1',NULL)")
+    s.q("INSERT INTO manifests VALUES ('m',?)", (json.dumps({"files":[]}),))
+    for n,task in enumerate([e.TASK,e.TASK,"other"]):
+        s.q("INSERT INTO submissions(id,task,agent,created,status,manifest_id) VALUES (?,?,'a',?,'queued','m')",
+            (str(n),task,n))
+    poll = "/v1/node/next"
+    e.set_mode(s,"activate")
+    assert _req(url,poll,"enable-test")[1]["submission_id"] == "0"
+    e.set_mode(s,"pause")
+    for path in [poll,poll+"?bundle_id=m&split=validation&submitter=a&tasks="+e.TASK]:
+        assert _req(url,path,"enable-test") == (204,None)
+    assert _req(url,"/v1/node/results/0","enable-test",{"ok":True})[0] == 200
+    assert s.q("SELECT id,status FROM submissions WHERE task=? ORDER BY id",(e.TASK,)) == [("0","done"),("1","queued")]
+    assert _req(url,poll,NODE_SECRET)[1]["submission_id"] == "2"
+    e.set_mode(s,"activate")
+    assert _req(url,poll,"enable-test")[1]["submission_id"] == "1"
 
 
 def test_only_compute_setting_changes_and_rolls_back(store):

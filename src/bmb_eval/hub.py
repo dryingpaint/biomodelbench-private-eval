@@ -47,7 +47,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import release
+from . import enable_shared, release
 from .blobs import BlobCache, check_manifest, manifest_id
 from .contract import Contract
 from .errors import ERRORS, EvalError
@@ -1578,6 +1578,13 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                     return self._send(204)
             # Claimed in one statement under the write lock: two polls never get one job.
             with store.tx() as db:
+                if node == enable_shared.NODE:
+                    # Serialize normal and sibling claims with activate/pause. Already
+                    # assigned work can still report its result through the usual route.
+                    row = db.execute("SELECT value FROM settings WHERE key=?",
+                                     (enable_shared.SETTING,)).fetchone()
+                    where += " AND s.task=? AND ?"
+                    args.extend((enable_shared.TASK, bool(row and json.loads(row[0]) == enable_shared.ACTIVE)))
                 rows = db.execute(
                     "UPDATE submissions SET status='assigned', node_id=? WHERE id = (SELECT s.id "
                     "FROM submissions s JOIN node_tasks t ON t.task = s.task WHERE t.node_id=? "

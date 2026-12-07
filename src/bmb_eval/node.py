@@ -936,6 +936,20 @@ class Worker:
         if not self.cfg.retain_bundles:
             shutil.rmtree(bundle, ignore_errors=True)
 
+    def _prepare_for_prediction(self, sid, task, submitter, job) -> bool:
+        if self.prepare_split is not None and job.get("split") == "test":
+            try:
+                self.prepare_split(task, "test")
+            except Exception as e:
+                # No model has seen this split. Release the reservation and the
+                # public infrastructure error together, even if the node restarts.
+                self._refuse(sid, task, submitter, "test", job.get("kind", "agent"),
+                             EvalError("infra_error"), new=False)
+                audit.record(self.cfg.state_dir, "test_preparation_failed", run_id=sid,
+                             task=task, error=type(e).__name__)
+                return False
+        return True
+
     def _run(self, sid: str, task: str, submitter: str, downloads: dict) -> None:
         def evaluate() -> dict | None:
             job = json.loads((self.queue_dir / f"{sid}.json").read_text())
@@ -943,12 +957,11 @@ class Worker:
             if bundle is None:
                 return None
             try:
-                split = job.get("split", "validation")
-                if self.prepare_split and split == "test":
-                    self.prepare_split(task, split)
+                if not self._prepare_for_prediction(sid, task, submitter, job):
+                    return None
                 return self.runner.evaluate(task, bundle, run_id=sid, submitter=submitter,
                                             bundle_id=job.get("bundle_id"),
-                                            split=split)
+                                            split=job.get("split", "validation"))
             finally:
                 self._drop_bundle(bundle)
         self._finish(sid, task, evaluate)
@@ -964,9 +977,8 @@ class Worker:
             if (bundle := self._bundle(members, job, downloads)) is None:
                 return
             split = job.get("split", "validation")
-            if self.prepare_split and split == "test":
-                for _, task, _ in members:
-                    self.prepare_split(task, split)
+            if not all(self._prepare_for_prediction(*member, job) for member in members):
+                return  # finally requeues the other, still unrun members
             predicted = self.runner.predict_batch([(sid, task) for sid, task, _ in members], bundle, split)
 
             def one(m: tuple[str, str, str]) -> None:

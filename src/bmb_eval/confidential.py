@@ -173,12 +173,20 @@ def attestation_condition(digest: str, workload_sa: str, gpu_preview: bool,
     approved digest or, with `signing_key` ("<algorithm>:<sha256 of the public key, hex>"),
     any image BioModelBench signed with that release key (Confidential Space checks the
     signature and reports it in the token), so a new release needs no new approval."""
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ValueError("invalid attestation image digest")
+    if not isinstance(workload_sa, str) or not re.fullmatch(
+            r"[A-Za-z0-9._-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", workload_sa):
+        raise ValueError("invalid attestation workload service account")
+    if signing_key is not None and (not isinstance(signing_key, str)
+                                    or not re.fullmatch(r"[A-Z0-9_]{1,40}:[0-9a-f]{64}", signing_key)):
+        raise ValueError("invalid attestation signing key")
     support = "'STABLE' in assertion.submods.confidential_space.support_attributes"
     if gpu_preview:
         # Confidential Space on GPUs is a preview ('EXPERIMENTAL' image): accept
         # it only with the H100 attested in confidential-computing mode.
-        support = (f"({support} || ('EXPERIMENTAL' in assertion.submods.confidential_space."
-                   "support_attributes && assertion.submods.nvidia_gpu.cc_mode == 'ON'))")
+        support = (f"({support} || 'EXPERIMENTAL' in assertion.submods.confidential_space."
+                   "support_attributes) && assertion.submods.nvidia_gpu.cc_mode == 'ON'")
     image = f"assertion.submods.container.image_digest == '{digest}'"
     if signing_key:
         image = (f"({image} || ['{signing_key}'].exists(k, k in assertion.submods.container."
@@ -285,6 +293,7 @@ def setup_provider_cloud(project: str, digest: str, workload_sa: str, gpu_previe
     Returns the non-secret pointers the node needs."""
     if namespace is not None and (len(namespace)!=16 or any(x not in "0123456789abcdef" for x in namespace)):
         raise ValueError("invalid dedicated resource namespace")
+    condition = attestation_condition(digest, workload_sa, gpu_preview, signing_key)
     ring = "bmb" if namespace is None else "bmb-s-"+namespace
     pool_id = POOL_ID if namespace is None else ring
     # First: a new project has none of these on.
@@ -337,8 +346,7 @@ def setup_provider_cloud(project: str, digest: str, workload_sa: str, gpu_previe
                 "--issuer-uri", "https://confidentialcomputing.googleapis.com/",
                 "--allowed-audiences", "https://sts.googleapis.com",
                 "--attribute-mapping", "google.subject=assertion.sub",
-                "--attribute-condition", attestation_condition(digest, workload_sa, gpu_preview,
-                                                               signing_key),
+                "--attribute-condition", condition,
                 project=project)
     except GcloudError as e:
         # Google says only "Precondition check failed" when an organization policy
@@ -404,7 +412,20 @@ def _connect_confidential(args, steps) -> None:
         _connect_with_scratch(args, steps, scratch)
 
 
+def _write_json_atomic(path: Path, obj: dict) -> None:
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(obj, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
 def _connect_with_scratch(args, steps, scratch) -> None:
+    import fcntl
     from .cli import _ask, _summary, _user_path, data_problems, write_task_files
     from .config import TaskBinding
     from .contract import Contract
@@ -414,6 +435,8 @@ def _connect_with_scratch(args, steps, scratch) -> None:
     home = Path(args.dir).expanduser().resolve()
     home.mkdir(parents=True, exist_ok=True)
     os.chmod(home, 0o700)
+    journal_lock = scratch.enter_context((home / "provider.lock").open("a"))
+    fcntl.flock(journal_lock, fcntl.LOCK_EX)
     state_path = home / "provider.json"
     state = json.loads(state_path.read_text()) if state_path.exists() else {}
     hub_url, code = parse_connect(args.code, args.hub or state.get("hub"))
@@ -454,8 +477,7 @@ def _connect_with_scratch(args, steps, scratch) -> None:
     # Remember the hub and project now, so the next task's bare code works even if
     # this one stops at a data problem or isn't approved.
     state.update(hub=hub_url, project=project, region=region)
-    state_path.write_text(json.dumps(state, indent=2))
-    os.chmod(state_path, 0o600)
+    _write_json_atomic(state_path, state)
     task = pkg["task"]
     print(f"Connecting to BioModelBench for task '{task}' (sealed: your data stays encrypted)...")
     task_dir = home / "tasks" / task
@@ -562,14 +584,11 @@ def _connect_with_scratch(args, steps, scratch) -> None:
                 raise SystemExit("Dedicated names were already in use. No resources were adopted or changed. "
                                  "Retry from the original pilot installation, or contact the operator.")
             state.setdefault("stream_resources",{})[task]=reservation
-            state_path.write_text(json.dumps(state,indent=2))
-            os.chmod(state_path,0o600)
+            _write_json_atomic(state_path, state)
         created = state.setdefault("stream_created",{}).setdefault(task,[])
         def record_created(name):
             created.append(name)
-            with tempfile.NamedTemporaryFile(mode="w", dir=home, delete=False) as f:
-                json.dump(state, f)
-            os.replace(f.name, state_path)
+            _write_json_atomic(state_path, state)
         extra={"namespace":namespace, "created":created, "record_created":record_created}
     steps.at("activate")
     try:
@@ -585,8 +604,7 @@ def _connect_with_scratch(args, steps, scratch) -> None:
         state["secret"] = creds["secret"]
     state.setdefault("tasks", {})[task] = {"code": code, "data": str(_user_path(args.data)),
                                            "version": int(pkg.get("version", 1))}
-    state_path.write_text(json.dumps(state, indent=2))
-    os.chmod(state_path, 0o600)
+    _write_json_atomic(state_path, state)
 
     steps.at("cloud_setup")
     t0 = progress.step(f"Setting up your key and storage in Google Cloud project {project}",
@@ -758,7 +776,7 @@ def _lazy_unsealer(bucket, manifest, dek, root, data_dir, lazy_test, lock):
                     try:
                         approval.seed_hashes({data_dir / p.relative_to(dd): h for p, h in hashes.items()})
                         if cfg is not None:
-                            approval.approve(cfg)
+                            approval.approve_test_split(cfg, task)
                     except BaseException:
                         target.rename(source)
                         raise

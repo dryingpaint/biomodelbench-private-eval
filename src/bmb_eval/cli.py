@@ -265,18 +265,31 @@ def _selftest_slice(cfg, task, samples, dest):
                     raise ValueError("unsafe self-test input reference")
                 _link(source, inputs / rel)
 
+    def key_column(table, key):
+        col = table.column(key)
+        if pa.types.is_dictionary(col.type):
+            col = col.cast(col.type.value_type)  # supports both Array and ChunkedArray
+        if pa.types.is_floating(col.type):
+            # Match the scorer's pandas join on missing values. Arrow set lookup
+            # compares float bits, so normalize signed zero as well.
+            col = pc.if_else(pc.is_nan(col), pa.scalar(None, col.type),
+                             pc.add(col, pa.scalar(0, col.type)))
+        return col
+
     keys = t.contract.key
-    values = samples[keys[0]].unique()
-    wanted = set(zip(*(samples[k].to_pylist() for k in keys)))
+    def key_tuples(table):
+        return zip(*(key_column(table, k).to_pylist() for k in keys))
+
+    values = key_column(samples, keys[0]).unique()
+    wanted = set(key_tuples(samples)) if len(keys) > 1 else None
     answers = dest / "answers.parquet"
     with pq.ParquetFile(t.answers) as original, pq.ParquetWriter(answers, original.schema_arrow) as writer:
         for batch in original.iter_batches(batch_size=65536):
             # Filter the first key in Arrow. Compare full tuples on the candidates
             # for composite keys so a cross-product of selected keys cannot match.
-            part = batch.filter(pc.is_in(batch.column(keys[0]), value_set=values))
-            if len(keys) > 1 and len(part):
-                rows = zip(*(part.column(k).to_pylist() for k in keys))
-                part = part.filter(pa.array([row in wanted for row in rows]))
+            part = batch.filter(pc.is_in(key_column(batch, keys[0]), value_set=values))
+            if wanted is not None and len(part):
+                part = part.filter(pa.array([row in wanted for row in key_tuples(part)]))
             if len(part):
                 writer.write_batch(part)
     if cfg.backend == "bwrap":
@@ -284,36 +297,33 @@ def _selftest_slice(cfg, task, samples, dest):
         answers.chmod(0o600)
         (inputs / "samples.parquet").chmod(0o600)
         _traversable(dest)
-    binding = replace(t, inputs=inputs / "samples.parquet", inputs_dir=inputs, answers=answers)
+    binding = replace(t, inputs=inputs / "samples.parquet",
+                      inputs_dir=inputs if t.inputs_dir is not None else None, answers=answers)
     return replace(cfg, tasks={**cfg.tasks, task: binding})
 
 
 def _selftest(cfg, task: str, verbose: bool, failures: list | None = None) -> int:
     """Run every attack; the number that weren't contained. `failures` collects each failed
     attack as '<name>: <outcome>' (fixed names and error codes, never data)."""
-    import pyarrow as pa
-    import pyarrow.parquet as pq
+    import pyarrow.dataset as ds
 
     t = cfg.tasks[task]
     names = [f.name for f in t.contract.inputs]
-    with pq.ParquetFile(t.inputs) as pf:
-        count = pf.metadata.num_rows
-        if count == 0:
-            if verbose:
-                print("  SKIP  (no validation rows to test with)")
-            audit.record(cfg.state_dir, "selftest", task=task, backend=cfg.backend, failed=0, skipped=True)
-            return 0
-        slice_local = count > 64 and cfg.backend != "modal"
-        batches = pf.iter_batches(batch_size=64 if slice_local else 1, columns=None if slice_local else names)
-        first = next(batches)
-        samples = pa.Table.from_batches([first])
-        while slice_local and len(samples) < 64:
-            batch = next(batches).slice(0, 64 - len(samples))
-            samples = pa.concat_tables([samples, pa.Table.from_batches([batch])])
+    can_slice = (cfg.backend != "modal" and t.inputs.is_file() and t.answers.is_file()
+                 and not t.contract.data.include)
+    limit = 65 if can_slice else 1
+    dataset = ds.dataset(t.inputs, format="parquet", partitioning="hive" if t.inputs.is_dir() else None)
+    samples = dataset.head(limit, columns=None if can_slice else names,
+                           batch_size=limit, batch_readahead=0, fragment_readahead=1)
+    if not len(samples):
+        if verbose:
+            print("  SKIP  (no validation rows to test with)")
+        audit.record(cfg.state_dir, "selftest", task=task, backend=cfg.backend, failed=0, skipped=True)
+        return 0
     first_row = samples.select(names).slice(0, 1).to_pandas().iloc[0].tolist()
-    if slice_local:
+    if len(samples) > 64:
         with tempfile.TemporaryDirectory(dir=cfg.state_dir, prefix=f"selftest-{task}-{os.getpid()}-") as tmp:
-            cfg = _selftest_slice(cfg, task, samples, Path(tmp))
+            cfg = _selftest_slice(cfg, task, samples.slice(0, 64), Path(tmp))
             return _selftest_attacks(cfg, task, verbose, first_row, failures)
     return _selftest_attacks(cfg, task, verbose, first_row, failures)
 

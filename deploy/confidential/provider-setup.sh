@@ -23,6 +23,8 @@ while [ $# -gt 0 ]; do case "$1" in
   --allow-gpu-preview) GPU_PREVIEW=1; shift;;
   *) echo "unknown argument $1" >&2; exit 2;; esac; done
 : "${PROJECT:?--project}" "${DATA:?--data}" "${DIGEST:?--digest}" "${SA:?--workload-sa}"
+[[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "invalid image digest" >&2; exit 2; }
+[[ $SA =~ ^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || { echo "invalid workload service account" >&2; exit 2; }
 g() { gcloud --project "$PROJECT" --quiet "$@"; }
 NUM=$(g projects describe "$PROJECT" --format='value(projectNumber)')
 BUCKET="gs://$PROJECT-$NAME-data"; KEY="projects/$PROJECT/locations/$LOC/keyRings/$NAME/cryptoKeys/data"
@@ -54,8 +56,8 @@ echo "3/4 Trust only the attested BioModelBench image"
 SUPPORT="'STABLE' in assertion.submods.confidential_space.support_attributes"
 # Confidential Space on GPUs is a preview ('EXPERIMENTAL' image). Opt in only
 # for it, and only with the H100 attested in confidential-computing mode.
-[ -n "${GPU_PREVIEW:-}" ] && SUPPORT="($SUPPORT || ('EXPERIMENTAL' in assertion.submods.confidential_space.support_attributes \
-&& assertion.submods.nvidia_gpu.cc_mode == 'ON'))"
+[ -n "${GPU_PREVIEW:-}" ] && SUPPORT="($SUPPORT || 'EXPERIMENTAL' in assertion.submods.confidential_space.support_attributes) \
+&& assertion.submods.nvidia_gpu.cc_mode == 'ON'"
 COND="assertion.swname == 'CONFIDENTIAL_SPACE' && $SUPPORT \
 && assertion.dbgstat == 'disabled-since-boot' && assertion.submods.container.image_digest == '$DIGEST' \
 && '$SA' in assertion.google_service_accounts"

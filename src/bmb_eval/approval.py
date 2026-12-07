@@ -172,17 +172,39 @@ def diff(cfg: Config) -> list[str]:
     return out
 
 
+def _write_lock(path: Path, approved: dict) -> None:
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(approved, indent=2) + "\n")
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def approve_test_split(cfg: Config, task: str) -> None:
+    """Extend the existing approval to the newly authenticated test directory only."""
+    with config_lock:
+        path = lock_path(cfg)
+        approved = json.loads(path.read_text())
+        binding = approved["tasks"][task]
+        if binding["test_inputs_dir"] != "missing":
+            raise ValueError("test directory was already approved")
+        binding["test_inputs_dir"] = _tree_hash(cfg.tasks[task].test_inputs_dir)
+        _write_lock(path, approved)
+        try:
+            if diff(cfg):
+                raise ValueError("sealed configuration changed during test unseal")
+        except BaseException:
+            binding["test_inputs_dir"] = "missing"
+            _write_lock(path, approved)
+            raise
+
+
 def approve(cfg: Config) -> dict:
     with config_lock:
         fp = fingerprint(cfg)
-        path = lock_path(cfg)
-        fd, tmp = tempfile.mkstemp(dir=path.parent)
-        try:
-            with os.fdopen(fd, "w") as f:
-                f.write(json.dumps(fp, indent=2) + "\n")
-            os.replace(tmp, path)
-        finally:
-            Path(tmp).unlink(missing_ok=True)
+        _write_lock(lock_path(cfg), fp)
         return fp
 
 

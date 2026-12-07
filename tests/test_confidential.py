@@ -22,6 +22,7 @@ from bmb_eval.sandbox import BwrapSandbox, Mount
 from test_node import EXAMPLE_BUNDLE, _split_task, hub, provider_files  # noqa: F401 (fixtures)
 
 DIGEST = "sha256:" + "ab" * 32
+WORKLOAD_SA = "wl@p.iam.gserviceaccount.com"
 
 
 def test_seal_round_trip_and_tamper():
@@ -47,12 +48,12 @@ def test_unpack_rejects_unsafe_members(tmp_path, name):
 
 def test_attestation_rule_trusting_the_release_key():
     key = "ECDSA_P256_SHA256:" + "ab" * 32
-    rule = conf.attestation_condition(DIGEST, "wl@p", gpu_preview=False, signing_key=key)
+    rule = conf.attestation_condition(DIGEST, WORKLOAD_SA, gpu_preview=False, signing_key=key)
     assert f"assertion.submods.container.image_digest == '{DIGEST}' ||" in rule
     assert f"['{key}'].exists(k, k in assertion.submods.container.image_signatures.map(" in rule
     for part in ("CONFIDENTIAL_SPACE", "'STABLE'", "disabled-since-boot", "wl@p"):
         assert part in rule                                   # the rest is unchanged
-    assert "image_signatures" not in conf.attestation_condition(DIGEST, "wl@p", gpu_preview=False)
+    assert "image_signatures" not in conf.attestation_condition(DIGEST, WORKLOAD_SA, gpu_preview=False)
 
 
 def test_each_provider_gets_an_image_its_rule_accepts(tmp_path):
@@ -79,8 +80,22 @@ def test_attestation_rule():
     for part in ("CONFIDENTIAL_SPACE", "'STABLE'", "disabled-since-boot", DIGEST, "wl@p.iam"):
         assert part in rule
     assert "EXPERIMENTAL" not in rule
-    gpu = conf.attestation_condition(DIGEST, "wl@p", gpu_preview=True)
-    assert "'EXPERIMENTAL'" in gpu and "nvidia_gpu.cc_mode == 'ON'" in gpu
+    gpu = conf.attestation_condition(DIGEST, WORKLOAD_SA, gpu_preview=True)
+    attrs = "assertion.submods.confidential_space.support_attributes"
+    assert f"('STABLE' in {attrs} || 'EXPERIMENTAL' in {attrs}) && assertion.submods.nvidia_gpu.cc_mode == 'ON'" in gpu
+
+
+@pytest.mark.parametrize("field,value", [
+    ("workload_sa", "wl@p"), ("workload_sa", "wl'@p.example"), ("workload_sa", "wl@p.example\n"),
+    ("workload_sa", r"wl\x@p.example"), ("workload_sa", "wl @p.example"),
+    ("digest", "sha256:abcd"), ("digest", DIGEST + "'"), ("digest", DIGEST.upper()),
+    ("signing_key", "ECDSA_P256_SHA256:" + "f" * 63 + "'"),
+])
+def test_cloud_setup_validates_attestation_before_changes(monkeypatch, field, value):
+    monkeypatch.setattr(conf, "_gcloud", lambda *a, **kw: pytest.fail("cloud setup started"))
+    args = {"workload_sa": WORKLOAD_SA, "digest": DIGEST, field: value}
+    with pytest.raises(ValueError, match="invalid attestation"):
+        conf.setup_provider_cloud("test", gpu_preview=True, **args)
 
 
 def test_bwrap_sandbox_command(tmp_path):
@@ -357,7 +372,7 @@ def test_selftest_skips_a_task_with_no_validation_rows(tmp_path, monkeypatch):
     import pandas as pd
     pd.DataFrame({"row_id": pd.Series([], dtype=str)}).to_parquet(tmp_path / "samples.parquet")
     field = types.SimpleNamespace(name="row_id")
-    t = types.SimpleNamespace(inputs=tmp_path / "samples.parquet",
+    t = types.SimpleNamespace(inputs=tmp_path / "samples.parquet", answers=tmp_path / "answers.parquet",
                               contract=types.SimpleNamespace(inputs=[field]))
     cfg = types.SimpleNamespace(tasks={"empty": t}, state_dir=tmp_path, backend="bwrap")
     monkeypatch.setattr("bmb_eval.runner.Runner", lambda *a, **k: pytest.fail("ran attacks"))

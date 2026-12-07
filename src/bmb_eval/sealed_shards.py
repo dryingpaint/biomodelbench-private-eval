@@ -23,6 +23,8 @@ from .sealed_stream import exact
 
 MAGIC = b"BMB-SEAL\x03\r\n"
 SHARD_RAW_LIMIT = 64 << 20
+MAX_TOTAL_BYTES = 88 << 30
+MAX_FILES = 200_000
 MAX_WRAPPED = 64 << 10
 MAX_MANIFEST = 64 << 20
 NONCE_BYTES = sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES
@@ -287,6 +289,19 @@ def extract_splits(bucket, manifest, dek, splits, task_dest, data_dest, workers=
     """Extract into the caller's fresh staging directories. Return verified staging paths."""
     from .confidential import _is_tmpfs
 
+    # A deferred test split belongs to the same cohort and counts at boot.
+    total_bytes = 0
+    if sum(len(files) for files in manifest["files"].values()) > MAX_FILES:
+        raise ValueError("sealed inventory exceeds file limit")
+    for files in manifest["files"].values():
+        for entry in files:
+            size = entry["size"]
+            if type(size) is not int or size < 0:
+                raise ValueError("invalid sealed file inventory")
+            total_bytes += size
+    if total_bytes > MAX_TOTAL_BYTES:
+        raise ValueError("sealed inventory exceeds byte limit")
+
     outputs = {}
     ranges = {}
     shards = []
@@ -300,8 +315,7 @@ def extract_splits(bucket, manifest, dek, splits, task_dest, data_dest, workers=
         for f in manifest["files"][split]:
             name = f["path"]
             _check_path(split, name)
-            if (name in outputs or type(f["size"]) is not int or f["size"] < 0
-                    or not re.fullmatch("[0-9a-f]{64}", f["sha256"])):
+            if name in outputs or not re.fullmatch("[0-9a-f]{64}", f["sha256"]):
                 raise ValueError("invalid sealed file inventory")
             base = task_dest if split == "meta" else data_dest
             path = base / name.split("/", 1)[1]
@@ -338,8 +352,12 @@ def extract_splits(bucket, manifest, dek, splits, task_dest, data_dest, workers=
             if offset + length > size or pos + length > len(raw) or (size and not length):
                 raise ValueError("invalid sealed file slice")
             with outputs[name][0].open("r+b", buffering=0) as out:
-                if os.pwrite(out.fileno(), raw[pos:pos + length], offset) != length:
-                    raise OSError("short sealed file write")
+                written = 0
+                while written < length:
+                    n = os.pwrite(out.fileno(), raw[pos + written:pos + length], offset + written)
+                    if n == 0:
+                        raise OSError("sealed file write made no progress")
+                    written += n
             slices.append((name, offset, offset + length))
             pos += length
         return slices

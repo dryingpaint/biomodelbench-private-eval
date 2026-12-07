@@ -290,7 +290,7 @@ def test_pilot_resource_created_by_someone_else_is_never_adopted(monkeypatch):
     monkeypatch.setattr(c, "_exists", lambda *a, **kw: True)
     for _attempt in range(2):
         with pytest.raises(c.GcloudError, match="409"):
-            c.setup_provider_cloud("test-project", "digest", "sa@test", True,
+            c.setup_provider_cloud("test-project", "sha256:" + "1" * 64, "sa@test.example", True,
                                    namespace="0123456789abcdef", created=owned, record_created=owned.append)
     assert owned == ["ring", "key"]
     assert not any("update" in cmd or "add-iam-policy-binding" in cmd for cmd in calls)
@@ -389,7 +389,7 @@ def test_pilot_cloud_setup_never_addresses_legacy_resources(monkeypatch):
     monkeypatch.setattr(c, "_gcloud", gcloud)
     monkeypatch.setattr(c, "_exists", lambda *args, **kw: False)
     pointers = c.setup_provider_cloud(
-        "example", "sha256:" + 64 * "1", "sa@test", True, namespace=ns
+        "example", "sha256:" + 64 * "1", "sa@test.example", True, namespace=ns
     )
     assert pointers["BUCKET"] == bucket
     assert pointers["POOL"] == pool and "/keyRings/" + pool + "/" in pointers["KEY"]
@@ -409,7 +409,7 @@ def test_pilot_cloud_setup_never_addresses_legacy_resources(monkeypatch):
         lambda *a, **k: "999" if a[:3] == ("storage", "buckets", "describe") else gcloud(*a, **k),
     )
     with pytest.raises(c.GcloudError, match="ownership"):
-        c.setup_provider_cloud("example", "sha256:" + 64 * "1", "sa@test", True, namespace=ns)
+        c.setup_provider_cloud("example", "sha256:" + 64 * "1", "sa@test.example", True, namespace=ns)
     assert not any("add-iam-policy-binding" in cmd or "--versioning" in cmd for cmd in calls)
 
 

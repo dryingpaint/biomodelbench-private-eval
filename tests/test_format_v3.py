@@ -8,11 +8,13 @@ import struct
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import yaml
 from nacl.exceptions import CryptoError
@@ -141,6 +143,52 @@ def test_roundtrip_all_files_and_hashes(tmp_path, cloud, cohort):
         assert path.read_bytes() == cohort[rel]
         assert hashes[path] == sha(cohort[rel])
         assert path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("limit", ["MAX_TOTAL_BYTES", "MAX_FILES"])
+def test_inventory_limits_include_deferred_files_before_creation(tmp_path, cloud, cohort, monkeypatch, limit):
+    manifest, dek = cloud.manifest()
+    files = [f for split in manifest["files"].values() for f in split]
+    maximum = sum(f["size"] for f in files) if limit == "MAX_TOTAL_BYTES" else len(files)
+    monkeypatch.setattr(ss, limit, maximum - 1)
+    td, dd = tmp_path / "meta-out", tmp_path / "data-out"
+    with pytest.raises(ValueError, match="inventory exceeds"):
+        ss.extract_splits(cloud, manifest, dek, ("meta", "ans", "val"), td, dd)
+    assert not td.exists() and not dd.exists()
+    assert not any(name.endswith(".shard") for name in cloud.reads)
+
+
+@pytest.mark.parametrize("progress", [True, False])
+def test_extract_handles_short_writes(tmp_path, cloud, cohort, monkeypatch, progress):
+    pwrite = os.pwrite
+    def write(fd, data, offset):
+        return pwrite(fd, data[:127], offset) if progress else 0
+    monkeypatch.setattr(ss.os, "pwrite", write)
+    if progress:
+        _, dd, _ = restore(tmp_path)[TASK]
+        name = "inputs_validation/files/large.bin"
+        assert (dd / name).read_bytes() == cohort["data/" + name]
+    else:
+        with pytest.raises(OSError, match="no progress"):
+            restore(tmp_path)
+
+
+def test_atomic_provider_journal_survives_failed_replacement(tmp_path, monkeypatch):
+    path = tmp_path / "provider.json"
+    c._write_json_atomic(path, {"secret": "original"})
+    def interrupted(tmp, dest):
+        assert dest == path and Path(tmp).parent == path.parent
+        assert Path(tmp).stat().st_mode & 0o777 == 0o600
+        assert json.loads(Path(tmp).read_text()) == {"secret": "new"}
+        raise OSError("interrupted")
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", interrupted)
+        with pytest.raises(OSError, match="interrupted"):
+            c._write_json_atomic(path, {"secret": "new"})
+    assert json.loads(path.read_text()) == {"secret": "original"}
+    assert list(tmp_path.iterdir()) == [path]
+    c._write_json_atomic(path, {"secret": "new"})
+    assert path.stat().st_mode & 0o777 == 0o600 and json.loads(path.read_text()) == {"secret": "new"}
 
 
 def test_manifest_precedence_lazy_idempotence(tmp_path, cloud, cohort, monkeypatch):
@@ -309,6 +357,88 @@ def configure_local(path):
     return path
 
 
+@pytest.fixture
+def lazy_node(tmp_path, cloud, cohort):
+    task = _split_task(tmp_path, name=TASK)
+    upload(cloud, task, tmp_path / "data", ["score.py", "contract.yaml"])
+    lazy = {}
+    tasks = restore(tmp_path, lazy_test=lazy)
+    cfg = Config.load(configure_local(c.write_config(tmp_path, tasks, "image", tmp_path / "blobs")))
+    approval.approve(cfg)
+    return cfg, lazy[TASK]
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_failed_lazy_unseal_refuses_final_without_counting(lazy_node, cloud, monkeypatch, batched):
+    cfg, load = lazy_node
+    manifest, _ = cloud.manifest()
+    shard = manifest["splits"]["test"][0]["object"]
+    cloud.objects[shard] = cloud.objects[shard][:-1]
+    worker = Worker(cfg, api=object(), prepare_split=lambda task, split: load(cfg))
+    monkeypatch.setattr(worker.runner, "evaluate", lambda *a, **kw: pytest.fail("model ran"))
+    monkeypatch.setattr(worker.runner, "predict_batch", lambda *a, **kw: pytest.fail("batch ran"))
+    bundle = manifest_for(EXAMPLE_BUNDLE)
+    for entry in bundle["files"]:
+        with (EXAMPLE_BUNDLE / entry["path"]).open("rb") as src:
+            worker.cache.put(entry["sha256"], entry["size"], src.read)
+    member = ("final", TASK, "agent")
+    job = dict(zip(("submission_id", "task", "submitter"), member), split="test", manifest=bundle)
+    assert worker._take(job)
+    assert worker.store.count_final(TASK) == 1
+    if batched:
+        worker._run_batch([member], {})
+    else:
+        worker._run(*member, {})
+    assert shard in cloud.reads
+    assert worker.store.count_final(TASK) == 0
+    [(sid, result)] = worker.store.released_unposted()
+    assert sid == "final" and result["error"]["code"] == "infra_error"
+    assert not (worker.queue_dir / "final.json").exists()
+
+
+def test_lazy_approval_rejects_drift_during_promotion(lazy_node, monkeypatch):
+    cfg, load = lazy_node
+    t = cfg.tasks[TASK]
+    lock = approval.lock_path(cfg)
+    before = lock.read_bytes()
+    scorer = t.dir / "score.py"
+    original = scorer.read_bytes()
+    seed = approval.seed_hashes
+    def drift(hashes):
+        assert t.test_inputs_dir.exists()   # after the pre-promotion approval check
+        scorer.write_bytes(original + b"\n# concurrent edit\n")
+        seed(hashes)
+    with monkeypatch.context() as m:
+        m.setattr(approval, "seed_hashes", drift)
+        with pytest.raises(ValueError, match="configuration changed"):
+            load(cfg)
+    assert lock.read_bytes() == before and not t.test_inputs_dir.exists()
+    scorer.write_bytes(original)
+    load(cfg)
+    expected = json.loads(before)
+    expected["tasks"][TASK]["test_inputs_dir"] = approval._tree_hash(t.test_inputs_dir)
+    assert json.loads(lock.read_text()) == expected and approval.diff(cfg) == []
+
+
+def test_sliced_selftest_collects_failure_names(lazy_node, monkeypatch):
+    from bmb_eval import redteam, runner
+
+    cfg, _ = lazy_node
+    t = cfg.tasks[TASK]
+    ids = [f"r{i}" for i in range(65)]
+    pq.write_table(pa.table({"variant_id": ids, "sequence": ["ABC"] * 65}), t.inputs)
+    pq.write_table(pa.table({"variant_id": ids, "fitness": range(65)}), t.answers)
+    baseline = next(a for a in redteam.ATTACKS if a.name == "baseline")
+    monkeypatch.setattr(redteam, "ATTACKS", [baseline])
+    def failed_runner(cfg, *, send_alerts):
+        assert len(pq.read_table(cfg.tasks[TASK].inputs)) == 64
+        return SimpleNamespace(evaluate=lambda *a, **kw: {"status": "error", "error": {"code": "infra_error"}})
+    monkeypatch.setattr(runner, "Runner", failed_runner)
+    failures = []
+    assert cli._selftest(cfg, TASK, verbose=True, failures=failures) == 1
+    assert failures == ["baseline: infra_error"]
+
+
 def test_worker_claim_materializes_test_and_refreshes_approval(tmp_path, cloud, monkeypatch):
     from bmb_eval import node
 
@@ -363,7 +493,6 @@ def test_worker_claim_materializes_test_and_refreshes_approval(tmp_path, cloud, 
 
 
 def test_selftest_slices_real_rows_files_and_composite_keys(tmp_path, monkeypatch):
-    import pyarrow.parquet as pq
     from bmb_eval import runner
 
     task = _split_task(tmp_path, name=TASK)
@@ -422,6 +551,55 @@ def test_selftest_slices_real_rows_files_and_composite_keys(tmp_path, monkeypatc
         assert first_row == ["r0", "AAA", 0, "tiles/a"]
         return 0
     monkeypatch.setattr(cli, "_selftest_attacks", check_modal)
+    assert cli._selftest(cfg, TASK, False) == 0
+
+
+@pytest.mark.parametrize("layout", ["bare", "include", "partitioned_inputs", "partitioned_answers"])
+def test_selftest_preserves_bindings_and_filters_dictionary_keys(tmp_path, monkeypatch, layout):
+    task = _split_task(tmp_path, name=TASK)
+    data = tmp_path / "private"
+    inputs = data / "inputs"
+    inputs.mkdir(parents=True)
+    ids = pa.array(["sample"] * 64 + ["other"]).dictionary_encode()
+    plates = pa.array([float("nan"), None, -0.0] + list(range(1, 63)), type=pa.float64())
+    rows = pa.table({"variant_id": ids, "sequence": ["ABC"] * 65, "plate": plates})
+    answers = pa.table({"variant_id": ids, "plate": plates, "fitness": list(range(65))})
+    # First key alone matches this extra row, while the composite key doesn't.
+    answers = pa.concat_tables([answers, pa.table({"variant_id": ids.slice(0, 1),
+                               "plate": [99.0], "fitness": [99]})])
+    samples = inputs / "samples.parquet"
+    if layout == "partitioned_inputs":
+        pq.write_to_dataset(rows, samples, partition_cols=["sequence"])
+    else:
+        pq.write_table(rows, samples)
+    if layout == "partitioned_answers":
+        pq.write_to_dataset(answers, data / "answers.parquet", partition_cols=["fitness"])
+    else:
+        pq.write_table(answers, data / "answers.parquet")
+    node = {"hub": "unused", "secret": "unused", "node_id": "n"}
+    cfg = Config.load(configure_local(c.write_config(tmp_path, {TASK: (task, data, node)}, "image",
+                                                     tmp_path / "blobs")))
+    t = cfg.tasks[TASK]
+    t.contract.key.append("plate")
+    if layout == "include":
+        t.contract.data.include.append("events.parquet")
+        pq.write_table(rows, inputs / "events.parquet")
+    if layout == "bare":
+        cfg.tasks[TASK] = t = replace(t, inputs_dir=None)
+
+    def inspect(used, task, verbose, first_row, failures):
+        binding = used.tasks[task]
+        assert first_row == ["sample", "ABC"]
+        if layout == "bare":
+            assert binding.inputs_dir is None and binding.inputs != samples
+            assert len(pq.read_table(binding.inputs)) == 64
+            assert pq.read_table(binding.answers)["fitness"].to_pylist() == list(range(64))
+        else:
+            assert binding is t
+            if layout == "include":
+                assert (binding.inputs_dir / "events.parquet").is_file()
+        return 0
+    monkeypatch.setattr(cli, "_selftest_attacks", inspect)
     assert cli._selftest(cfg, TASK, False) == 0
 
 

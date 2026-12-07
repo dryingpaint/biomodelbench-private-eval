@@ -5,7 +5,7 @@ TASK = "he_cell_protein_v1"
 NODE = "node_0fa3c7695885"
 NS = "84532079b7f86fc5"
 PROJECT = "biomodelbench"
-DIGEST = "sha256:513fdd47a2b023333180bc7cfeb69fc31cb8af3d5c43edfecdb3ce06ff8aef91"
+DIGEST = "sha256:34b18861fe731d994b4efc88ea82040154ce7209674bb9e7701785ce52e8d518"
 SETTING = "sealed_pilot:" + TASK
 HISTORY = "sealed_pilot_digest:" + TASK + ":" + DIGEST
 ISOLATION = {"task": TASK, "namespace": NS}
@@ -14,10 +14,10 @@ POINTERS = {"digest": DIGEST, "POOL": RING, "PROVIDER_ID": "attestation",
             "PROVIDER_PROJECT_NUMBER": "599875669868",
             "KEY": f"projects/enable-biomodelbench/locations/us-central1/keyRings/{RING}/cryptoKeys/data",
             "BUCKET": "gs://enable-biomodelbench-" + RING}
-RELEASE = {"pilot_task": TASK, "bundle_format": 2, "digest": DIGEST,
+RELEASE = {"pilot_task": TASK, "bundle_format": 3, "digest": DIGEST,
            "image": "us-central1-docker.pkg.dev/biomodelbench/bmb/sealed-node@" + DIGEST,
            "workload_sa": "bmb-cs-workload@biomodelbench.iam.gserviceaccount.com",
-           "source": "https://github.com/dryingpaint/biomodelbench-private-eval@18695ed04e2d2688f7e14e21f21b5ea3405769f3",
+           "source": "https://github.com/dryingpaint/biomodelbench-private-eval@fe5ea8c61cfa79d6bbb6813c4ec3c72bb59ad2c8",
            "hardware": "NVIDIA H100", "gpu_preview": True}
 INTAKE = dict(RELEASE, upload_only=True, pilot_project=None)
 ACTIVE = dict(RELEASE, shared_enable_v6=True, pilot_project=PROJECT)
@@ -55,5 +55,10 @@ def set_mode(store, mode):
 
 
 def other_work(store):
-    return bool(store.q("SELECT 1 FROM submissions WHERE task<>? AND status IN ('queued','assigned') LIMIT 1",
-                        (TASK,), one=True))
+    return bool(store.q(
+        "SELECT 1 FROM submissions s "
+        "JOIN node_tasks t ON t.task = s.task "
+        "JOIN nodes n ON n.id = t.node_id "
+        "WHERE s.task<>? AND s.status IN ('queued','assigned') "
+        "AND n.confidential IS NOT NULL LIMIT 1",
+        (TASK,), one=True))

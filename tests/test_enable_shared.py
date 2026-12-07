@@ -87,10 +87,18 @@ def test_rejects_drift_on_activation_and_dispatch(store,drift):
 
 def test_competing_job_delays_launch(store):
     e.set_mode(store,"activate")
+    # Non-sealed (public/Modal/on-prem) work does not share GCP H100 capacity and does not defer Enable.
+    store.q("INSERT INTO nodes(id,name,secret_sha256,created,confidential) VALUES ('pub','pub','u',0,NULL)")
+    store.q("INSERT INTO node_tasks VALUES ('other_public','pub',NULL)")
+    store.q("INSERT INTO submissions(id,agent,task,created,status,manifest_id) VALUES ('p','a','other_public',0,'queued','m')")
+    assert vm.approved_image(store,e.POINTERS,e.NODE) == e.ACTIVE
+    # Another sealed confidential node's work still takes priority over shared Enable dispatch.
+    store.q("INSERT INTO nodes(id,name,secret_sha256,created,confidential) VALUES ('sealed_other','s','u',0,'{}')")
+    store.q("INSERT INTO node_tasks VALUES ('other','sealed_other',NULL)")
     store.q("INSERT INTO submissions(id,agent,task,created,status,manifest_id) VALUES ('s','a','other',0,'queued','m')")
     with pytest.raises(ValueError,match="defer"):
         vm.approved_image(store,e.POINTERS,e.NODE)
-    assert store.q("SELECT status FROM submissions") == [("queued",)]
+    assert store.q("SELECT status FROM submissions ORDER BY id") == [("queued",), ("queued",)]
 
 
 def test_vm_uses_only_enrolled_metadata_and_identity(store,monkeypatch):

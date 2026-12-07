@@ -1809,6 +1809,7 @@ def main(argv=None) -> None:
     p.add_argument("--signed-repo", help="where the release signatures are (the image's repository)")
     p.add_argument("--stream-bundles", action="store_true",
                    help="advertise the authenticated streaming reader (only after image verification)")
+    p.add_argument("--bundle-format", type=int, choices=(2, 3), help="streaming wire format (default 2)")
     p.add_argument("--for-task", help="publish only to this isolated task; never changes the default image")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--pilot-project", help="separate GCP compute project for this task; no shared-quota fallback")
@@ -1974,6 +1975,8 @@ def main(argv=None) -> None:
             raise SystemExit("give the image by digest: registry/path@sha256:...")
         if args.stream_bundles != bool(args.for_task) or ((args.pilot_project or args.upload_only) and not args.for_task):
             raise SystemExit("Streaming requires an explicit --for-task; global streaming rollout is disabled")
+        if args.bundle_format is not None and not args.stream_bundles:
+            raise SystemExit("--bundle-format requires --stream-bundles")
         if args.for_task and not (args.pilot_project or args.upload_only):
             raise SystemExit("Pilot requires a dedicated --pilot-project or explicit --upload-only")
         if args.pilot_project and not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]",args.pilot_project):
@@ -1988,7 +1991,7 @@ def main(argv=None) -> None:
             "gpu_preview": args.gpu_preview, "source": args.source,
             **({"signing_key": args.signing_key, "signed_repo": args.signed_repo or args.image.split("@", 1)[0]}
                if args.signing_key else {}),
-            **({"bundle_format": 2,"pilot_task":args.for_task,"pilot_project":args.pilot_project} if args.stream_bundles else {}),
+            **({"bundle_format": args.bundle_format or 2, "pilot_task": args.for_task, "pilot_project": args.pilot_project} if args.stream_bundles else {}),
             **({"upload_only": True} if args.upload_only else {})}
         if args.for_task:
             previous = store.setting("sealed_pilot:"+args.for_task) or {}

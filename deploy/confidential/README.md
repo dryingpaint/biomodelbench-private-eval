@@ -51,7 +51,9 @@ bmb-hub status                                         # node status, launches
 
 The pilot is opt-in at both ends. After verifying the new image and its
 provenance, the operator uses `confidential-image --for-task TASK --stream-bundles
---pilot-project DEDICATED_PROJECT`. Once scoped, old clients cannot claim the enrollment.
+--pilot-project DEDICATED_PROJECT`. Streaming defaults to Format v2. Add
+`--bundle-format 3` to select sharded uploads on a v3-capable image.
+Once scoped, old clients cannot claim the enrollment.
 If only receiving data, use `--upload-only` instead of `--pilot-project`. This
 still requires an official digest and provenance, a fresh isolated enrollment
 namespace, and the provider's approval. Manual and automatic evaluation launches
@@ -64,7 +66,7 @@ local directory, checks signed image provenance, validates and converts the expo
 in private local scratch, and asks for approval. Only normalized encrypted data
 is uploaded. No separate script, manual file conversion or second connect code.
 Global streaming publication is refused. The pilot's scoped
-`/v1/confidential?task=TASK` must advertise `"bundle_format": 2` and the matching
+`/v1/confidential?task=TASK` must advertise bundle format 2 or 3 and the matching
 task. The default configuration and provenance are not overwritten. Keep the
 existing images available. No bucket migration, provider reapproval or worker
 restart is required for existing connections to keep their default configuration.
@@ -94,7 +96,7 @@ bucket, namespace and v6 enrollment. It defers new Enable launches when other
 work is queued or assigned. GPU capacity is shared: work arriving after launch
 may wait. Other enrollments retain their existing compute rules.
 
-The streamed wire format uses libsodium secretstream (XChaCha20-Poly1305)
+Format v2 uses libsodium secretstream (XChaCha20-Poly1305)
 with 4 MiB records, the task as associated data and a required authenticated
 final record. One GCS object contains the KMS-wrapped data key and ciphertext;
 an incomplete replacement is not published as a new object. Readers pin
@@ -104,7 +106,16 @@ accepts existing AES-GCM bundles. The client needs local temporary disk for
 one encrypted copy (`TMPDIR` may be set); use the same **prepared** folder on
 retry. A new invocation may reseal/retransfer; no cross-invocation resume guarantee.
 
-Stream-enabled H100 workers get a 96 GiB tmpfs ceiling. The client declines
+Format v3 packs each split into shards of up to 64 MiB before zstd compression
+and XChaCha20-Poly1305 encryption. The client uploads a bounded number of shards
+concurrently and publishes the encrypted manifest after every shard succeeds.
+The worker pins that manifest generation, verifies the shards and extracted file
+hashes in tmpfs, and loads held-out inputs when it claims the first test job.
+An interrupted upload can leave unreferenced ciphertext in the provider bucket.
+
+Stream-enabled H100 workers get a 96 GiB tmpfs ceiling and a 45-minute idle
+window. The hub operator can override the window with a positive number of seconds
+in `BMB_STREAM_IDLE_EXIT_S`. The client declines
 cohorts above 88 GiB of uncompressed task/data files (leaving reserve for
 the node), or fixed-vector outputs guaranteed to exceed the task budget.
 Confirm inference, compressor scratch, memory, scorer timeout and prediction

@@ -39,6 +39,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -363,10 +364,8 @@ def upload_sealed(project: str, key: str, bucket: str, task: str, plaintext: byt
     dek = os.urandom(32)
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp)
-        (t / "dek").write_bytes(dek)
-        os.chmod(t / "dek", 0o600)
-        _gcloud("kms", "encrypt", "--key", key, "--plaintext-file", str(t / "dek"),
-                "--ciphertext-file", str(t / "dek.enc"), project=project)
+        _gcloud("kms", "encrypt", "--key", key, "--plaintext-file=-",
+                "--ciphertext-file", str(t / "dek.enc"), project=project, input=dek)
         (t / "bundle.enc").write_bytes(encrypt(dek, plaintext, aad=task))
         _gcloud("storage", "cp", str(t / "bundle.enc"), f"{bucket}/{PREFIX}/{task}.tar.enc",
                 project=project)
@@ -437,7 +436,7 @@ def _connect_with_scratch(args, steps, scratch) -> None:
         conf = api._req("GET", "/v1/confidential" + query)
     except HubError as e:
         raise SystemExit(f"Couldn't use that connect link: {e}")
-    if isolated and (conf.get("bundle_format") != 2 or conf.get("pilot_task") != pkg["task"]):
+    if isolated and (conf.get("bundle_format") not in (2, 3) or conf.get("pilot_task") != pkg["task"]):
         raise SystemExit("The certified streaming image isn't available. Nothing was uploaded.")
     expected_image = getattr(args, "expect_image_digest", None)
     if expected_image and conf.get("digest") != expected_image:
@@ -507,7 +506,8 @@ def _connect_with_scratch(args, steps, scratch) -> None:
             if footprint > 88 << 30:
                 raise DataError(["Cohort exceeds the streamed worker's plaintext capacity. "
                                  "Contact the operator; nothing was uploaded."])
-            if shutil.disk_usage(tempfile.gettempdir()).free < footprint + (128 << 20):
+            scratch_bytes = min(footprint, 1 << 30) if conf.get("bundle_format") == 3 else footprint
+            if shutil.disk_usage(tempfile.gettempdir()).free < scratch_bytes + (128 << 20):
                 raise DataError(["Insufficient local scratch space for the encrypted upload. "
                                  "Set TMPDIR to a private volume with more space and retry."])
     except DataError as e:
@@ -610,7 +610,11 @@ def _connect_with_scratch(args, steps, scratch) -> None:
     steps.at("upload")
     if isolated:
         t0 = progress.step("Encrypting the cohort in chunks, then uploading to your bucket")
-        upload_stream(project, ptr["KEY"], ptr["BUCKET"], task_dir, data_dir, node, pkg["files"])
+        if conf.get("bundle_format") == 3:
+            from .sealed_shards import upload_shards
+            upload_shards(project, ptr["KEY"], ptr["BUCKET"], task_dir, data_dir, node, pkg["files"], _gcloud)
+        else:
+            upload_stream(project, ptr["KEY"], ptr["BUCKET"], task_dir, data_dir, node, pkg["files"])
     else:
         sealed = pack(task_dir, data_dir, node)
         t0 = progress.step(f"Encrypting on this computer and uploading {progress.human_bytes(len(sealed))}",
@@ -648,10 +652,16 @@ def _no_dump() -> None:
 
 
 def _is_tmpfs(path: Path) -> bool:
+    path = path.resolve()
     best, fstype = "", ""
-    for line in Path("/proc/mounts").read_text().splitlines():
+    try:
+        mounts = Path("/proc/mounts").read_text()
+    except OSError:
+        return False
+    for line in mounts.splitlines():
         _, mnt, fs, *_ = line.split()
-        if str(path).startswith(mnt) and len(mnt) > len(best):
+        mnt = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), mnt)
+        if path.is_relative_to(mnt) and len(mnt) >= len(best):
             best, fstype = mnt, fs
     return fstype == "tmpfs"
 
@@ -725,45 +735,108 @@ class SealedState:
         self.bucket.blob(self.name).upload_from_string(encrypt(self._dek(), raw, aad=self.aad))
 
 
-def unseal(env: dict, root: Path):
-    """Decrypt every sealed task in the provider's bucket into root (tmpfs).
-    Returns (node.json, {task: (task_dir, data_dir, node)}, bucket, kms)."""
+def _lazy_unsealer(bucket, manifest, dek, root, data_dir, lazy_test, lock):
+    from . import approval, sealed_shards
+
+    task = manifest["task"]
+
+    def load(cfg=None):
+        with lock:
+            if task not in lazy_test:
+                return
+            with tempfile.TemporaryDirectory(dir=root) as tmp:
+                td, dd = Path(tmp) / "task", Path(tmp) / "data"
+                hashes = sealed_shards.extract_splits(bucket, manifest, dek, ("test",), td, dd)
+                source, target = dd / "inputs_test", data_dir / "inputs_test"
+                _traversable(source)
+                # Heartbeats can check approval during downloads. Only the verified
+                # rename and lock refresh must appear as one change to approval.diff.
+                with approval.config_lock:
+                    if target.exists() or (cfg is not None and approval.diff(cfg)):
+                        raise ValueError("sealed configuration changed before test unseal")
+                    source.rename(target)
+                    try:
+                        approval.seed_hashes({data_dir / p.relative_to(dd): h for p, h in hashes.items()})
+                        if cfg is not None:
+                            approval.approve(cfg)
+                    except BaseException:
+                        target.rename(source)
+                        raise
+            del lazy_test[task]
+            say(step="unsealed_test", task=task)
+    return load
+
+
+def unseal(env: dict, root: Path, *, node_id=None, lazy_test=None, extracted_hashes=None):
+    """Return ({task: (task_dir, data_dir, node)}, bucket, kms)."""
     from google.cloud import kms as kms_mod, storage
+    from . import sealed_shards
+    from .sealed_stream import MAGIC
+
     creds = _attested_credentials(env)
     bucket_name = env["BUCKET"].removeprefix("gs://")
     bucket = storage.Client(project="-", credentials=creds).bucket(bucket_name)
     kms = kms_mod.KeyManagementServiceClient(credentials=creds)
-    tasks = {}
+
+    def unwrap(wrapped):
+        return kms.decrypt(name=env["KEY"], ciphertext=wrapped).plaintext
+
+    objects = {}
     for blob in bucket.list_blobs(prefix=f"{PREFIX}/"):
-        if not blob.name.endswith(".tar.enc"):
+        sharded = blob.name.endswith(sealed_shards.MANIFEST_SUFFIX)
+        suffix = sealed_shards.MANIFEST_SUFFIX if sharded else ".tar.enc"
+        if not blob.name.endswith(suffix):
             continue
-        task = blob.name[len(PREFIX) + 1:-len(".tar.enc")]
+        task = blob.name[len(PREFIX) + 1:-len(suffix)]
         if not task or task in (".", "..") or Path(task).name != task or "\\" in task:
             raise ValueError("invalid sealed task object name")
+        if sharded or task not in objects:
+            objects[task] = (sharded, blob)
+
+    tasks = {}
+    lock = threading.Lock()
+    for task, (sharded, blob) in objects.items():
         task_dir, data_dir = root / "tasks" / task, root / "private" / task
-        from .sealed_stream import MAGIC
-        def unwrap(wrapped):
-            return kms.decrypt(name=env["KEY"], ciphertext=wrapped).plaintext
-        # Pin every ranged read to the exact generation returned by list_blobs.
-        if blob.generation is None:
-            raise ValueError("cannot pin sealed object generation")
-        with tempfile.TemporaryDirectory(dir=root) as tmp, \
-                blob.open("rb",chunk_size=8 << 20,if_generation_match=blob.generation) as src:
-            td, dd = Path(tmp)/"task", Path(tmp)/"data"
-            prefix = src.read(len(MAGIC))
-            if prefix == MAGIC:
-                node = unpack_stream(src,task,unwrap,td,dd)
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            td, dd = Path(tmp) / "task", Path(tmp) / "data"
+            hashes = {}
+            if sharded:
+                manifest, dek = sealed_shards.read_manifest(blob, task, unwrap)
+                node = manifest["node"]
+                if node_id is not None and node.get("node_id") != node_id:
+                    continue
+                deferred = lazy_test is not None and manifest["has_test_split"]
+                splits = ("meta", "ans", "val") if lazy_test is not None else tuple(sealed_shards.SPLIT_PREFIXES)
+                hashes = sealed_shards.extract_splits(bucket, manifest, dek, splits, td, dd)
             else:
-                wrapped = bucket.blob(f"{PREFIX}/{task}.dek.enc").download_as_bytes()
-                node = unpack(decrypt(unwrap(wrapped),prefix + src.read(),aad=task),td,dd)
-            if node.get("task") != task:
-                raise ValueError("sealed task mismatch")
-            for source, target in ((td,task_dir),(dd,data_dir)):
-                target.parent.mkdir(parents=True, exist_ok=True)
-                source.rename(target)
-        if node.get("task") != task:
-            raise ValueError(f"sealed bundle {task} names task {node.get('task')}")
-        tasks[task] = (task_dir, data_dir, node)
+                if blob.generation is None:
+                    raise ValueError("cannot pin sealed object generation")
+                with blob.open("rb", chunk_size=8 << 20, if_generation_match=blob.generation) as src:
+                    prefix = src.read(len(MAGIC))
+                    if prefix == MAGIC:
+                        node = unpack_stream(src, task, unwrap, td, dd)
+                    else:
+                        wrapped = bucket.blob(f"{PREFIX}/{task}.dek.enc").download_as_bytes()
+                        node = unpack(decrypt(unwrap(wrapped), prefix + src.read(), aad=task), td, dd)
+                if node.get("task") != task:
+                    raise ValueError("sealed task mismatch")
+
+            task_dir.parent.mkdir(parents=True, exist_ok=True)
+            data_dir.parent.mkdir(parents=True, exist_ok=True)
+            td.rename(task_dir)
+            try:
+                dd.rename(data_dir)
+            except BaseException:
+                task_dir.rename(td)
+                raise
+            if extracted_hashes is not None:
+                for p, h in hashes.items():
+                    final = task_dir / p.relative_to(td) if p.is_relative_to(td) else data_dir / p.relative_to(dd)
+                    extracted_hashes[final] = h
+            if sharded and deferred:
+                node = {**node, "has_test_split": True}
+                lazy_test[task] = _lazy_unsealer(bucket, manifest, dek, root, data_dir, lazy_test, lock)
+            tasks[task] = (task_dir, data_dir, node)
     return tasks, bucket, kms
 
 
@@ -795,7 +868,7 @@ def write_config(root: Path, tasks: dict, image: str, blob_dir: Path) -> Path:
              "package_version": node.get("package_version", 1)}
         val = data_dir / ("inputs_validation" if (data_dir / "inputs_validation").exists() else "inputs")
         t.update(inputs=str(val / "samples.parquet"), inputs_dir=str(val))
-        if (data_dir / "inputs_test").exists():
+        if (data_dir / "inputs_test").exists() or node.get("has_test_split"):
             t["test_inputs_dir"] = str(data_dir / "inputs_test")
         if (data_dir / "answers_files").exists():
             t["answers_dir"] = str(data_dir / "answers_files")
@@ -885,10 +958,12 @@ def cmd_confidential_node(args) -> None:
         sys.exit(2)
     os.chmod(root, 0o711)
     selftest_only = "BUCKET" not in env
+    lazy_test, extracted_hashes = {}, {}
     if selftest_only:
         tasks, bucket, kms = synthetic_tasks(root), None, None
     else:
-        tasks, bucket, kms = unseal(env, root)
+        tasks, bucket, kms = unseal(env, root, node_id=env.get("BMB_NODE_ID"),
+                                    lazy_test=lazy_test, extracted_hashes=extracted_hashes)
         tasks = for_node(tasks, env.get("BMB_NODE_ID"))
     if not tasks:
         say(step="idle", reason="no sealed tasks in the provider's bucket")
@@ -902,6 +977,8 @@ def cmd_confidential_node(args) -> None:
     cfg = Config.load(cfg_path)
     say(step="unsealed", tasks=sorted(tasks), state_restored=restored)
 
+    approval.seed_hashes(extracted_hashes)
+    extracted_hashes.clear()
     approval.approve(cfg)   # the provider approved by sealing this exact package
     for task in sorted(cfg.tasks):
         try:
@@ -934,7 +1011,11 @@ def cmd_confidential_node(args) -> None:
         say(step="exit", reason="self-test only (no provider configured)")
         return
 
-    worker = Worker(cfg)
+    def prepare_split(task, split):
+        if split == "test" and (load := lazy_test.get(task)):
+            load(cfg)
+
+    worker = Worker(cfg, prepare_split=prepare_split)
     worker.status = STATUS
     lost = worker.drop_lost_jobs()     # interrupted by a VM replacement: the hub re-runs them
     n = worker.store.requeue_running()

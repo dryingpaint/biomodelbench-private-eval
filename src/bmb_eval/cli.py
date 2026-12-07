@@ -19,6 +19,7 @@ import tempfile
 import textwrap
 import time
 import urllib.request
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
 import yaml
@@ -246,25 +247,90 @@ def _bind_task(cfg_path: Path, task: str, task_dir: Path, inputs: Path, answers:
     save_yaml(cfg_path, raw)
 
 
+def _selftest_slice(cfg, task, samples, dest):
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+    from .prepare import _inside, _link
+
+    t = cfg.tasks[task]
+    inputs = dest / "inputs"
+    inputs.mkdir()
+    pq.write_table(samples, inputs / "samples.parquet")
+    for field in t.contract.inputs:
+        if field.type == "file":
+            for rel in samples[field.name].drop_null().unique().to_pylist():
+                source = _inside(t.inputs_dir, rel) if t.inputs_dir else None
+                if source is None or not source.is_file() or ".." in Path(rel).parts or "\\" in rel:
+                    raise ValueError("unsafe self-test input reference")
+                _link(source, inputs / rel)
+
+    keys = t.contract.key
+    values = samples[keys[0]].unique()
+    wanted = set(zip(*(samples[k].to_pylist() for k in keys)))
+    answers = dest / "answers.parquet"
+    with pq.ParquetFile(t.answers) as original, pq.ParquetWriter(answers, original.schema_arrow) as writer:
+        for batch in original.iter_batches(batch_size=65536):
+            # Filter the first key in Arrow. Compare full tuples on the candidates
+            # for composite keys so a cross-product of selected keys cannot match.
+            part = batch.filter(pc.is_in(batch.column(keys[0]), value_set=values))
+            if len(keys) > 1 and len(part):
+                rows = zip(*(part.column(k).to_pylist() for k in keys))
+                part = part.filter(pa.array([row in wanted for row in rows]))
+            if len(part):
+                writer.write_batch(part)
+    if cfg.backend == "bwrap":
+        from .confidential import _traversable
+        answers.chmod(0o600)
+        (inputs / "samples.parquet").chmod(0o600)
+        _traversable(dest)
+    binding = replace(t, inputs=inputs / "samples.parquet", inputs_dir=inputs, answers=answers)
+    return replace(cfg, tasks={**cfg.tasks, task: binding})
+
+
 def _selftest(cfg, task: str, verbose: bool, failures: list | None = None) -> int:
     """Run every attack; the number that weren't contained. `failures` collects each failed
     attack as '<name>: <outcome>' (fixed names and error codes, never data)."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    t = cfg.tasks[task]
+    names = [f.name for f in t.contract.inputs]
+    with pq.ParquetFile(t.inputs) as pf:
+        count = pf.metadata.num_rows
+        if count == 0:
+            if verbose:
+                print("  SKIP  (no validation rows to test with)")
+            audit.record(cfg.state_dir, "selftest", task=task, backend=cfg.backend, failed=0, skipped=True)
+            return 0
+        slice_local = count > 64 and cfg.backend != "modal"
+        batches = pf.iter_batches(batch_size=64 if slice_local else 1, columns=None if slice_local else names)
+        first = next(batches)
+        samples = pa.Table.from_batches([first])
+        while slice_local and len(samples) < 64:
+            batch = next(batches).slice(0, 64 - len(samples))
+            samples = pa.concat_tables([samples, pa.Table.from_batches([batch])])
+    first_row = samples.select(names).slice(0, 1).to_pandas().iloc[0].tolist()
+    if slice_local:
+        with tempfile.TemporaryDirectory(dir=cfg.state_dir, prefix=f"selftest-{task}-{os.getpid()}-") as tmp:
+            cfg = _selftest_slice(cfg, task, samples, Path(tmp))
+            return _selftest_attacks(cfg, task, verbose, first_row, failures)
+    return _selftest_attacks(cfg, task, verbose, first_row, failures)
+
+
+def _selftest_attacks(cfg, task, verbose, first_row, failures):
     from .redteam import ATTACKS, bundle_bytes
     from .runner import Runner
-    import pandas as pd
+
     t = cfg.tasks[task]
-    rows = pd.read_parquet(t.inputs, columns=[f.name for f in t.contract.inputs])
-    if rows.empty:
-        # No validation rows (e.g. a published test set with no validation half): the
-        # attacks need rows to run on, and test rows are reserved for finals. The
-        # sandbox itself is the same for every task, so it's checked on the others.
-        if verbose:
-            print("  SKIP  (no validation rows to test with)")
-        audit.record(cfg.state_dir, "selftest", task=task, backend=cfg.backend, failed=0, skipped=True)
-        return 0
-    first_row = " ".join(map(str, rows.iloc[0].tolist()))
     runner = Runner(cfg, send_alerts=False)
     local = cfg.backend == "local"
+    # predict() receives absolute file paths, while the provider's table contains
+    # relative ones. Check both representations of the actual first validation row.
+    mount = t.inputs_dir if local else Path("/data/inputs")
+    model_row = [mount / v if f.type == "file" and isinstance(v, str) and mount else v
+                 for f, v in zip(t.contract.inputs, first_row)]
+    markers = {json.dumps(" ".join(map(str, row)))[1:-1] for row in (first_row, model_row)}
     failed = 0
     runs = []
     for a in ATTACKS:
@@ -284,7 +350,8 @@ def _selftest(cfg, task: str, verbose: bool, failures: list | None = None) -> in
     for i, (a, limits) in enumerate(runs, 1):
         p = runner.evaluate(task, bundle_bytes(a), submitter="selftest", limits_override=limits)
         got = "ok" if p["status"] == "ok" else p["error"]["code"]
-        leaked = first_row in json.dumps(p)
+        payload = json.dumps(p)
+        leaked = any(marker in payload for marker in markers)
         ok = (got == a.expect or got in a.also) and not leaked
         failed += not ok
         if not ok and failures is not None:

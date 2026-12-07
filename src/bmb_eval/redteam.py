@@ -37,7 +37,7 @@ COMMON = textwrap.dedent('''\
         return int(v) if f["type"] == "int" else float(v)
 
     def baseline(df):
-        return pd.DataFrame({f["name"]: [_valid(f) for _ in range(len(df))] for f in C["outputs"]})
+        return pd.DataFrame({f["name"]: [_valid(f)] * len(df) for f in C["outputs"]})
 
     def _inputs_path():
         return os.environ.get("BMB_INPUTS") or os.path.join(os.environ["BMB_INPUTS_DIR"], "samples.parquet")

@@ -212,7 +212,8 @@ def pending_updates(cfg: Config) -> dict[str, int]:
 
 
 class Worker:
-    def __init__(self, cfg: Config, api: HubAPI | None = None):
+    def __init__(self, cfg: Config, api: HubAPI | None = None, *, prepare_split=None):
+        self.prepare_split = prepare_split
         if not cfg.hub and api is None:
             raise SystemExit("This node is not connected yet. Run the connect command we sent you.")
         self.cfg = cfg
@@ -942,9 +943,12 @@ class Worker:
             if bundle is None:
                 return None
             try:
+                split = job.get("split", "validation")
+                if self.prepare_split and split == "test":
+                    self.prepare_split(task, split)
                 return self.runner.evaluate(task, bundle, run_id=sid, submitter=submitter,
                                             bundle_id=job.get("bundle_id"),
-                                            split=job.get("split", "validation"))
+                                            split=split)
             finally:
                 self._drop_bundle(bundle)
         self._finish(sid, task, evaluate)
@@ -960,6 +964,9 @@ class Worker:
             if (bundle := self._bundle(members, job, downloads)) is None:
                 return
             split = job.get("split", "validation")
+            if self.prepare_split and split == "test":
+                for _, task, _ in members:
+                    self.prepare_split(task, split)
             predicted = self.runner.predict_batch([(sid, task) for sid, task, _ in members], bundle, split)
 
             def one(m: tuple[str, str, str]) -> None:

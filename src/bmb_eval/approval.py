@@ -11,28 +11,47 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .config import PKG, Config
 from . import sandbox
 
 
+config_lock = threading.RLock()  # held across lazy split promotion and its approval update
 _hash_cache: dict[tuple, str] = {}
 _seen: set[tuple] = set()          # keys used by the fingerprint being computed
 HASH_CACHE = "hash_cache.json"     # in the node's state dir
 
 
-def _file_hash(p: Path) -> str:
+def _cache_key(p: Path) -> tuple:
     st = p.stat()
-    k = (str(p.resolve()), st.st_mtime_ns, st.st_size)
-    _seen.add(k)
-    if k not in _hash_cache:
-        h = hashlib.sha256()
-        with p.open("rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                h.update(chunk)
-        _hash_cache[k] = h.hexdigest()
-    return _hash_cache[k]
+    return str(p.resolve()), st.st_mtime_ns, st.st_size
+
+
+def seed_hashes(hashes: dict[Path, str]) -> None:
+    """Cache plaintext digests already verified during extraction, under their final paths."""
+    for p, digest in hashes.items():
+        try:
+            key = _cache_key(p)
+        except FileNotFoundError:
+            continue
+        _hash_cache[key] = digest
+
+
+def _digest(p: Path) -> str:
+    with p.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def _file_hash(p: Path) -> str:
+    key = _cache_key(p)
+    _seen.add(key)
+    if key not in _hash_cache:
+        _hash_cache[key] = _digest(p)
+    return _hash_cache[key]
 
 
 def _load_hashes(state_dir: Path) -> None:
@@ -73,11 +92,20 @@ def _tree_hash(d: Path) -> str:
     so re-checking a large image folder costs one stat per file."""
     if not d.exists():
         return "missing"
+    files = [(p, _cache_key(p)) for p in sorted(d.rglob("*")) if p.is_file()]
+    uncached = [(p, k) for p, k in files if k not in _hash_cache]
+    if len(uncached) > 1:
+        with ThreadPoolExecutor(max_workers=min(16, max(1, os.cpu_count() or 4))) as pool:
+            for (_, k), digest in zip(uncached, pool.map(_digest, (p for p, _ in uncached))):
+                _hash_cache[k] = digest
+    elif uncached:
+        p, k = uncached[0]
+        _hash_cache[k] = _digest(p)
     h = hashlib.sha256()
-    for p in sorted(d.rglob("*")):
-        if p.is_file():
-            h.update(str(p.relative_to(d)).encode())
-            h.update(_file_hash(p).encode())
+    for p, k in files:
+        _seen.add(k)
+        h.update(str(p.relative_to(d)).encode())
+        h.update(_hash_cache[k].encode())
     return h.hexdigest()
 
 
@@ -125,11 +153,12 @@ def lock_path(cfg: Config) -> Path:
 
 def diff(cfg: Config) -> list[str]:
     """Return human-readable differences between live config and the lock."""
-    p = lock_path(cfg)
-    if not p.exists():
-        return ["no approved.lock.json (run `bmb-eval approve`)"]
-    approved = json.loads(p.read_text())
-    live = fingerprint(cfg)
+    with config_lock:
+        p = lock_path(cfg)
+        if not p.exists():
+            return ["no approved.lock.json (run `bmb-eval approve`)"]
+        approved = json.loads(p.read_text())
+        live = fingerprint(cfg)
     out = []
 
     def walk(a, b, prefix=""):
@@ -144,9 +173,17 @@ def diff(cfg: Config) -> list[str]:
 
 
 def approve(cfg: Config) -> dict:
-    fp = fingerprint(cfg)
-    lock_path(cfg).write_text(json.dumps(fp, indent=2) + "\n")
-    return fp
+    with config_lock:
+        fp = fingerprint(cfg)
+        path = lock_path(cfg)
+        fd, tmp = tempfile.mkstemp(dir=path.parent)
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(json.dumps(fp, indent=2) + "\n")
+            os.replace(tmp, path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+        return fp
 
 
 def _short(v):

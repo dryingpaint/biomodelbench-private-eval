@@ -29,7 +29,7 @@ def verify_release(home, hub, pkg, conf, project, stack):
     reviewed(pkg)
     task = pkg["task"]
     if (not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", task) or conf.get("pilot_task") != task
-            or conf.get("bundle_format") != 2 or hub != "https://eval.biomodelbench.org"
+            or conf.get("bundle_format") not in (2, 3) or hub != "https://eval.biomodelbench.org"
             or not re.fullmatch(r"sha256:[0-9a-f]{64}", conf.get("digest") or "")
             or not re.fullmatch(r"https://github\.com/dryingpaint/biomodelbench-private-eval@[0-9a-f]{40}", conf.get("source") or "")
             or not ((conf.get("upload_only") is True and not conf.get("pilot_project"))

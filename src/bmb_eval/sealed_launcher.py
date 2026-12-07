@@ -20,6 +20,7 @@ sealed workload account (deploy/gcp/hub-setup.sh grants both).
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 import urllib.error
@@ -39,6 +40,7 @@ MAX_RUN_S = 3 * 24 * 3600   # Flex-start VMs end after this (the node normally e
 LIVE = ("PROVISIONING", "STAGING", "RUNNING", "PENDING", "REPAIRING")
 TMPFS_BYTES = 32 << 30
 STREAM_TMPFS_BYTES = 96 << 30   # ceiling, not a reservation; only for the opt-in image
+STREAM_IDLE_EXIT_S = 2700
 API = "https://compute.googleapis.com/compute/v1"
 
 
@@ -81,14 +83,25 @@ def instance_name(node_id: str) -> str:
     return "bmb-sealed-" + node_id.replace("_", "-").lower()
 
 
+def _stream_idle_exit_s() -> int:
+    try:
+        value = int(os.environ.get("BMB_STREAM_IDLE_EXIT_S", STREAM_IDLE_EXIT_S))
+    except ValueError:
+        return STREAM_IDLE_EXIT_S
+    return value if value > 0 else STREAM_IDLE_EXIT_S
+
+
 def instance_body(name: str, zone: str, model: str, project: str, conf: dict, pointers: dict) -> dict:
+    streaming = conf.get("bundle_format") in (2, 3)
     meta = {"tee-image-reference": conf["image"], "tee-restart-policy": "Never",
             "tee-install-gpu-driver": "true",
             "tee-mount": "type=tmpfs,source=tmpfs,destination=/run/tmp,size=" +
-                         str(STREAM_TMPFS_BYTES if conf.get("bundle_format") == 2 else TMPFS_BYTES),
-            **{f"tee-env-{k}": v for k, v in pointers.items() if k not in ("digest", "signing_key")},
+                         str(STREAM_TMPFS_BYTES if streaming else TMPFS_BYTES),
+            **{f"tee-env-{k}": v for k, v in pointers.items() if k not in ("digest", "signing_key", "BMB_IDLE_EXIT_S")},
             # Where the release signatures are, for providers whose rule trusts the release key.
             **({"tee-signed-image-repos": conf["signed_repo"]} if conf.get("signed_repo") else {})}
+    if streaming:
+        meta["tee-env-BMB_IDLE_EXIT_S"] = str(_stream_idle_exit_s())
     sched = {"onHostMaintenance": "TERMINATE", "provisioningModel": model, "automaticRestart": False,
              "instanceTerminationAction": "DELETE"}
     extra = {}

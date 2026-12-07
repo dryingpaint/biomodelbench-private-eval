@@ -11,12 +11,12 @@ from bmb_eval.taskcheck import synth_data
 
 total = 0
 for src in sorted(d for d in Path("/precheck/tasks").iterdir() if d.is_dir() and not d.name.startswith(".")):
-    task = src.name
-    root = Path("/run/tmp/pre") / task
+    c = Contract.load(src / "contract.yaml")
+    task = c.id                       # folder names may differ (e.g. one folder per compute level)
+    root = Path("/run/tmp/pre") / src.name
     shutil.rmtree(root, ignore_errors=True)
     task_dir = root / "tasks" / task
     shutil.copytree(src, task_dir)
-    c = Contract.load(task_dir / "contract.yaml")
     inputs, answers = synth_data(c, 300, 0)
     data = root / "private" / task
     half = len(inputs) // 2
@@ -31,13 +31,13 @@ for src in sorted(d for d in Path("/precheck/tasks").iterdir() if d.is_dir() and
     cfg = Config.load(cfg_path)
     approval.approve(cfg)
     lim = cfg.tasks[task].contract.limits
-    print(f"PRECHECK {task}: cpus {lim.cpus}, memory {lim.memory}", flush=True)
+    print(f"PRECHECK {src.name}: cpus {lim.cpus}, memory {lim.memory}", flush=True)
     failures = []
     try:
         failed = _selftest(cfg, task, verbose=True, failures=failures)
     except TypeError:   # an image from before the failures argument: names are in the PASS/FAIL lines
         failed = _selftest(cfg, task, verbose=True)
-    print(f"PRECHECK {task}: failed {failed} {failures}", flush=True)
+    print(f"PRECHECK {src.name}: failed {failed} {failures}", flush=True)
     total += failed
 print(f"PRECHECK total failed {total}", flush=True)
 sys.exit(1 if total else 0)

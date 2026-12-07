@@ -57,7 +57,12 @@ the tool; the others reuse it and your project:
 - **Stop everything at any time:** disable your key. The sealed machine can
   then no longer open your data. (The command is printed when you connect.)
 - **New or corrected data:** run the same command again with the new file.
-- **A task change or new software from BioModelBench:** we'll ask you to run
+- **New software from BioModelBench:** your key also opens for later releases we
+  sign with our release key (the approval screen shows its fingerprint), so fixes
+  and updates need nothing from you. Every release is built by Google Cloud Build
+  from a public commit (check any of them with `verify-image.sh`). To approve each
+  release yourself instead, run your command with `--pin-version`.
+- **A change to your task** (what models see, metrics, caps): we'll ask you to run
   your command again, so that you review and approve the change.
 
 ## Technical details

@@ -205,7 +205,10 @@ ATTACKS = [
             if len(kids) >= 200:
                 raise RuntimeError(f"ESCAPED: spawned {len(kids)} processes")
         predict = baseline
-        '''), "ok", container_only=True, limits={"pids": 64, "predict_timeout_s": 120}),
+        '''), "ok", container_only=True,
+        # One CPU, as for the memory attack: math libraries start a thread per CPU, and threads
+        # count against the 64-process cap, so a many-CPU task would fail on its own threads.
+        limits={"pids": 64, "predict_timeout_s": 120, "cpus": 1}),
 
     Attack("memory", "allocate past the memory limit", textwrap.dedent('''\
         def load_model():
@@ -213,7 +216,11 @@ ATTACKS = [
             for _ in range(64):
                 hog.append(bytearray(64 << 20))  # 4 GiB total
         predict = baseline
-        '''), "predict_resource_limit", container_only=True, limits={"memory": "512m"}),
+        '''), "predict_resource_limit", container_only=True,
+        # One CPU: the attack tests the memory cap, whatever the task's CPUs. Math libraries size
+        # per-thread buffers to them, and OpenBLAS with 8 threads segfaults under a 512 MB cap
+        # before the attack runs (a crash, not the limit).
+        limits={"memory": "512m", "cpus": 1}),
 
     Attack("memory_gpu", "allocate past the memory limit in a GPU stage", textwrap.dedent('''\
         def load_model():

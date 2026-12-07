@@ -16,6 +16,8 @@ NAME="${NAME:-bmb-cs-$KIND}"; SA="${SA:-bmb-cs-workload@$PROJECT.iam.gserviceacc
 # Decrypted data lives only in memory: a tmpfs at /run/tmp (the node refuses anything else).
 META="tee-image-reference=$IMAGE~tee-restart-policy=Never"
 [ "$ENV_FILE" = none ] && META="$META~tee-container-log-redirect=true"
+# SIGNED_REPO=<image repository>: where release signatures are (for rules that trust the release key).
+[ -n "${SIGNED_REPO:-}" ] && META="$META~tee-signed-image-repos=$SIGNED_REPO"
 META="$META~tee-mount=type=tmpfs,source=tmpfs,destination=/run/tmp,size=${TMPFS_BYTES:-34359738368}"
 # No ENV_FILE (ENV_FILE=none): the node runs its security self-test on synthetic data and exits.
 if [ "$ENV_FILE" != none ]; then
@@ -31,10 +33,10 @@ if [ "$KIND" = h100 ]; then
   META="$META~tee-install-gpu-driver=true"
 elif [ "$KIND" = cpu-tdx ]; then
   HW=(--machine-type c3-standard-4 --confidential-compute-type TDX --maintenance-policy TERMINATE
-      --image-family confidential-space$DBG)
+      --boot-disk-size 100GB --image-family confidential-space$DBG)
 else
   HW=(--machine-type n2d-standard-2 --confidential-compute-type SEV --maintenance-policy MIGRATE
-      --image-family confidential-space$DBG)
+      --boot-disk-size 100GB --image-family confidential-space$DBG)
 fi
 gcloud compute instances create "$NAME" --project "$PROJECT" --zone "$ZONE" "${HW[@]}" \
   --image-project confidential-space-images --shielded-secure-boot \

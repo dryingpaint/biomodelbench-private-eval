@@ -353,7 +353,10 @@ class BwrapSandbox:
         for link, target in (("/bin", "usr/bin"), ("/sbin", "usr/sbin"), ("/lib", "usr/lib"),
                              ("/lib64", "usr/lib64")):
             cmd += ["--symlink", target, link]
-        cmd += ["--ro-bind", "/proc", "/proc", "--dev", "/dev",
+        # GPU stages get /proc writable: CUDA in confidential-computing mode (H100 on the stable
+        # Confidential Space image, driver 595) fails cuInit with 304 on a read-only /proc. The
+        # sandbox user (nobody, no capabilities) can still write only its own processes' entries.
+        cmd += ["--bind" if gpus else "--ro-bind", "/proc", "/proc", "--dev", "/dev",
                 "--size", str(limits.tmpfs_mb << 20), "--tmpfs", "/tmp",
                 "--size", str(limits.shm_mb << 20), "--tmpfs", "/dev/shm"]
         if gpus:

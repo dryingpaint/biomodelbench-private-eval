@@ -166,17 +166,25 @@ def unpack_stream(src, task, unwrap, task_dir, data_dir):
         return node
 
 
-def attestation_condition(digest: str, workload_sa: str, gpu_preview: bool) -> str:
-    """The provider's rule: which attested workloads may use their key."""
+def attestation_condition(digest: str, workload_sa: str, gpu_preview: bool,
+                          signing_key: str | None = None) -> str:
+    """The provider's rule: which attested workloads may use their key. The image is the
+    approved digest or, with `signing_key` ("<algorithm>:<sha256 of the public key, hex>"),
+    any image BioModelBench signed with that release key (Confidential Space checks the
+    signature and reports it in the token), so a new release needs no new approval."""
     support = "'STABLE' in assertion.submods.confidential_space.support_attributes"
     if gpu_preview:
         # Confidential Space on GPUs is a preview ('EXPERIMENTAL' image): accept
         # it only with the H100 attested in confidential-computing mode.
         support = (f"({support} || ('EXPERIMENTAL' in assertion.submods.confidential_space."
                    "support_attributes && assertion.submods.nvidia_gpu.cc_mode == 'ON'))")
+    image = f"assertion.submods.container.image_digest == '{digest}'"
+    if signing_key:
+        image = (f"({image} || ['{signing_key}'].exists(k, k in assertion.submods.container."
+                 "image_signatures.map(s, s.signature_algorithm + ':' + s.key_id)))")
     return (f"assertion.swname == 'CONFIDENTIAL_SPACE' && {support} "
             f"&& assertion.dbgstat == 'disabled-since-boot' "
-            f"&& assertion.submods.container.image_digest == '{digest}' "
+            f"&& {image} "
             f"&& '{workload_sa}' in assertion.google_service_accounts")
 
 
@@ -271,7 +279,7 @@ def check_gcloud(project: str | None = None) -> None:
 
 def setup_provider_cloud(project: str, digest: str, workload_sa: str, gpu_preview: bool,
                          region: str = LOCATION, *, namespace: str | None = None,
-                         created=(), record_created=None) -> dict:
+                         created=(), record_created=None, signing_key: str | None = None) -> dict:
     """Key, bucket and attestation rule in the provider's project (idempotent).
     Returns the non-secret pointers the node needs."""
     if namespace is not None and (len(namespace)!=16 or any(x not in "0123456789abcdef" for x in namespace)):
@@ -328,7 +336,8 @@ def setup_provider_cloud(project: str, digest: str, workload_sa: str, gpu_previe
                 "--issuer-uri", "https://confidentialcomputing.googleapis.com/",
                 "--allowed-audiences", "https://sts.googleapis.com",
                 "--attribute-mapping", "google.subject=assertion.sub",
-                "--attribute-condition", attestation_condition(digest, workload_sa, gpu_preview),
+                "--attribute-condition", attestation_condition(digest, workload_sa, gpu_preview,
+                                                               signing_key),
                 project=project)
     except GcloudError as e:
         # Google says only "Precondition check failed" when an organization policy
@@ -524,6 +533,11 @@ def _connect_with_scratch(args, steps, scratch) -> None:
           f"{conf.get('hardware', 'NVIDIA H100')}). Your data is encrypted with your own key in\n"
           f"                       your own Google Cloud project, and only this exact software can "
           f"open it:\n                       {conf['digest']}")
+    if conf.get("signing_key") and not isolated:
+        print("                       or a later release BioModelBench signs with its release key\n"
+              f"                       {conf['signing_key']}\n"
+              "                       (fixes and updates then need no new approval from you; you can\n"
+              "                       stop everything at any time by disabling your key)")
     if conf.get("source"):
         repo, _, commit = conf["source"].rpartition("@")
         print(f"                       built by Google Cloud Build from {repo}/tree/{commit}\n"
@@ -578,6 +592,8 @@ def _connect_with_scratch(args, steps, scratch) -> None:
     t0 = progress.step(f"Setting up your key and storage in Google Cloud project {project}",
                        "1-2 minutes the first time, seconds after")
     try:
+        if not isolated and conf.get("signing_key"):
+            extra["signing_key"] = conf["signing_key"]
         ptr = setup_provider_cloud(project, conf["digest"], conf["workload_sa"],
                                    bool(conf.get("gpu_preview")), region, **extra)
     except GcloudError as e:
@@ -604,7 +620,9 @@ def _connect_with_scratch(args, steps, scratch) -> None:
     steps.at("notify")
     try:
         HubAPI(hub_url, state["secret"])._req("POST", "/v1/node/confidential",
-                                              {**ptr, "digest": conf["digest"]})
+                                              {**ptr, "digest": conf["digest"],
+                                               **({"signing_key": extra["signing_key"]}
+                                                  if extra.get("signing_key") else {})})
     except HubError as e:
         raise SystemExit(f"Uploaded, but couldn't tell BioModelBench: {e}. Run the same command again.")
     if conf.get("upload_only"):

@@ -86,7 +86,9 @@ def instance_body(name: str, zone: str, model: str, project: str, conf: dict, po
             "tee-install-gpu-driver": "true",
             "tee-mount": "type=tmpfs,source=tmpfs,destination=/run/tmp,size=" +
                          str(STREAM_TMPFS_BYTES if conf.get("bundle_format") == 2 else TMPFS_BYTES),
-            **{f"tee-env-{k}": v for k, v in pointers.items() if k != "digest"}}
+            **{f"tee-env-{k}": v for k, v in pointers.items() if k not in ("digest", "signing_key")},
+            # Where the release signatures are, for providers whose rule trusts the release key.
+            **({"tee-signed-image-repos": conf["signed_repo"]} if conf.get("signed_repo") else {})}
     sched = {"onHostMaintenance": "TERMINATE", "provisioningModel": model, "automaticRestart": False,
              "instanceTerminationAction": "DELETE"}
     extra = {}
@@ -231,13 +233,27 @@ def reclaim(store, now: float | None = None) -> int:
     return n
 
 
+def default_image(store, pointers) -> dict | None:
+    """The shared image a provider's rule accepts. A rule that trusts BioModelBench's release
+    key (`signing_key` in the node's pointers) accepts the current release if it is signed with
+    that key; a rule that pins a digest gets the image published under that digest. Publishing
+    a release therefore never locks a provider out: those who pinned keep their version."""
+    conf = store.setting("confidential")
+    if not conf:
+        return conf
+    key = pointers.get("signing_key")
+    if pointers.get("digest") == conf.get("digest") or (key and key == conf.get("signing_key")):
+        return conf
+    return store.setting("confidential_image:" + pointers.get("digest", "")) or conf
+
+
 def approved_image(store, pointers, node_id):
     """Only explicitly isolated nodes use a pilot image. All other routing stays unchanged."""
     isolated = store.setting("sealed_isolation:"+node_id)
     if node_id == enable_shared.NODE and isolated != enable_shared.ISOLATION:
         raise ValueError("Enable node no longer has its original isolated enrollment.")
     if not isolated:
-        return store.setting("confidential")
+        return default_image(store, pointers)
     current = store.setting("sealed_pilot:" + isolated["task"]) or {}
     if current.get("upload_only"):
         raise ValueError("Upload only: evaluation compute is disabled.")
@@ -276,8 +292,12 @@ def due(store, now: float | None = None, digest: str | None = None) -> list[tupl
             current = store.setting("sealed_pilot:" + isolated["task"]) or {}
             if current.get("upload_only") or (current.get("shared_enable_v6") and enable_shared.other_work(store)):
                 continue
-        desired = json.loads(ptr).get("digest") if isolated else digest
-        if "refused" in json.loads(st or "{}") and desired and rec.get("digest") == desired:
+        desired = (json.loads(ptr).get("digest") if isolated
+                   else (default_image(store, json.loads(ptr)) or {}).get("digest", digest))
+        # It refused work after its last launch on this same image: it would only refuse again.
+        refused = json.loads(st or "{}").get("refused")
+        if (refused and desired and rec.get("digest") == desired
+                and refused.get("at", 0) >= rec.get("at", 0) - COOLDOWN_S):
             continue
         if queued and (not seen or now - seen > OFFLINE_S) and now - rec.get("at", 0) > wait:
             out.append((nid, json.loads(ptr)))

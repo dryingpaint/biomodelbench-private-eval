@@ -45,6 +45,35 @@ def test_unpack_rejects_unsafe_members(tmp_path, name):
         conf.unpack(buf.getvalue(), tmp_path / "t", tmp_path / "d")
 
 
+def test_attestation_rule_trusting_the_release_key():
+    key = "ECDSA_P256_SHA256:" + "ab" * 32
+    rule = conf.attestation_condition(DIGEST, "wl@p", gpu_preview=False, signing_key=key)
+    assert f"assertion.submods.container.image_digest == '{DIGEST}' ||" in rule
+    assert f"['{key}'].exists(k, k in assertion.submods.container.image_signatures.map(" in rule
+    for part in ("CONFIDENTIAL_SPACE", "'STABLE'", "disabled-since-boot", "wl@p"):
+        assert part in rule                                   # the rest is unchanged
+    assert "image_signatures" not in conf.attestation_condition(DIGEST, "wl@p", gpu_preview=False)
+
+
+def test_each_provider_gets_an_image_its_rule_accepts(tmp_path):
+    from bmb_eval import sealed_launcher as L
+    from bmb_eval.hub import HubStore
+    store = HubStore(tmp_path)
+    key = "ECDSA_P256_SHA256:" + "ab" * 32
+    old = {"image": "r@sha256:" + "11" * 32, "digest": "sha256:" + "11" * 32}
+    new = {"image": "r@sha256:" + "22" * 32, "digest": "sha256:" + "22" * 32, "signing_key": key}
+    store.set_setting("confidential_image:" + old["digest"], old)
+    store.set_setting("confidential_image:" + new["digest"], new)
+    store.set_setting("confidential", new)
+    pinned = {"digest": old["digest"]}
+    trusting = {"digest": old["digest"], "signing_key": key}
+    assert L.default_image(store, pinned) == old              # pinned a digest: keeps its version
+    assert L.default_image(store, trusting) == new            # trusts the key: the new release
+    assert L.default_image(store, {"digest": new["digest"]}) == new
+    other = {"digest": old["digest"], "signing_key": "ECDSA_P256_SHA256:" + "cd" * 32}
+    assert L.default_image(store, other) == old               # a different key: not this release
+
+
 def test_attestation_rule():
     rule = conf.attestation_condition(DIGEST, "wl@p.iam.gserviceaccount.com", gpu_preview=False)
     for part in ("CONFIDENTIAL_SPACE", "'STABLE'", "disabled-since-boot", DIGEST, "wl@p.iam"):
@@ -200,14 +229,25 @@ def test_launcher_starts_only_offline_sealed_nodes_with_work(hub, provider_files
     assert L.due(store) == []                                     # cooldown after a launch
     # It refused work (self-test failed) on this image: not relaunched until a new image.
     store.set_setting(f"sealed_launch:{nid}", {"at": _t.time() - 3600, "digest": DIGEST})
-    store.q("UPDATE nodes SET status=? WHERE id=?", (json.dumps({"refused": {"reason": "x"}}), nid))
+    store.q("UPDATE nodes SET status=? WHERE id=?",
+            (json.dumps({"refused": {"reason": "x", "at": _t.time() - 3000}}), nid))
     assert L.due(store, digest=DIGEST) == []
     assert [n for n, _ in L.due(store, digest="sha256:" + "cd" * 32)] == [nid]
+    # A refusal from before its last launch on this image (an earlier image's, say) doesn't count.
+    store.q("UPDATE nodes SET status=? WHERE id=?",
+            (json.dumps({"refused": {"reason": "x", "at": _t.time() - 90000}}), nid))
+    assert [n for n, _ in L.due(store, digest=DIGEST)] == [nid]
     body = L.instance_body("bmb-sealed-x", "us-central1-a", "SPOT", "proj",
                            {"image": "img@sha256:1", "workload_sa": "wl@p", "gpu_preview": True}, ptr)
     meta = {i["key"]: i["value"] for i in body["metadata"]["items"]}
     assert meta["tee-env-BUCKET"] == "gs://b" and "tee-env-digest" not in meta
     assert "tee-container-log-redirect" not in meta                # production: no logs
+    assert "tee-signed-image-repos" not in meta
+    signed = L.instance_body("bmb-sealed-x", "us-central1-a", "SPOT", "proj",
+                             {"image": "img@sha256:1", "workload_sa": "wl@p", "signed_repo": "r/img"},
+                             {**ptr, "signing_key": "ECDSA_P256_SHA256:" + "a" * 64})
+    smeta = {i["key"]: i["value"] for i in signed["metadata"]["items"]}
+    assert smeta["tee-signed-image-repos"] == "r/img" and "tee-env-signing_key" not in smeta
     assert body["scheduling"]["provisioningModel"] == "SPOT"
 
 

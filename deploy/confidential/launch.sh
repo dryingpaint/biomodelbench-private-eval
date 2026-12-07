@@ -16,6 +16,8 @@ NAME="${NAME:-bmb-cs-$KIND}"; SA="${SA:-bmb-cs-workload@$PROJECT.iam.gserviceacc
 # Decrypted data lives only in memory: a tmpfs at /run/tmp (the node refuses anything else).
 META="tee-image-reference=$IMAGE~tee-restart-policy=Never"
 [ "$ENV_FILE" = none ] && META="$META~tee-container-log-redirect=true"
+# SIGNED_REPO=<image repository>: where release signatures are (for rules that trust the release key).
+[ -n "${SIGNED_REPO:-}" ] && META="$META~tee-signed-image-repos=$SIGNED_REPO"
 META="$META~tee-mount=type=tmpfs,source=tmpfs,destination=/run/tmp,size=${TMPFS_BYTES:-34359738368}"
 # No ENV_FILE (ENV_FILE=none): the node runs its security self-test on synthetic data and exits.
 if [ "$ENV_FILE" != none ]; then

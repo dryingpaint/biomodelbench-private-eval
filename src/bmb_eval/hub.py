@@ -1647,8 +1647,12 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                             pkey[4:]!=["keyRings",ring,"cryptoKeys","data"] or body["POOL"]!=ring or
                             body["BUCKET"]!="gs://"+pkey[1]+"-"+ring):
                         return self._err(400,"invalid","Pilot pointers must use the dedicated resources.")
+                # The release key the provider's rule also trusts, if any (for picking its image).
+                signed = body.get("signing_key")
+                signed = ({"signing_key": signed} if isinstance(signed, str) and not isolation
+                          and re.fullmatch(r"[A-Z0-9_]{1,40}:[0-9a-f]{64}", signed) else {})
                 store.q("UPDATE nodes SET confidential=? WHERE id=?",
-                        (json.dumps({k: body[k] for k in keys}), node))
+                        (json.dumps({**{k: body[k] for k in keys}, **signed}), node))
                 return self._send(200, {"ok": True})
             if m := re.fullmatch(r"/v1/node/results/([\w-]{1,128})", p):
                 sid = m.group(1)
@@ -1800,6 +1804,9 @@ def main(argv=None) -> None:
                    help="ask providers to accept the GPU preview image (H100 in confidential mode)")
     p.add_argument("--source", help="repo@commit the image was built from (deploy/confidential/build.sh)")
     p.add_argument("--provenance", help="Cloud Build SLSA provenance JSON for the image")
+    p.add_argument("--signing-key", help="'<algorithm>:<sha256 of the DER public key, hex>': providers' rules "
+                   "also accept any image signed with this release key (deploy/confidential/sign.sh)")
+    p.add_argument("--signed-repo", help="where the release signatures are (the image's repository)")
     p.add_argument("--stream-bundles", action="store_true",
                    help="advertise the authenticated streaming reader (only after image verification)")
     p.add_argument("--for-task", help="publish only to this isolated task; never changes the default image")
@@ -1979,6 +1986,8 @@ def main(argv=None) -> None:
             "image": args.image, "digest": args.image.split("@", 1)[1],
             "workload_sa": args.workload_sa, "hardware": args.hardware,
             "gpu_preview": args.gpu_preview, "source": args.source,
+            **({"signing_key": args.signing_key, "signed_repo": args.signed_repo or args.image.split("@", 1)[0]}
+               if args.signing_key else {}),
             **({"bundle_format": 2,"pilot_task":args.for_task,"pilot_project":args.pilot_project} if args.stream_bundles else {}),
             **({"upload_only": True} if args.upload_only else {})}
         if args.for_task:
@@ -1994,11 +2003,18 @@ def main(argv=None) -> None:
             store.set_setting("sealed_pilot:"+args.for_task,conf)
             print("Published for the named pilot only. Default image, provider bindings and stored data unchanged.")
             return
+        if args.signing_key and not re.fullmatch(r"[A-Z0-9_]{1,40}:[0-9a-f]{64}", args.signing_key):
+            raise SystemExit("--signing-key is '<algorithm>:<64 hex characters>'")
         store.set_setting("confidential",conf)
+        # Every published image stays launchable for the providers who pinned its digest.
+        store.set_setting("confidential_image:" + conf["digest"], conf)
         if args.provenance:
             store.set_setting("confidential_provenance", provenance)
-        print(f"providers now approve {args.image.split('@', 1)[1]}; existing sealed tasks need "
-              "their providers to re-run their connect command")
+        print(f"providers now approve {conf['digest']}"
+              + (f" or any image signed with {args.signing_key}. Providers who approved that key run "
+                 "this release with no new approval; providers who pinned a digest keep their version"
+                 if args.signing_key else "; existing sealed tasks need their providers to re-run "
+                 "their connect command"))
     elif args.cmd == "enable-shared-scoring":
         from .enable_shared import set_mode
         try:
@@ -2013,7 +2029,7 @@ def main(argv=None) -> None:
         pointers = json.loads(row[0])
         selected = approved_image(store, pointers, args.node_id)
         res = launch(args.node_id, pointers, selected)
-        store.set_setting(f"sealed_launch:{args.node_id}", {"at": time.time(), **res,
+        store.set_setting(f"sealed_launch:{args.node_id}", {"at": time.time(), **res, "digest": selected["digest"],
                           **({"shared_enable_v6":True} if selected.get("shared_enable_v6") else {}),
                           **({"pilot_project":selected.get("pilot_project")} if selected.get("pilot_task") else {})})
         print(json.dumps(res, indent=2))
@@ -2022,7 +2038,7 @@ def main(argv=None) -> None:
         if not row or not row[0]:
             raise SystemExit(f"node {args.node_id} has no sealed data")
         for k, v in json.loads(row[0]).items():
-            if k != "digest":
+            if k not in ("digest", "signing_key"):
                 print(f"{k}={v}")
     elif args.cmd == "status":
         now = time.time()

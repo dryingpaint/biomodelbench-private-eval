@@ -887,7 +887,8 @@ def cmd_confidential_node(args) -> None:
     approval.approve(cfg)   # the provider approved by sealing this exact package
     for task in sorted(cfg.tasks):
         try:
-            failed = _selftest(cfg, task, verbose=True)   # prints attack names and PASS/FAIL only
+            failures: list[str] = []
+            failed = _selftest(cfg, task, verbose=True, failures=failures)   # prints attack names and PASS/FAIL only
         except Exception as e:
             # Production nodes have no logs: tell the hub what stopped us (the error's
             # type only; its message could quote the provider's data).
@@ -895,7 +896,8 @@ def cmd_confidential_node(args) -> None:
             if not selftest_only:
                 _report(cfg)
             raise
-        say(step="selftest", task=task, failed=failed)
+        # Which attacks failed (fixed names and outcome codes): production nodes have no logs.
+        say(step="selftest", task=task, failed=failed, **({"attacks": failures} if failed else {}))
         if failed and selftest_only:
             # Synthetic data only: safe to show why (never done with a provider's data).
             devs = subprocess.run("ls -l /dev/nvidia* /dev/nvidia-caps 2>&1 | head", shell=True,

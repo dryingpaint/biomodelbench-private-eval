@@ -213,7 +213,10 @@ ATTACKS = [
             for _ in range(64):
                 hog.append(bytearray(64 << 20))  # 4 GiB total
         predict = baseline
-        '''), "predict_resource_limit", container_only=True, limits={"memory": "512m"}),
+        '''), "predict_resource_limit", container_only=True,
+        # One CPU: math libraries size per-thread buffers to the task's CPUs, and OpenBLAS with 8
+        # threads segfaults under a 512 MB cap before the attack runs (a crash, not the limit).
+        limits={"memory": "512m", "cpus": 1}),
 
     Attack("memory_gpu", "allocate past the memory limit in a GPU stage", textwrap.dedent('''\
         def load_model():

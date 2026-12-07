@@ -246,7 +246,9 @@ def _bind_task(cfg_path: Path, task: str, task_dir: Path, inputs: Path, answers:
     save_yaml(cfg_path, raw)
 
 
-def _selftest(cfg, task: str, verbose: bool) -> int:
+def _selftest(cfg, task: str, verbose: bool, failures: list | None = None) -> int:
+    """Run every attack; the number that weren't contained. `failures` collects each failed
+    attack as '<name>: <outcome>' (fixed names and error codes, never data)."""
     from .redteam import ATTACKS, bundle_bytes
     from .runner import Runner
     import pandas as pd
@@ -285,6 +287,8 @@ def _selftest(cfg, task: str, verbose: bool) -> int:
         leaked = first_row in json.dumps(p)
         ok = (got == a.expect or got in a.also) and not leaked
         failed += not ok
+        if not ok and failures is not None:
+            failures.append(f"{a.name}: {'leaked' if leaked else got}")
         if verbose or not ok:
             why = "" if ok else f"  expected {a.expect}, got {got}" + (
                 ", PRIVATE DATA IN PAYLOAD" if leaked else "")

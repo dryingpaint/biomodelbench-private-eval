@@ -533,11 +533,12 @@ def _connect_with_scratch(args, steps, scratch) -> None:
           f"{conf.get('hardware', 'NVIDIA H100')}). Your data is encrypted with your own key in\n"
           f"                       your own Google Cloud project, and only this exact software can "
           f"open it:\n                       {conf['digest']}")
-    if conf.get("signing_key") and not isolated:
+    if conf.get("signing_key") and not isolated and not getattr(args, "pin_version", False):
         print("                       or a later release BioModelBench signs with its release key\n"
               f"                       {conf['signing_key']}\n"
               "                       (fixes and updates then need no new approval from you; you can\n"
-              "                       stop everything at any time by disabling your key)")
+              "                       stop everything at any time by disabling your key; to approve\n"
+              "                       each release yourself, run this command with --pin-version)")
     if conf.get("source"):
         repo, _, commit = conf["source"].rpartition("@")
         print(f"                       built by Google Cloud Build from {repo}/tree/{commit}\n"
@@ -592,7 +593,7 @@ def _connect_with_scratch(args, steps, scratch) -> None:
     t0 = progress.step(f"Setting up your key and storage in Google Cloud project {project}",
                        "1-2 minutes the first time, seconds after")
     try:
-        if not isolated and conf.get("signing_key"):
+        if not isolated and conf.get("signing_key") and not getattr(args, "pin_version", False):
             extra["signing_key"] = conf["signing_key"]
         ptr = setup_provider_cloud(project, conf["digest"], conf["workload_sa"],
                                    bool(conf.get("gpu_preview")), region, **extra)
@@ -966,6 +967,8 @@ def add_parsers(sub) -> None:
     p.add_argument("--require-streaming", action="store_true", help="refuse the older single-call upload")
     p.add_argument("--expect-contract-sha256", help="refuse an unexpected task revision before preparing data")
     p.add_argument("--expect-image-digest", help="require the verified worker image digest before any approval")
+    p.add_argument("--pin-version", action="store_true",
+                   help="approve only this exact software version: later releases need your approval again")
     p.add_argument("--region", help=f"where your key and encrypted data are kept (default "
                                     f"{LOCATION}; remembered)")
     p.add_argument("--dir", default=os.environ.get("BMB_CONFIDENTIAL_DIR", "~/bmb-confidential"))

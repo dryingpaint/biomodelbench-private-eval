@@ -61,7 +61,7 @@ the tool; the others reuse it and your project:
   sign with our release key (the approval screen shows its fingerprint), so fixes
   and updates need nothing from you. Every release is built by Google Cloud Build
   from a public commit (check any of them with `verify-image.sh`). To approve each
-  release yourself instead, disable your key and ask us; we'll pin your exact version.
+  release yourself instead, run your command with `--pin-version`.
 - **A change to your task** (what models see, metrics, caps): we'll ask you to run
   your command again, so that you review and approve the change.
 

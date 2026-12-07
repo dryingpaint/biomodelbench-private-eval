@@ -39,9 +39,13 @@ deploy/confidential/build.sh <commit>                  # build + provenance (com
 #     <image@digest> /precheck/precheck.py
 # Publishing makes every provider on the shared image re-approve, so a failure found after it
 # costs them another round (2026-12-04: the synthetic self-test passed, RedQueenBio's 8-CPU task didn't).
+deploy/confidential/sign.sh <image@digest>             # sign with the release key (Cloud KMS; cosign v2)
 bmb-hub confidential-image <image@digest> --workload-sa bmb-cs-workload@biomodelbench.iam.gserviceaccount.com \
-    --gpu-preview --source <repo@commit> --provenance provenance.json
-# providers re-run their connect command to approve the new digest
+    --gpu-preview --source <repo@commit> --provenance provenance.json \
+    --signing-key ECDSA_P256_SHA256:<fingerprint printed by sign.sh>
+# Providers whose rule trusts the release key (everyone who connected since signed releases)
+# run it with no new approval. Providers who pinned only a digest keep running the image they
+# approved until they re-run their connect command.
 bmb-hub status                                         # node status, launches
 ```
 

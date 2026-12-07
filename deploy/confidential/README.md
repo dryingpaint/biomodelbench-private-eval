@@ -33,6 +33,12 @@ provider project                         biomodelbench
 
 ```bash
 deploy/confidential/build.sh <commit>                  # build + provenance (commit must be pushed)
+# Before publishing: the self-test on every connected provider's task folder (contract.yaml +
+# score.py in a tasks/ folder), in the new image, on any Linux machine with docker:
+#   docker run --rm --privileged -v <dir with precheck.py and tasks/>:/precheck --entrypoint python3 \
+#     <image@digest> /precheck/precheck.py
+# Publishing makes every provider on the shared image re-approve, so a failure found after it
+# costs them another round (2026-12-04: the synthetic self-test passed, RedQueenBio's 8-CPU task didn't).
 bmb-hub confidential-image <image@digest> --workload-sa bmb-cs-workload@biomodelbench.iam.gserviceaccount.com \
     --gpu-preview --source <repo@commit> --provenance provenance.json
 # providers re-run their connect command to approve the new digest

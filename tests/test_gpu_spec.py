@@ -186,8 +186,10 @@ def test_an_engine_that_never_answers_is_treated_as_unavailable(monkeypatch):
     assert cli._has_gvisor("docker") is False
 
 
-def test_memory_attack_runs_on_one_cpu():
+def test_resource_attacks_run_on_one_cpu():
     # With the task's CPUs (8 for RedQueenBio and Absci), OpenBLAS's per-thread buffers don't
     # fit under the attack's 512 MB cap and it segfaults before the attack allocates anything.
     mem = next(a for a in ATTACKS if a.name == "memory")
     assert mem.limits == {"memory": "512m", "cpus": 1}
+    # Threads count against the fork bomb's process cap: one CPU, whatever the task's.
+    assert next(a for a in ATTACKS if a.name == "fork_bomb").limits["cpus"] == 1

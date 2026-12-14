@@ -71,7 +71,9 @@ def decrypt(dek: bytes, blob: bytes, aad: str) -> bytes:
 def pack(task_dir: Path, data_dir: Path, node: dict) -> bytes:
     """The sealed bundle's plaintext: a gzipped tar of task/, data/ and node.json."""
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+    # dereference: prepare hard-links a pass-through file into both halves of a split, and tar
+    # would store the second as a link, which unpack refuses. Each copy goes in as a file.
+    with tarfile.open(fileobj=buf, mode="w:gz", dereference=True) as tar:
         for p in sorted(task_dir.rglob("*")):
             if p.is_file() and "__pycache__" not in p.parts:
                 tar.add(p, f"task/{p.relative_to(task_dir).as_posix()}")

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import tarfile
 
 import pytest
@@ -43,6 +44,22 @@ def test_unpack_rejects_unsafe_members(tmp_path, name):
         tar.addfile(ti, io.BytesIO(b"x"))
     with pytest.raises(ValueError):
         conf.unpack(buf.getvalue(), tmp_path / "t", tmp_path / "d")
+
+
+def test_pack_stores_a_file_shared_by_both_halves_as_two_files(tmp_path):
+    """prepare hard-links pass-through files (data.include) into the validation and the test
+    half. tar would store the second as a link, and the sealed node refuses links."""
+    task, data = tmp_path / "task", tmp_path / "data"
+    task.mkdir()
+    (task / "contract.yaml").write_text("id: t\n")
+    for half in ("inputs_validation", "inputs_test"):
+        (data / half / "structures").mkdir(parents=True)
+    (data / "inputs_validation" / "structures" / "a.pdb").write_text("ATOM")
+    os.link(data / "inputs_validation" / "structures" / "a.pdb", data / "inputs_test" / "structures" / "a.pdb")
+    node = conf.unpack(conf.pack(task, data, {"task": "t"}), tmp_path / "t", tmp_path / "d")
+    assert node == {"task": "t"}
+    for half in ("inputs_validation", "inputs_test"):
+        assert (tmp_path / "d" / half / "structures" / "a.pdb").read_text() == "ATOM"
 
 
 def test_attestation_rule_trusting_the_release_key():

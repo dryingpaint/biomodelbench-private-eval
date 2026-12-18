@@ -43,9 +43,9 @@ deploy/confidential/sign.sh <image@digest>             # sign with the release k
 bmb-hub confidential-image <image@digest> --workload-sa bmb-cs-workload@biomodelbench.iam.gserviceaccount.com \
     --gpu-preview --source <repo@commit> --provenance provenance.json \
     --signing-key ECDSA_P256_SHA256:<fingerprint printed by sign.sh>
-# Providers whose rule trusts the release key (everyone who connected since signed releases)
-# run it with no new approval. Providers who pinned only a digest keep running the image they
-# approved until they re-run their connect command.
+# Providers approve one digest by default and keep running the image they approved until they
+# re-run their connect command. Providers whose rule trusts the release key (connected with
+# --auto-update, or between 2026-12-06 and the change of default) run it with no new approval.
 bmb-hub status                                         # node status, launches
 ```
 

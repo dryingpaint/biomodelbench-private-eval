@@ -2042,8 +2042,9 @@ def main(argv=None) -> None:
         if args.provenance:
             store.set_setting("confidential_provenance", provenance)
         print(f"providers now approve {conf['digest']}"
-              + (f" or any image signed with {args.signing_key}. Providers who approved that key run "
-                 "this release with no new approval; providers who pinned a digest keep their version"
+              + (f" or any image signed with {args.signing_key}. Providers who approved that key "
+                 "(--auto-update) run this release with no new approval; the others keep their version "
+                 "until they re-run their connect command"
                  if args.signing_key else "; existing sealed tasks need their providers to re-run "
                  "their connect command"))
     elif args.cmd == "enable-shared-scoring":

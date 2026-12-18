@@ -81,7 +81,21 @@ def instance_name(node_id: str) -> str:
     return "bmb-sealed-" + node_id.replace("_", "-").lower()
 
 
-def instance_body(name: str, zone: str, model: str, project: str, conf: dict, pointers: dict) -> dict:
+def network_interface(project: str, zone: str, network: str | None) -> dict:
+    """With `network` (deploy/confidential/network.sh makes it: a VPC of that name with a subnet
+    of the same name in each region), the VM has no public address and that network's firewall
+    lets it reach only the hub and Google's APIs. Without one: the project's default network
+    and a public address, which is how the VM reaches anything there."""
+    if not network:
+        return {"network": "global/networks/default",
+                "accessConfigs": [{"type": "ONE_TO_ONE_NAT", "name": "External NAT"}]}
+    region = zone.rsplit("-", 1)[0]
+    return {"network": f"projects/{project}/global/networks/{network}",
+            "subnetwork": f"projects/{project}/regions/{region}/subnetworks/{network}"}
+
+
+def instance_body(name: str, zone: str, model: str, project: str, conf: dict, pointers: dict,
+                  network: str | None = None) -> dict:
     meta = {"tee-image-reference": conf["image"], "tee-restart-policy": "Never",
             "tee-install-gpu-driver": "true",
             "tee-mount": "type=tmpfs,source=tmpfs,destination=/run/tmp,size=" +
@@ -109,8 +123,7 @@ def instance_body(name: str, zone: str, model: str, project: str, conf: dict, po
         "disks": [{"boot": True, "autoDelete": True, "initializeParams": {
             "sourceImage": f"projects/confidential-space-images/global/images/family/{family}",
             "diskSizeGb": "300", "diskType": f"zones/{zone}/diskTypes/pd-balanced"}}],
-        "networkInterfaces": [{"network": "global/networks/default",
-                               "accessConfigs": [{"type": "ONE_TO_ONE_NAT", "name": "External NAT"}]}],
+        "networkInterfaces": [network_interface(project, zone, network)],
         "serviceAccounts": [{"email": conf["workload_sa"],
                              "scopes": ["https://www.googleapis.com/auth/cloud-platform"]}],
         "metadata": {"items": [{"key": k, "value": v} for k, v in meta.items()]},
@@ -121,10 +134,12 @@ def instance_body(name: str, zone: str, model: str, project: str, conf: dict, po
 
 
 def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
-           start_at: int = 0) -> dict:
+           start_at: int = 0, network: str | None = None) -> dict:
     """(Re)create a sealed node's VM wherever there's capacity, trying PLACES from
     `start_at`. Returns {zone, model, place} or {error}, or {state: "waiting"} if
-    a VM (or a Flex-start request still waiting for capacity) already exists."""
+    a VM (or a Flex-start request still waiting for capacity) already exists.
+    `network` (the hub's `confidential-network` setting) is the restricted network in the
+    hub's own project; VMs in another project (a dedicated pilot) keep that project's own."""
     if conf.get("upload_only"):
         return {"error": "Upload only: evaluation compute is disabled."}
     if conf.get("pilot_task"):
@@ -135,6 +150,8 @@ def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
                 (conf.get("shared_enable_v6") and not shared) or (project and project != assigned)):
             return {"error": "Dedicated pilot compute is not configured; shared GPU capacity was not used."}
         project = assigned
+    if network and project and project != _project():
+        network = None
     project = project or _project()
     name = instance_name(node_id)
     errors = []
@@ -153,7 +170,8 @@ def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
     for zone, model in order:
         last = PLACES.index((zone, model))
         op = _call("POST", f"{API}/projects/{project}/zones/{zone}/instances",
-                   instance_body(name, zone, model, project, conf, {**pointers, "BMB_NODE_ID": node_id}))
+                   instance_body(name, zone, model, project, conf, {**pointers, "BMB_NODE_ID": node_id},
+                                 network))
         op = _wait(op)
         err = op.get("error")
         if not err:
@@ -322,7 +340,7 @@ def loop(store, every_s: int = 60) -> threading.Thread:
                     except ValueError as e:
                         store.set_setting(f"sealed_launch:{nid}", {"at":time.time(),"error":str(e)})
                         continue
-                    res = launch(nid, ptr, selected, start_at=start)
+                    res = launch(nid, ptr, selected, start_at=start, network=store.setting("sealed_network"))
                     store.set_setting(f"sealed_launch:{nid}", {"at": time.time(), **res,
                                                                **({"shared_enable_v6":True} if selected.get("shared_enable_v6") else {}),
                                                                **({"pilot_project":selected.get("pilot_project")}

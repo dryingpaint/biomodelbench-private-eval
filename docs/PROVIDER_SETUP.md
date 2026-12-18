@@ -107,6 +107,13 @@ certificate authority, this computer must trust it (it already does if your
 browser works), and gcloud needs it too:
 `gcloud config set core/custom_ca_certs_file /path/to/your-company-ca.pem`.
 
+The sealed machine itself has no public address and accepts no inbound
+connections. Its outbound connections are limited to BioModelBench's hub and
+Google Cloud's APIs (your bucket and key, attestation, the software image).
+Models run in a sandbox inside it with no network at all. The sealed machine's
+network limits are set by us in our project: they are an extra layer, not part
+of what your key checks.
+
 ### What gets created in your project
 
 | | |

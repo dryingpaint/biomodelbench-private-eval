@@ -33,10 +33,10 @@ if [ "$KIND" = h100 ]; then
   META="$META~tee-install-gpu-driver=true"
 elif [ "$KIND" = cpu-tdx ]; then
   HW=(--machine-type c3-standard-4 --confidential-compute-type TDX --maintenance-policy TERMINATE
-      --image-family confidential-space$DBG)
+      --boot-disk-size 100GB --image-family confidential-space$DBG)
 else
   HW=(--machine-type n2d-standard-2 --confidential-compute-type SEV --maintenance-policy MIGRATE
-      --image-family confidential-space$DBG)
+      --boot-disk-size 100GB --image-family confidential-space$DBG)
 fi
 gcloud compute instances create "$NAME" --project "$PROJECT" --zone "$ZONE" "${HW[@]}" \
   --image-project confidential-space-images --shielded-secure-boot \

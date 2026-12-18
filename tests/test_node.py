@@ -1657,6 +1657,19 @@ def test_operator_issues_tokens_and_runs_finals_over_the_api(family):
     assert set(val["result"]["datasets"]) == {"fit_lab_a", "fit_lab_b"}
     assert all(d["split"] == "validation" for d in val["result"]["datasets"].values())
     assert op.agent_submissions("no/such run")["submissions"] == []
+    # The hub's whole record for the ops page: every row, with the node that scored it.
+    assert agent._req("GET", "/v1/operator/submissions/all")["error"]["code"] == "unauthorized"
+    for bad in ("after=-1", "limit=0", "limit=5001", "after=x"):
+        assert op._req("GET", "/v1/operator/submissions/all?" + bad)["error"]["code"] == "bad_request"
+    rows = op.all_submissions()
+    assert [r["id"] for r in rows] == [r[0] for r in store.q("SELECT id FROM submissions ORDER BY rowid")]
+    assert op.all_submissions(page=1) == rows                              # paging loses nothing
+    mine = [r for r in rows if r["group"] == vsid]
+    assert {r["task"] for r in mine} == {"fit_lab_a", "fit_lab_b"}
+    assert all(r["agent"] == "run-1" and r["split"] == "validation" and r["status"] == "done" and r["node"]
+               and r["value"] is not None and r["headline"] and r["error"] is None for r in mine)
+    assert {r["split"] for r in rows if r["id"] in finals} == {"test"}
+    assert all(r["value"] is None and r["node"] is None for r in rows if r["status"] == "registered")
     rotated = op.agent_token("run-1", 2, rotate=True)["token"]
     assert run.tasks()["error"]["code"] == "unauthorized" and Client(url, rotated).tasks()["budget"]
     new_op = store.set_operator()

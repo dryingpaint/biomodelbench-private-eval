@@ -1847,6 +1847,11 @@ def main(argv=None) -> None:
     p = sub.add_parser("confidential-launch", help="start a sealed node's VM now (normally automatic)")
     p.add_argument("node_id")
 
+    p = sub.add_parser("confidential-network",
+                       help="the restricted network sealed VMs start on (deploy/confidential/network.sh); "
+                            "no argument shows it")
+    p.add_argument("name", nargs="?", help="the network's name, or 'default' for the default network "
+                                           "with a public address")
     p = sub.add_parser("confidential-env", help="launch settings for a sealed node (KEY=value lines)")
     p.add_argument("node_id")
     p = sub.add_parser("enable-shared-scoring", help="check, enable or pause shared H100 dispatch for the existing Enable v6 connection")
@@ -2060,11 +2065,20 @@ def main(argv=None) -> None:
             raise SystemExit(f"node {args.node_id} has no sealed data")
         pointers = json.loads(row[0])
         selected = approved_image(store, pointers, args.node_id)
-        res = launch(args.node_id, pointers, selected)
+        res = launch(args.node_id, pointers, selected, network=store.setting("sealed_network"))
         store.set_setting(f"sealed_launch:{args.node_id}", {"at": time.time(), **res, "digest": selected["digest"],
                           **({"shared_enable_v6":True} if selected.get("shared_enable_v6") else {}),
                           **({"pilot_project":selected.get("pilot_project")} if selected.get("pilot_task") else {})})
         print(json.dumps(res, indent=2))
+    elif args.cmd == "confidential-network":
+        if args.name:
+            if not re.fullmatch(r"[a-z]([-a-z0-9]{0,61}[a-z0-9])?", args.name):
+                raise SystemExit("a network name: lowercase letters, digits and hyphens")
+            store.set_setting("sealed_network", None if args.name == "default" else args.name)
+        net = store.setting("sealed_network")
+        print(f"sealed VMs start on network '{net}': no public address, outbound only to the hub and "
+              "Google's APIs" if net else
+              "sealed VMs start on the default network with a public address (outbound unrestricted)")
     elif args.cmd == "confidential-env":
         row = store.q("SELECT confidential FROM nodes WHERE id=?", (args.node_id,), one=True)
         if not row or not row[0]:

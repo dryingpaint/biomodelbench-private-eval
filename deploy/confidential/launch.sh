@@ -38,6 +38,8 @@ else
   HW=(--machine-type n2d-standard-2 --confidential-compute-type SEV --maintenance-policy MIGRATE
       --boot-disk-size 100GB --image-family confidential-space$DBG)
 fi
+# NETWORK=bmb-sealed: the restricted network (network.sh), with no public address.
+[ -n "${NETWORK:-}" ] && HW+=(--network "$NETWORK" --subnet "$NETWORK" --no-address)
 gcloud compute instances create "$NAME" --project "$PROJECT" --zone "$ZONE" "${HW[@]}" \
   --image-project confidential-space-images --shielded-secure-boot \
   --service-account "$SA" --scopes cloud-platform --metadata "^~^$META"

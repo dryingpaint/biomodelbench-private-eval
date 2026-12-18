@@ -59,6 +59,18 @@ class Client:
         import urllib.parse
         return self._req("GET", "/v1/operator/submissions?agent=" + urllib.parse.quote(agent, safe=""))
 
+    def all_submissions(self, page: int = 2000) -> list[dict]:
+        """Operator: every submission row on the hub (one per dataset; validation and final),
+        oldest first. Raises on a hub error, so a failed page is never a shorter list."""
+        out, after = [], 0
+        while after is not None:
+            r = self._req("GET", f"/v1/operator/submissions/all?after={after}&limit={page}")
+            if "submissions" not in r:
+                raise RuntimeError(f"hub: {(r.get('error') or {}).get('code', r)}")
+            out += r["submissions"]
+            after = r["next"]
+        return out
+
     def contract(self, task: str) -> dict:
         for t in self.tasks()["tasks"]:
             if t["contract"]["id"] == task:

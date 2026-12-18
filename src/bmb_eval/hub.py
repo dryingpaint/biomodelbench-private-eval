@@ -653,6 +653,25 @@ class HubStore:
             out.append({**_summary(gid, rows), "created": created})
         return out
 
+    def all_submissions(self, after: int = 0, limit: int = 2000) -> dict:
+        """Every submission row (one per dataset; validation and final), oldest first, a page at
+        a time: who submitted it, which node scored it and the headline score or error code.
+        `next` is the `after` of the following page, None on the last. Operator only (the ops
+        page lists the hub's whole record)."""
+        names = dict(self.q("SELECT id, name FROM nodes"))
+        rows = self.q("SELECT rowid, id, group_id, task, agent, kind, split, status, created, node_id, result "
+                      "FROM submissions WHERE rowid > ? ORDER BY rowid LIMIT ?", (after, limit))
+        out = []
+        for _, sid, gid, task, agent, kind, split, status, created, nid, res in rows:
+            r = json.loads(res) if res else {}
+            ok = r.get("status") == "ok"
+            out.append({"id": sid, "group": gid, "task": task, "agent": agent, "kind": kind, "split": split,
+                        "status": status, "created": created, "node": names.get(nid) or r.get("node") or nid,
+                        "headline": r.get("headline") if ok else None,
+                        "value": (r.get("metrics") or {}).get(r.get("headline")) if ok else None,
+                        "error": (r.get("error") or {}).get("code") if r else None})
+        return {"submissions": out, "next": rows[-1][0] if len(rows) == limit else None}
+
     def final_view(self, sid: str) -> dict | None:
         """The latest final (test set) evaluation of each dataset of a submission, in
         group_view's shape. Operator only."""
@@ -1469,6 +1488,15 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 if not agent:
                     return self._err(400, "bad_request", "Give ?agent=<attempt name>.")
                 return self._send(200, {"agent": agent, "submissions": store.agent_submissions(agent)})
+            if method == "GET" and p == "/v1/operator/submissions/all":
+                # The hub's whole record, a page at a time (?after=<next>&limit=<n>), for the ops page.
+                try:
+                    after, limit = int((qs or {}).get("after", 0)), int((qs or {}).get("limit", 2000))
+                    if after < 0 or not 1 <= limit <= 5000:
+                        raise ValueError
+                except ValueError:
+                    return self._err(400, "bad_request", "after must be >= 0 and limit 1 to 5000.")
+                return self._send(200, store.all_submissions(after, limit))
             if m := re.fullmatch(r"/v1/operator/submissions/([\w-]{1,128})/final", p):
                 if method == "GET":
                     view = store.final_view(m.group(1))

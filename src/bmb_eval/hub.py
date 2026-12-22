@@ -1140,15 +1140,19 @@ SETUP_STEP_TEXT = {
     "start_service": "starting the background service"}
 
 
+OPS_HUB_PAGE = "https://biomodelbench.org/ops/hub/"   # the operator page: nodes, datasets, setups
+
+
 def alert(store: HubStore, text: str) -> None:
     """Post to BioModelBench's alert webhook (`bmb-hub alerts --webhook URL`), if set.
-    Slack-compatible ({"text": ...}); Teams and most incident tools accept it too."""
+    Slack-compatible ({"text": ...}); Teams and most incident tools accept it too. The webhook
+    message ends with the operator page's address, where the node or setup can be looked up."""
     print(f"[bmb-hub alert] {text}", flush=True)
     url = (store.setting("alerts") or {}).get("webhook")
     if not url:
         return
     import urllib.request
-    req = urllib.request.Request(url, data=json.dumps({"text": f"[bmb-hub] {text}"}).encode(),
+    req = urllib.request.Request(url, data=json.dumps({"text": f"[bmb-hub] {text}\n{OPS_HUB_PAGE}"}).encode(),
                                  headers={"Content-Type": "application/json"}, method="POST")
     try:
         urllib.request.urlopen(req, timeout=10).read()

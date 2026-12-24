@@ -1162,7 +1162,8 @@ def cmd_submit(args) -> None:
     if not token:
         raise SystemExit("pass --token or set BMB_TOKEN")
     c = Client(args.hub, token)
-    res = c.submit(args.task, args.bundle) if args.wait else c.submit_async(args.task, args.bundle)
+    res = (c.submit(args.task, args.bundle, partial_after_s=args.partial_after) if args.wait
+           else c.submit_async(args.task, args.bundle))
     print(json.dumps(res, indent=2))
 
 
@@ -1291,6 +1292,9 @@ def main(argv=None) -> None:
     p.add_argument("--hub", required=True)
     p.add_argument("--token")
     p.add_argument("--no-wait", dest="wait", action="store_false")
+    p.add_argument("--partial-after", type=float, metavar="SECONDS",
+                   help="stop waiting after this long and print the datasets that have reported "
+                        "(a family submission waits for its slowest dataset otherwise)")
     p.add_argument("task")
     p.add_argument("bundle")
     p.set_defaults(fn=cmd_submit)

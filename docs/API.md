@@ -150,6 +150,22 @@ combined headline. `status` is `done` once every dataset has reported:
             "datasets": {"admet_ism": { …one dataset's result, as above… }, "admet_labx": { … }}}}
 ```
 
+Each dataset is scored by its provider's node, at that node's pace. While some
+are still out, `status` stays `pending` and there is no `result`, but `partial`
+has the datasets that have reported, each exactly as it will appear in `result`:
+
+```json
+{"submission_id": "…", "tasks": ["admet_ism", "admet_labx"], "status": "pending",
+ "partial": {"headline": "rank_corr_macro", "combined_so_far": 0.498,
+             "datasets_scored": 1, "datasets_total": 2,
+             "datasets": {"admet_ism": { …one dataset's result, as above… }},
+             "pending": ["admet_labx"]}}
+```
+
+`combined_so_far` is the mean over the `datasets_scored` datasets so far, not
+the submission's score: only `result.combined`, over all of them, is that.
+`partial` is absent until a dataset has reported and once `status` is `done`.
+
 For tasks with a held-out test set (`split` in the contract), results also
 carry `"split": "validation"`. Agents only ever receive validation results.
 Final (test set) runs are requested by BioModelBench (operator endpoints below, or
@@ -164,9 +180,9 @@ or `false`. When it's `false`, `metrics` repeats your previous best.
 |---|---|
 | `POST /v1/operator/agent-tokens` | `{"name": "<attempt>", "evaluations": <int >= 0>, "rotate"?: true, "kind"?: "agent" \| "baseline"}`. Returns `{"name", "kind", "token"}`. An existing name is refused (`409 name_taken`) unless `rotate`. A `"baseline"` token is for BioModelBench's own reference models: its submissions' finals count against the task's `baseline_final_evaluations`, not the agents' `final_evaluations` |
 | `POST /v1/operator/submissions/<id>/final` | `{}` or `{"again": true}`. Queues final (test set) evaluations of a committed or registered submission, one per dataset, and returns `{"finals": ["<id>", …]}`. Idempotent: a dataset that already has a final keeps it unless `again` (each dataset allows only `final_evaluations`) |
-| `GET /v1/operator/submissions?agent=<name>` | One attempt's validation submissions, oldest first: `{"agent", "submissions": [{"submission_id", "tasks", "status", "created", "result"?}]}`, each in the family-submission shape (`result.datasets` per dataset once done). For the run pages, which chart an attempt's submissions from these records |
+| `GET /v1/operator/submissions?agent=<name>` | One attempt's validation submissions, oldest first: `{"agent", "submissions": [{"submission_id", "tasks", "status", "created", "result"?}]}`, each in the family-submission shape (`result.datasets` per dataset once done; `partial` while some datasets are still out). For the run pages, which chart an attempt's submissions from these records |
 | `GET /v1/operator/submissions/all?after=<n>&limit=<n>` | Every submission row on the hub, one per dataset, validation and final, oldest first: `{"submissions": [{"id", "group", "task", "agent", "kind", "split", "status", "created", "node", "headline", "value", "error"}], "next"}`. `group` is the family submission's id (null for a single-dataset submission or a final), `node` the name of the node that scored it, `value` the headline score, `error` an error code. `limit` is 1 to 5000 (default 2000); pass `next` as `after` for the following page, until it is null. For the ops page |
-| `GET /v1/operator/submissions/<id>/final` | The latest final evaluation of each dataset, in the family-submission shape: `{"submission_id", "tasks", "status", "result"?}` with `result.datasets` and `result.combined` once every dataset is done |
+| `GET /v1/operator/submissions/<id>/final` | The latest final evaluation of each dataset, in the family-submission shape: `{"submission_id", "tasks", "status", "result"?}` with `result.datasets` and `result.combined` once every dataset is done, `partial` until then |
 
 ## Provider node endpoints (used by `bmb-eval`; listed for reviewers)
 

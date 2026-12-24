@@ -7,7 +7,7 @@ gated results nodes send back. Never sees provider data.
     agents   POST /v1/tasks/<task|family>/submissions   {manifest} -> {submission_id, uploads}
              PUT  <upload url>                    each file the hub doesn't have yet
              POST /v1/submissions/<id>/commit     queue it once every file is present
-             GET  /v1/submissions/<id>            {status: pending|done, result?} (validation runs only)
+             GET  /v1/submissions/<id>            {status: pending|done, result?, partial?} (validation runs only)
              GET  /v1/tasks                       public contracts + node status
     nodes    POST /v1/node/hello                  report tasks/contracts, recover jobs
              GET  /v1/node/next                   claim a job: manifest + download urls, and how many
@@ -245,22 +245,38 @@ def _public_status(status: str) -> str:
     return status if status in ("done", "registered") else "pending"
 
 
+def _combined(datasets: dict) -> tuple[str | None, list[float]]:
+    """The headline name and each scored dataset's headline value."""
+    ok = [d for d in datasets.values() if d.get("status") == "ok"]
+    # Each dataset counts with its own headline metric (a family can mix metrics).
+    heads = {d["headline"] for d in ok}
+    headline = heads.pop() if len(heads) == 1 else ("mean of headlines" if heads else None)
+    return headline, [d["metrics"][d["headline"]] for d in ok if d["metrics"].get(d["headline"]) is not None]
+
+
+def _mean(vals: list[float]) -> float | None:
+    return round(sum(vals) / len(vals), 4) if vals else None
+
+
 def _summary(sid: str, rows) -> dict:
     """(task, status, result) rows of one submission -> its status and, once every
-    dataset is done, an equal-weight combined headline over the datasets."""
+    dataset is done, an equal-weight combined headline over the datasets (`result`).
+    While some datasets are still out, `partial` has the ones that have reported, so one
+    slow node doesn't hide the others' scores. A dataset's result is what its node
+    released, exactly as a submission to that dataset alone would show it."""
     status = {_public_status(r[1]) for r in rows}
     out = {"submission_id": sid, "tasks": [r[0] for r in rows],
            "status": status.pop() if len(status) == 1 else "pending"}
+    datasets = {t: json.loads(r) for t, s, r in rows if s == "done"}
+    headline, vals = _combined(datasets)
     if out["status"] == "done":
-        datasets = {t: json.loads(r) for t, _, r in rows}
-        ok = [d for d in datasets.values() if d.get("status") == "ok"]
-        # Each dataset counts with its own headline metric (a family can mix metrics).
-        heads = {d["headline"] for d in ok}
-        headline = heads.pop() if len(heads) == 1 else ("mean of headlines" if heads else None)
-        vals = [d["metrics"][d["headline"]] for d in ok if d["metrics"].get(d["headline"]) is not None]
-        out["result"] = {"status": "ok" if vals else "error", "headline": headline,
-                         "combined": round(sum(vals) / len(vals), 4) if vals else None,
+        out["result"] = {"status": "ok" if vals else "error", "headline": headline, "combined": _mean(vals),
                          "datasets_scored": len(vals), "datasets": datasets}
+    elif datasets:
+        # Not `combined`: a mean over some of the datasets isn't the submission's score.
+        out["partial"] = {"headline": headline, "combined_so_far": _mean(vals), "datasets_scored": len(vals),
+                          "datasets_total": len(rows), "datasets": datasets,
+                          "pending": [t for t, s, _ in rows if s != "done"]}
     return out
 
 
@@ -633,7 +649,7 @@ class HubStore:
 
     def group_view(self, gid: str, agent: str | None = None) -> dict | None:
         """A family submission: per-dataset results plus an equal-weight combined
-        headline. Pending until every dataset has reported."""
+        headline. Pending until every dataset has reported, with those that have in `partial`."""
         q = ("SELECT task, status, result FROM submissions WHERE group_id=? AND split='validation'"
              + (" AND agent=?" if agent else "") + " ORDER BY task")
         rows = self.q(q, (gid, agent) if agent else (gid,))
@@ -2136,7 +2152,7 @@ def main(argv=None) -> None:
                          + " ORDER BY created", (*tasks, *([args.agent] if args.agent else [])))
         for gid, agent in groups:
             g = store.group_view(gid) or {}
-            r = g.get("result") or {}
+            r = g.get("result") or g.get("partial") or {}
             per = " ".join(f"{t}={(d.get('metrics') or {}).get(r.get('headline'))}"
                            for t, d in (r.get("datasets") or {}).items())
             print(f"{gid:28s} {agent:20s} {g.get('status', ''):8s} combined={r.get('combined')}  {per}")

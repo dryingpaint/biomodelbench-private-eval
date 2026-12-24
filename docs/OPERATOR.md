@@ -222,6 +222,9 @@ An agent submits to `admet` exactly as it would to a task:
   a single task count too.
 - The result has each dataset's scores, plus `combined`: the mean of the
   datasets' headline metric, equal weight per dataset.
+- Until every dataset's node has reported, the submission is `pending` and
+  shows the datasets that have under `partial`, so one slow node doesn't hide
+  the others' scores.
 - `bmb-hub final <submission>` on a family submission runs every dataset's
   held-out test half.
 

@@ -585,6 +585,13 @@ class Worker:
         holds (running or waiting) until Modal has staged its bundle. Evicting only when no
         job ran never happened on a busy node: on 2026-10-30 its 100 GB cache had grown to
         176 GB and the disk to 99%."""
+        keep = self._held_files()
+        with self._evict_lock:
+            self.cache.evict(self.cfg.cache_gb << 30, keep=keep)
+
+    def _held_files(self) -> set[str]:
+        """The model files a job this node holds still needs: those of every queued job
+        whose bundle Modal hasn't staged, and those still downloading."""
         with self._fetch_lock:
             staged = set(self._staged_sids)
         keep: set[str] = set()
@@ -599,8 +606,23 @@ class Worker:
                 continue
         with self._fetch_lock:
             self._staged_sids &= held
+            keep |= set(self._pending_files)
+        return keep
+
+    def _make_room(self, need: int) -> None:
+        """Evict cached model files no held job needs until `need` more bytes leave
+        min_free_gb free. The cache was trimmed only when a job finished: on 2026-12-23 a
+        75 GB bundle didn't fit beside a full 100 GB cache on an idle node, so no job
+        finished, nothing was evicted, and the node took no work for 9 hours."""
+        short = (self.cfg.min_free_gb << 30) + need - self._free_bytes()
+        if short <= 0:
+            return
+        keep = self._held_files()
         with self._evict_lock:
-            self.cache.evict(self.cfg.cache_gb << 30, keep=keep)
+            freed = self.cache.evict(max(0, self.cache.total_bytes() - short), keep=keep)
+        if freed:
+            audit.record(self.cfg.state_dir, "cache_evicted_for_room", freed_gb=round(freed / 2**30, 1),
+                         need_gb=round(need / 2**30, 1))
 
     def _bundle_staged(self, bundle: Path) -> None:
         """Modal holds this bundle's files now: drop the folder's hard links and let the
@@ -811,6 +833,8 @@ class Worker:
         per episode; the episode ends only once free space is DISK_LOW_CLEAR above the floor,
         or a disk hovering at it alerted at every other step (2026-11-04)."""
         floor = self.cfg.min_free_gb << 30
+        if self._free_bytes() - need < floor:
+            self._make_room(need)
         free = self._free_bytes()
         ok = free - need >= floor
         if report:

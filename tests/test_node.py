@@ -2569,6 +2569,36 @@ def test_node_takes_no_job_whose_files_would_fill_the_disk(connected, monkeypatc
     assert agent.status(sid)["result"]["status"] == "ok" and w.store.count_total("agent-1", "binding") == 1
 
 
+def test_a_job_that_does_not_fit_evicts_cached_files_no_job_holds(connected, monkeypatch):
+    """The cache was trimmed only when a job finished: on 2026-12-23 a 75 GB bundle didn't fit
+    beside a full 100 GB cache on an idle node, nothing finished, nothing was evicted, and the
+    node took no work for 9 hours. Now files no held job needs go to make room."""
+    import collections
+    cfg, store, url, agent = connected
+    Usage = collections.namedtuple("Usage", "total used free")
+    w = Worker(cfg)
+    w.step()
+    old = [w.cache.root / (f"{i:064x}") for i in range(3)]        # files of finished jobs
+    for i, p in enumerate(old):
+        p.write_bytes(b"x" * 1000)
+        os.utime(p, (1000 + i, 1000 + i))
+    held = w.cache.root / ("f" * 64)                               # a file a queued job needs
+    held.write_bytes(b"y" * 1000)
+    (w.queue_dir / "held-job.json").write_text(json.dumps({"files": [{"sha256": "f" * 64, "size": 1000}]}))
+    cfg.min_free_gb = 1
+    floor = 1 << 30
+    # free disk = floor + whatever the cache has given back
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: Usage(1 << 40, 0, floor + 3000 - sum(
+        x.stat().st_size for x in old if x.exists())))
+    assert w._room_on_disk(2000)                       # needs two of the three old files gone
+    assert [p.exists() for p in old] == [False, False, True]   # least recently used first
+    assert held.exists()                               # never a file a held job needs
+    assert not w._room_on_disk(5000)                   # can't fit even with every unheld file gone
+    assert held.exists()
+    events = [json.loads(x)["event"] for x in (cfg.state_dir / "audit.jsonl").read_text().splitlines()]
+    assert "cache_evicted_for_room" in events
+
+
 def test_node_below_min_free_asks_for_no_work(connected, monkeypatch):
     import collections
     cfg, store, url, agent = connected

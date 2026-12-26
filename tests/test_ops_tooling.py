@@ -13,6 +13,8 @@ import pytest
 
 from bmb_eval import audit, cli, config as config_mod, taskcheck
 from bmb_eval.config import Config
+from bmb_eval.contract import Field, check_frame
+from bmb_eval.prepare import DataError, apply_split, prepare
 
 EX = Path(__file__).resolve().parents[1] / "examples" / "tasks"
 PROPERTY = EX / "property_prediction"
@@ -94,6 +96,137 @@ def test_check_task_uses_real_shaped_rows_when_given(tmp_path, capsys):
     cli.main(["check-task", str(d), "--data", str(tmp_path / "rows.csv")])
     out = capsys.readouterr().out
     assert "40 rows from" in out and "check-task passed" in out
+
+
+def _split_draft(tmp_path, score=None):
+    split = ("  - {name: partition, type: string, allowed: [validation, test]}\n"
+             "split: {by_column: partition, final_evaluations: 3}\n")
+    return _draft(tmp_path, score=score,
+                  contract=lambda s: s.replace("metrics:\n", split + "metrics:\n"))
+
+
+def test_check_task_scores_one_half_of_a_by_column_split(tmp_path, capsys):
+    # An evaluation scores the validation rows or the test rows, never a mix, so a scorer
+    # may refuse one (the H&E per-cell task does). check-task has to do the same.
+    d = _split_draft(tmp_path, score=lambda s: s.replace(
+        "def score(df):\n",
+        "def score(df):\n"
+        "    if df['partition'].nunique() != 1:\n"
+        "        raise ValueError('mixed partitions')\n"))
+    assert taskcheck.check(d) == 0, capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "split 'partition': checking the" in out and "validation rows" in out
+    assert "check-task passed" in out
+
+
+@pytest.mark.parametrize("labels", [
+    ["train", "train"], ["validation", " Train "], ["test", "other"], ["test", None, "other"],
+    ["validation", None], ["test", "unexpected_sample_value"],
+])
+def test_check_task_rejects_invalid_split_before_selecting_rows(tmp_path, capsys, labels):
+    d = _split_draft(tmp_path)
+    c, _, _ = taskcheck.load(d)
+    inputs, answers = taskcheck.synth_data(c, n=len(labels), seed=0)
+    answers["partition"] = labels
+    data = tmp_path / "rows.csv"
+    inputs.merge(answers, on=c.key).to_csv(data, index=False)
+
+    prepare(c, data, tmp_path / "prepared")
+    with pytest.raises(DataError, match="Column 'partition' must be 'validation' or 'test'") as err:
+        apply_split(c, tmp_path / "prepared")
+    assert taskcheck.check(d, data=data) == 1
+    out = capsys.readouterr().out
+    assert f"FAIL  --data: {err.value}" in out
+    assert "unexpected_sample_value" not in out
+    assert "random predictions" not in out
+
+
+def test_check_task_rejects_duplicate_keys_across_partitions(tmp_path, capsys):
+    d = _split_draft(tmp_path)
+    c, _, _ = taskcheck.load(d)
+    inputs, answers = taskcheck.synth_data(c, n=2, seed=0)
+    rows = inputs.merge(answers, on=c.key)
+    rows.loc[1, c.key] = rows.loc[0, c.key]
+    rows["partition"] = ["validation", "test"]
+    data = tmp_path / "rows.csv"
+    rows.to_csv(data, index=False)
+
+    assert taskcheck.check(d, data=data) == 1
+    out = capsys.readouterr().out
+    assert "FAIL  --data: Duplicate sample keys in fixed split." in out
+    assert "random predictions" not in out
+
+
+@pytest.mark.parametrize("labels, expected", [
+    (["test", " Validation ", "VALIDATION"], [1, 2]), ([" TEST ", "test"], [0, 1]),
+])
+def test_check_task_normalizes_split_and_prefers_validation(tmp_path, labels, expected):
+    c, _, _ = taskcheck.load(_split_draft(tmp_path))
+    inputs, answers = taskcheck.synth_data(c, n=len(labels), seed=0)
+    answers["partition"] = labels
+    selected, truth, _ = taskcheck.one_partition(c, inputs, answers)
+    pd.testing.assert_frame_equal(selected, inputs.iloc[expected].reset_index(drop=True))
+    pd.testing.assert_frame_equal(truth, answers.iloc[expected].reset_index(drop=True))
+
+
+def _one_value(c, inputs, answers):
+    return next(x.answers for x in taskcheck.cases(c, inputs, answers)
+                if x.name.startswith("answers all one value"))
+
+
+def test_check_task_keeps_each_rows_width_when_answers_are_all_one_value():
+    # List answers can carry meaning in their width (a panel's markers, in order). The
+    # one-value case flattens the values and leaves each row's own length alone.
+    c, _, _ = taskcheck.load(EX / "msms_peaks")
+    inputs, answers = taskcheck.synth_data(c, n=12, seed=0)
+    one = _one_value(c, inputs, answers)
+    widths = [len(v["mz"]) for v in answers["true_peaks"]]
+    assert [len(v["mz"]) for v in one["true_peaks"]] == widths
+    assert len(set(widths)) > 1, "synthetic peak lists should vary in length"
+    first = next(x for v in answers["true_peaks"] for x in v["mz"])
+    assert {x for v in one["true_peaks"] for x in v["mz"] + v["intensity"]} == {first}
+
+
+def test_check_task_keeps_string_and_empty_list_widths():
+    c, _, _ = taskcheck.load(EX / "tf_ranking")
+    inputs, answers = taskcheck.synth_data(c, n=3, seed=0)
+    answers["true_tfs"] = [{"tf": []}, {"tf": ["A", "B"]}, {"tf": ["C"]}]
+    one = _one_value(c, inputs, answers)
+    assert one["true_tfs"].tolist() == [{"tf": []}, {"tf": ["A", "A"]}, {"tf": ["A"]}]
+    c.answers[-1].items[0].in_input = "candidates"
+    inputs["candidates"] = [[], ["A", "B"], ["C"]]
+    assert _one_value(c, inputs, answers)["true_tfs"].equals(answers["true_tfs"])
+
+    c, _, _ = taskcheck.load(EX / "msms_peaks")
+    inputs, answers = taskcheck.synth_data(c, n=3, seed=0)
+    answers["true_peaks"] = [{"mz": [], "intensity": []} for _ in range(3)]
+    assert _one_value(c, inputs, answers)["true_peaks"].equals(answers["true_peaks"])
+
+
+def test_check_task_reports_malformed_list_answers(tmp_path, capsys):
+    task = EX / "msms_peaks"
+    c, _, _ = taskcheck.load(task)
+    inputs, answers = taskcheck.synth_data(c, n=2, seed=0)
+    answers["true_peaks"] = [{"mz": [1.0]}, {"mz": [2.0]}]
+    data = tmp_path / "rows.parquet"
+    inputs.merge(answers, on=c.key).to_parquet(data, index=False)
+    assert taskcheck.check(task, data=data) == 1
+    assert "FAIL  --data: Invalid list answer column 'true_peaks'" in capsys.readouterr().out
+
+
+def test_check_task_list_constants_respect_item_types_and_bounds():
+    c, _, _ = taskcheck.load(EX / "msms_peaks")
+    inputs, answers = taskcheck.synth_data(c, n=2, seed=0)
+    c.answers[-1].items = [Field("mz", "float", min=10), Field("intensity", "float", max=1),
+                           Field("count", "int", min=1)]
+    answers["true_peaks"] = [
+        {"mz": np.array([10.5]), "intensity": np.array([0.5]), "count": np.array([12])},
+        {"mz": [13.5, 14.5], "intensity": [0.2, 0.3], "count": [2, 3]},
+    ]
+    one = _one_value(c, inputs, answers)
+    assert check_frame(c.answers, one, strict_columns=True) is None
+    assert one["true_peaks"].iloc[1] == {
+        "mz": [10.5] * 2, "intensity": [0.5] * 2, "count": [12] * 2}
 
 
 def test_quoted_whole_number_versions_still_load(tmp_path):

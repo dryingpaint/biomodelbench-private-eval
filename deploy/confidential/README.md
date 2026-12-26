@@ -25,6 +25,7 @@ provider project                         biomodelbench
 | Image | `Dockerfile`, built from a public commit by `build.sh` with Cloud Build's signed SLSA provenance. Base image pinned by digest, Debian by snapshot, Python by hash (`requirements.lock`). |
 | Provider check | `curl -fsSL https://eval.biomodelbench.org/verify-image.sh \| sh`: checks Google Cloud Build's signature on the SLSA v1 provenance (with Google's published key), and that it binds the approved digest to the published commit |
 | Start on demand | The hub (`bmb-hub serve --launch-sealed`, `src/bmb_eval/sealed_launcher.py`) creates the node's VM when its tasks have queued jobs and it's offline. Confidential a3-highgpu-1g comes only as **Flex-start** or **Spot**, so the hub tries Flex-start first: the request waits for capacity (20 min), and once running the VM isn't preempted (up to 3 days). Spot is the fallback. It rotates through us-central1-a, us-east5-a and europe-west4-c. If a Spot VM is reclaimed mid-job, the hub re-queues the job and the restarted node drops what it lost (no quota or final used). The node exits when idle (`BMB_IDLE_EXIT_S`), and the VM stops. Manual start: `bmb-hub confidential-launch <node>`. |
+| Network | `network.sh` makes the VPC sealed VMs start on (`bmb-hub confidential-network bmb-sealed`): no public address, no inbound connections, outbound HTTPS only to the hub and Google's APIs, denied connections logged. Models have no network at all (the sandbox). This limits what a sandbox escape or a bug in the node could reach; it is ours to configure, not part of what a provider's key attests. Google's APIs include every Cloud Storage bucket: narrowing that takes VPC Service Controls (an organization). A dedicated pilot project keeps its own network. |
 | Status | No logs in production (`log_redirect=debugonly`). The node reports fixed status fields to the hub (`bmb-hub status`). |
 | Final limits | Tasks set `final_limits_sealed` (e.g. `gpus: 1, max_bundle_gb: 80`) for this node; providers' own machines keep `final_limits`. |
 | Self-test | `ENV_FILE=none ./launch.sh h100` runs every sandbox attack on synthetic data, on the debug image with logs. |
@@ -43,9 +44,9 @@ deploy/confidential/sign.sh <image@digest>             # sign with the release k
 bmb-hub confidential-image <image@digest> --workload-sa bmb-cs-workload@biomodelbench.iam.gserviceaccount.com \
     --gpu-preview --source <repo@commit> --provenance provenance.json \
     --signing-key ECDSA_P256_SHA256:<fingerprint printed by sign.sh>
-# Providers whose rule trusts the release key (everyone who connected since signed releases)
-# run it with no new approval. Providers who pinned only a digest keep running the image they
-# approved until they re-run their connect command.
+# Providers approve one digest by default and keep running the image they approved until they
+# re-run their connect command. Providers whose rule trusts the release key (connected with
+# --auto-update, or between 2026-12-06 and the change of default) run it with no new approval.
 bmb-hub status                                         # node status, launches
 ```
 

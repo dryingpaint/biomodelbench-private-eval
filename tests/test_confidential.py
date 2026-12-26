@@ -116,6 +116,18 @@ def test_attestation_rule_trusting_the_release_key():
     assert "image_signatures" not in conf.attestation_condition(DIGEST, "wl@p", gpu_preview=False)
 
 
+def test_release_key_is_trusted_only_on_request():
+    from types import SimpleNamespace as NS
+    c = {"signing_key": "ECDSA_P256_SHA256:" + "ab" * 32}
+    assert not conf.trusts_release_key(NS(auto_update=False, pin_version=False), c, False)
+    assert not conf.trusts_release_key(NS(auto_update=False, pin_version=True), c, False)
+    assert conf.trusts_release_key(NS(auto_update=True, pin_version=False), c, False)
+    assert not conf.trusts_release_key(NS(auto_update=True, pin_version=False), c, True)    # isolated pilot
+    assert not conf.trusts_release_key(NS(auto_update=True, pin_version=False), {}, False)  # no key published
+    with pytest.raises(SystemExit):
+        conf.trusts_release_key(NS(auto_update=True, pin_version=True), c, False)
+
+
 def test_each_provider_gets_an_image_its_rule_accepts(tmp_path):
     from bmb_eval import sealed_launcher as L
     from bmb_eval.hub import HubStore
@@ -310,6 +322,14 @@ def test_launcher_starts_only_offline_sealed_nodes_with_work(hub, provider_files
     smeta = {i["key"]: i["value"] for i in signed["metadata"]["items"]}
     assert smeta["tee-signed-image-repos"] == "r/img" and "tee-env-signing_key" not in smeta
     assert body["scheduling"]["provisioningModel"] == "SPOT"
+    # Default network: a public address. The restricted network: its regional subnet and none.
+    assert body["networkInterfaces"] == [{"network": "global/networks/default", "accessConfigs": [
+        {"type": "ONE_TO_ONE_NAT", "name": "External NAT"}]}]
+    sealed = L.instance_body("bmb-sealed-x", "europe-west4-c", "SPOT", "proj",
+                             {"image": "img@sha256:1", "workload_sa": "wl@p"}, ptr, "bmb-sealed")
+    assert sealed["networkInterfaces"] == [{
+        "network": "projects/proj/global/networks/bmb-sealed",
+        "subnetwork": "projects/proj/regions/europe-west4/subnetworks/bmb-sealed"}]
 
 
 def test_preempted_sealed_node_loses_nothing(hub, provider_files, tmp_path):  # noqa: F811

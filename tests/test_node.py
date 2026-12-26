@@ -1119,6 +1119,108 @@ def test_family_submission_scored_on_every_dataset(family, monkeypatch):
     assert agent.tasks()["budget"]["used"] == 1               # one evaluation, not two
 
 
+def test_family_submission_shows_finished_datasets_while_one_is_pending(family):
+    """One slow node must not hide the others' scores (2026-12-24: a backlogged node kept
+    four-dataset submissions empty for 18 hours after the other nodes had finished)."""
+    store, url, agent, workers = family
+    op = Client(url, store.set_operator())
+    gid = agent.submit_async("fitness", EXAMPLE_BUNDLE)["submission_id"]
+    assert agent.status(gid) == {"submission_id": gid, "tasks": ["fit_lab_a", "fit_lab_b"],
+                                 "status": "pending"}                  # nothing reported: as before
+    workers["fit_lab_a"].drain()                                       # lab_b's node is behind
+    g = agent.status(gid)
+    assert g["status"] == "pending" and "result" not in g              # old clients still wait
+    part = g["partial"]
+    assert set(part) == {"headline", "combined_so_far", "datasets_scored", "datasets_total",
+                         "datasets", "pending"} and "combined" not in part
+    assert set(part["datasets"]) == {"fit_lab_a"} and part["pending"] == ["fit_lab_b"]
+    assert (part["datasets_scored"], part["datasets_total"]) == (1, 2)
+    assert part["combined_so_far"] == round(part["datasets"]["fit_lab_a"]["metrics"]["spearman"], 4)
+    # The operator's list of the attempt's submissions (the run pages) has the same.
+    mine = op.agent_submissions("attempt-1")["submissions"]
+    assert [(x["submission_id"], x["status"], x["partial"]) for x in mine] == [(gid, "pending", part)]
+    # The wait can end with what is there, instead of at the slowest node's pace.
+    assert agent.wait(gid, poll_s=0.01, partial_after_s=0.05) == g
+    with pytest.raises(TimeoutError):
+        agent.wait(gid, poll_s=0.01, max_wait_s=0.05)                  # the default still doesn't return
+    workers["fit_lab_b"].drain()
+    done = agent.status(gid)
+    assert done["status"] == "done" and "partial" not in done
+    assert set(done) == {"submission_id", "tasks", "status", "result"}
+    assert set(done["result"]) == {"status", "headline", "combined", "datasets_scored", "datasets"}
+    assert done["result"]["datasets"]["fit_lab_a"] == part["datasets"]["fit_lab_a"]
+    assert agent.wait(gid, partial_after_s=0) == done                  # done is done, whatever the limit
+
+
+def test_partial_results_show_nothing_the_done_path_would_not(hub, tmp_path):
+    """Each dataset in `partial` is the payload its node released: what the finished
+    submission, or a submission to that dataset alone, shows the agent. So final-only
+    metrics, a result its node still holds (release_after_s), finals and another
+    attempt's submissions stay out of it."""
+    store, url = hub
+    op = Client(url, store.set_operator())
+    cfgs = {}
+    for name, seed in (("fo_a", 1), ("fo_b", 2)):
+        code, _ = store.add_enrollment(_final_only_task(tmp_path / name, name=name))
+        cfgs[name] = _connect(_fresh_node(tmp_path / f"node_{name}"), url, code,
+                              _provider_csv(tmp_path / f"{name}.csv", seed))
+    store.set_family("fo", ["fo_a", "fo_b"])
+    agent, other = Client(url, store.add_agent("a1")), Client(url, store.add_agent("a2"))
+    # Held by its node until release time: the hub has nothing of it, so neither has `partial`.
+    limits = cfgs["fo_a"].tasks["fo_a"].contract.limits
+    limits.release_after_s = 3600
+    workers = {name: Worker(cfg) for name, cfg in cfgs.items()}
+    a = workers["fo_a"]
+    gid = agent.submit_async("fo", EXAMPLE_BUNDLE)["submission_id"]
+    a.step()
+    a.wait_jobs()
+    a.step()                                                           # scored, not released
+    assert "partial" not in agent.status(gid)
+    with a.store.lock, a.store.db:
+        assert a.store.db.execute("UPDATE submissions SET release_at = ? WHERE status = 'done'",
+                                  (time.time() - 1,)).rowcount == 1
+    a.step()
+    part = agent.status(gid)["partial"]
+    assert set(part["datasets"]) == {"fo_a"} and part["pending"] == ["fo_b"]
+    assert set(part["datasets"]["fo_a"]["metrics"]) == {"spearman", "n"}   # mae is final_only
+    assert part["datasets"]["fo_a"]["split"] == "validation"
+    assert other.status(gid)["error"]["code"] == "not_found"           # only its own attempt
+    # A final of the finished dataset is the operator's: the agent's view doesn't change.
+    limits.release_after_s = 0
+    fid = store.request_final(gid + "-fo_a")
+    a.drain()
+    final = json.loads(store.q("SELECT result FROM submissions WHERE id=?", (fid,), one=True)[0])
+    assert final["split"] == "test" and "mae" in final["metrics"]
+    assert agent.status(gid)["partial"] == part
+    assert op.agent_submissions("a1")["submissions"][0]["partial"] == part
+    # Once every dataset is in, the result has for that dataset exactly what `partial` had.
+    workers["fo_b"].drain()
+    done = agent.status(gid)
+    assert done["status"] == "done" and done["result"]["datasets"]["fo_a"] == part["datasets"]["fo_a"]
+    assert agent.status(gid + "-fo_a")["result"] == part["datasets"]["fo_a"]   # and alone
+
+
+def test_submit_returns_partial_results_after_the_wait_limit(family):
+    store, url, agent, workers = family
+    real = agent.submit_async
+
+    def submit_and_score_one(task, bundle, **kw):
+        r = real(task, bundle, **kw)
+        workers["fit_lab_a"].drain()
+        return r
+    agent.submit_async = submit_and_score_one
+    res = agent.submit("fitness", EXAMPLE_BUNDLE, poll_s=0.01, partial_after_s=0.05)
+    assert res["status"] == "partial" and res["pending"] == ["fit_lab_b"]
+    assert set(res["datasets"]) == {"fit_lab_a"} and "combined" not in res
+    assert agent.status(res["submission_id"])["status"] == "pending"
+    with pytest.raises(TimeoutError):                                  # as before without the option
+        agent.submit("fitness", EXAMPLE_BUNDLE, poll_s=0.01, max_wait_s=0.05)
+    agent.submit_async = real                                          # nothing reported at all
+    res = agent.submit("fit_lab_b", EXAMPLE_BUNDLE, poll_s=0.01, partial_after_s=0.05)
+    assert res == {"status": "partial", "submission_id": res["submission_id"], "datasets_scored": 0,
+                   "datasets": {}, "pending": ["fit_lab_b"]}
+
+
 def test_attempt_budget_is_shared_across_datasets_and_tasks(family):
     store, url, agent, workers = family
     agent.submit_async("fitness", EXAMPLE_BUNDLE)             # 1
@@ -1657,6 +1759,19 @@ def test_operator_issues_tokens_and_runs_finals_over_the_api(family):
     assert set(val["result"]["datasets"]) == {"fit_lab_a", "fit_lab_b"}
     assert all(d["split"] == "validation" for d in val["result"]["datasets"].values())
     assert op.agent_submissions("no/such run")["submissions"] == []
+    # The hub's whole record for the ops page: every row, with the node that scored it.
+    assert agent._req("GET", "/v1/operator/submissions/all")["error"]["code"] == "unauthorized"
+    for bad in ("after=-1", "limit=0", "limit=5001", "after=x"):
+        assert op._req("GET", "/v1/operator/submissions/all?" + bad)["error"]["code"] == "bad_request"
+    rows = op.all_submissions()
+    assert [r["id"] for r in rows] == [r[0] for r in store.q("SELECT id FROM submissions ORDER BY rowid")]
+    assert op.all_submissions(page=1) == rows                              # paging loses nothing
+    mine = [r for r in rows if r["group"] == vsid]
+    assert {r["task"] for r in mine} == {"fit_lab_a", "fit_lab_b"}
+    assert all(r["agent"] == "run-1" and r["split"] == "validation" and r["status"] == "done" and r["node"]
+               and r["value"] is not None and r["headline"] and r["error"] is None for r in mine)
+    assert {r["split"] for r in rows if r["id"] in finals} == {"test"}
+    assert all(r["value"] is None and r["node"] is None for r in rows if r["status"] == "registered")
     rotated = op.agent_token("run-1", 2, rotate=True)["token"]
     assert run.tasks()["error"]["code"] == "unauthorized" and Client(url, rotated).tasks()["budget"]
     new_op = store.set_operator()
@@ -2554,6 +2669,117 @@ def test_node_takes_no_job_whose_files_would_fill_the_disk(connected, monkeypatc
     free[0] = 1 << 40                                    # room again: it runs, counted once
     w.drain()
     assert agent.status(sid)["result"]["status"] == "ok" and w.store.count_total("agent-1", "binding") == 1
+
+
+def test_a_job_that_does_not_fit_evicts_cached_files_no_job_holds(connected, monkeypatch):
+    """The cache was trimmed only when a job finished: on 2026-12-23 a 75 GB bundle didn't fit
+    beside a full 100 GB cache on an idle node, nothing finished, nothing was evicted, and the
+    node took no work for 9 hours. Now files no held job needs go to make room."""
+    import collections
+    cfg, store, url, agent = connected
+    Usage = collections.namedtuple("Usage", "total used free")
+    w = Worker(cfg)
+    w.step()
+    old = [w.cache.root / (f"{i:064x}") for i in range(3)]        # files of finished jobs
+    for i, p in enumerate(old):
+        p.write_bytes(b"x" * 1000)
+        os.utime(p, (1000 + i, 1000 + i))
+    held = w.cache.root / ("f" * 64)                               # a file a queued job needs
+    held.write_bytes(b"y" * 1000)
+    (w.queue_dir / "held-job.json").write_text(json.dumps({"files": [{"sha256": "f" * 64, "size": 1000}]}))
+    cfg.min_free_gb = 1
+    floor = 1 << 30
+    # free disk = floor + whatever the cache has given back
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: Usage(1 << 40, 0, floor + 3000 - sum(
+        x.stat().st_size for x in old if x.exists())))
+    assert w._room_on_disk(2000)                       # needs two of the three old files gone
+    assert [p.exists() for p in old] == [False, False, True]   # least recently used first
+    assert held.exists()                               # never a file a held job needs
+    assert not w._room_on_disk(5000)                   # can't fit even with every unheld file gone
+    assert held.exists()
+    events = [json.loads(x)["event"] for x in (cfg.state_dir / "audit.jsonl").read_text().splitlines()]
+    assert "cache_evicted_for_room" in events
+
+
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("pressure", [False, True])
+def test_cache_eviction_cannot_race_bundle_acquisition(cfg, retry, pressure):
+    """Pause eviction after the keep snapshot. A new job or batch retry must either
+    pin its cache hit through assembly or see the miss and download it again."""
+    import hashlib
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import Mock
+
+    cfg.cache_gb = cfg.min_free_gb = 0
+    w = Worker(cfg, api=Mock())
+    sha = hashlib.sha256(b"abc").hexdigest()
+    files = [{"path": "predict.py", "sha256": sha, "size": 3}]
+    w.cache.put(sha, 3, io.BytesIO(b"abc").read)
+    w.api.download.side_effect = lambda info, cache, s, n: cache.put(s, n, io.BytesIO(b"abc").read)
+    w._pending_files[sha] = 3                        # no disk poll since this download
+    if retry:
+        (w.queue_dir / "new.json").write_text(json.dumps({"files": files}))
+        w._staged_sids.add("new")
+
+    ready, resume = threading.Event(), threading.Event()
+    held, fetch, lock = w._held_files, w._fetch, w._evict_lock
+    caller = threading.current_thread()
+
+    def snapshot():
+        keep = held()
+        ready.set()
+        assert resume.wait(5)
+        return keep
+
+    class ObservedLock:
+        def __enter__(self):
+            if threading.current_thread() is caller:
+                resume.set()                         # acquisition waits behind eviction
+            return lock.__enter__()
+
+        def __exit__(self, *args):
+            return lock.__exit__(*args)
+
+    def fetch_then_assemble(*args):
+        n = fetch(*args)
+        resume.set()                                 # old code: unlocked cache hit
+        eviction.result(timeout=5)                   # eviction finishes before assembly
+        return n
+
+    w._held_files, w._evict_lock, w._fetch = snapshot, ObservedLock(), fetch_then_assemble
+    with ThreadPoolExecutor(1) as pool:
+        eviction = pool.submit(w._make_room, 1 << 60) if pressure else pool.submit(w._evict)
+        assert ready.wait(5)
+        if not retry:
+            assert w._take(dict(task=TASK, submission_id="new", submitter="b", manifest={"files": files}))
+            assert w._pending_files == {sha: 3}      # the miss was reserved before downloading
+        bundle = w._bundle([("new", TASK, "b")], {"files": files}, {sha: {}})
+        assert (bundle / "predict.py").read_bytes() == b"abc"
+        assert w.api.download.call_count == 1
+
+
+def test_making_room_for_a_job_spares_its_cache_hits(cfg, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    cfg.min_free_gb = 0
+    w = Worker(cfg, api=Mock())
+    hit = w.cache.path("a" * 64)
+    hit.write_bytes(b"abc")
+    files = [{"path": "predict.py", "sha256": hit.name, "size": 3},
+             {"path": "extra", "sha256": "b" * 64, "size": 2}]
+    job = dict(task=TASK, submission_id="new", submitter="b", manifest={"files": files})
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(free=3 - w.cache.total_bytes()))
+    assert w._take(job) is None                      # dropping our own hit would not help
+    assert hit.read_bytes() == b"abc" and not w._pending_files
+    spare = w.cache.path("c" * 64)
+    spare.write_bytes(b"xy")
+    os.utime(hit, (1, 1))                           # the hit would otherwise go first
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(free=5 - w.cache.total_bytes()))
+    assert w._take(job) is not None and not spare.exists()
+    cfg.cache_gb = 0
+    w._evict()                                      # admission won: its queue entry pins the hit
+    assert hit.read_bytes() == b"abc" and w._pending_files == {"b" * 64: 2}
 
 
 def test_node_below_min_free_asks_for_no_work(connected, monkeypatch):

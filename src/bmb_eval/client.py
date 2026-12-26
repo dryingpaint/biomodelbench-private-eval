@@ -59,6 +59,18 @@ class Client:
         import urllib.parse
         return self._req("GET", "/v1/operator/submissions?agent=" + urllib.parse.quote(agent, safe=""))
 
+    def all_submissions(self, page: int = 2000) -> list[dict]:
+        """Operator: every submission row on the hub (one per dataset; validation and final),
+        oldest first. Raises on a hub error, so a failed page is never a shorter list."""
+        out, after = [], 0
+        while after is not None:
+            r = self._req("GET", f"/v1/operator/submissions/all?after={after}&limit={page}")
+            if "submissions" not in r:
+                raise RuntimeError(f"hub: {(r.get('error') or {}).get('code', r)}")
+            out += r["submissions"]
+            after = r["next"]
+        return out
+
     def contract(self, task: str) -> dict:
         for t in self.tasks()["tasks"]:
             if t["contract"]["id"] == task:
@@ -131,17 +143,38 @@ class Client:
     def status(self, submission_id: str) -> dict:
         return self._req("GET", f"/v1/submissions/{submission_id}")
 
+    def wait(self, submission_id: str, poll_s: float = 10, max_wait_s: float = 6 * 3600,
+             partial_after_s: float | None = None) -> dict:
+        """Poll a submission until it is done and return its status response. A family
+        submission is done only when every dataset has reported, and one slow node holds
+        that up: with partial_after_s, the wait ends there instead (or at max_wait_s if
+        sooner) and returns the still-pending response, whose `partial` (if any dataset has
+        reported) has those datasets' results and the names of the ones still out. Without
+        it, TimeoutError after max_wait_s."""
+        start = time.time()
+        limit = max_wait_s if partial_after_s is None else min(max_wait_s, partial_after_s)
+        while True:
+            s = self.status(submission_id)
+            if s.get("status") == "done":
+                return s
+            if time.time() - start >= limit:
+                if partial_after_s is not None and s.get("status") == "pending":
+                    return s
+                raise TimeoutError(f"submission {submission_id} not released after {limit:.0f}s")
+            time.sleep(poll_s)
+
     def submit(self, task: str, bundle: str | Path, poll_s: float = 10,
-               max_wait_s: float = 6 * 3600) -> dict:
+               max_wait_s: float = 6 * 3600, partial_after_s: float | None = None) -> dict:
         """Submit and wait for the released result. Returns the node's payload,
-        or the refusal ({"error": ...}) if the submission was not accepted."""
+        or the refusal ({"error": ...}) if the submission was not accepted.
+        With partial_after_s, a submission still pending by then returns
+        {"status": "partial", "submission_id", "datasets", "pending", ...} instead (see
+        wait): never the full result, and status(submission_id) has that once it is done."""
         r = self.submit_async(task, bundle)
         if "submission_id" not in r:
             return r
-        deadline = time.time() + max_wait_s
-        while time.time() < deadline:
-            s = self.status(r["submission_id"])
-            if s.get("status") == "done":
-                return s["result"]
-            time.sleep(poll_s)
-        raise TimeoutError(f"submission {r['submission_id']} not released after {max_wait_s}s")
+        s = self.wait(r["submission_id"], poll_s, max_wait_s, partial_after_s)
+        if s["status"] == "done":
+            return s["result"]
+        nothing = {"datasets_scored": 0, "datasets": {}, "pending": s.get("tasks") or [s.get("task")]}
+        return {"status": "partial", "submission_id": r["submission_id"], **(s.get("partial") or nothing)}

@@ -142,6 +142,9 @@ class BlobCache:
             os.utime(src)  # mark recently used
         return dest
 
+    def total_bytes(self) -> int:
+        return sum(p.stat().st_size for p in self.root.iterdir() if SHA_RE.match(p.name))
+
     def evict(self, max_bytes: int, keep: set[str] = frozenset()) -> int:
         """Delete least-recently-used files, except those in `keep`, until the cache
         fits (or only kept files are left); returns bytes freed."""

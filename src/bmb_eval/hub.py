@@ -7,7 +7,7 @@ gated results nodes send back. Never sees provider data.
     agents   POST /v1/tasks/<task|family>/submissions   {manifest} -> {submission_id, uploads}
              PUT  <upload url>                    each file the hub doesn't have yet
              POST /v1/submissions/<id>/commit     queue it once every file is present
-             GET  /v1/submissions/<id>            {status: pending|done, result?} (validation runs only)
+             GET  /v1/submissions/<id>            {status: pending|done, result?, partial?} (validation runs only)
              GET  /v1/tasks                       public contracts + node status
     nodes    POST /v1/node/hello                  report tasks/contracts, recover jobs
              GET  /v1/node/next                   claim a job: manifest + download urls, and how many
@@ -245,22 +245,38 @@ def _public_status(status: str) -> str:
     return status if status in ("done", "registered") else "pending"
 
 
+def _combined(datasets: dict) -> tuple[str | None, list[float]]:
+    """The headline name and each scored dataset's headline value."""
+    ok = [d for d in datasets.values() if d.get("status") == "ok"]
+    # Each dataset counts with its own headline metric (a family can mix metrics).
+    heads = {d["headline"] for d in ok}
+    headline = heads.pop() if len(heads) == 1 else ("mean of headlines" if heads else None)
+    return headline, [d["metrics"][d["headline"]] for d in ok if d["metrics"].get(d["headline"]) is not None]
+
+
+def _mean(vals: list[float]) -> float | None:
+    return round(sum(vals) / len(vals), 4) if vals else None
+
+
 def _summary(sid: str, rows) -> dict:
     """(task, status, result) rows of one submission -> its status and, once every
-    dataset is done, an equal-weight combined headline over the datasets."""
+    dataset is done, an equal-weight combined headline over the datasets (`result`).
+    While some datasets are still out, `partial` has the ones that have reported, so one
+    slow node doesn't hide the others' scores. A dataset's result is what its node
+    released, exactly as a submission to that dataset alone would show it."""
     status = {_public_status(r[1]) for r in rows}
     out = {"submission_id": sid, "tasks": [r[0] for r in rows],
            "status": status.pop() if len(status) == 1 else "pending"}
+    datasets = {t: json.loads(r) for t, s, r in rows if s == "done"}
+    headline, vals = _combined(datasets)
     if out["status"] == "done":
-        datasets = {t: json.loads(r) for t, _, r in rows}
-        ok = [d for d in datasets.values() if d.get("status") == "ok"]
-        # Each dataset counts with its own headline metric (a family can mix metrics).
-        heads = {d["headline"] for d in ok}
-        headline = heads.pop() if len(heads) == 1 else ("mean of headlines" if heads else None)
-        vals = [d["metrics"][d["headline"]] for d in ok if d["metrics"].get(d["headline"]) is not None]
-        out["result"] = {"status": "ok" if vals else "error", "headline": headline,
-                         "combined": round(sum(vals) / len(vals), 4) if vals else None,
+        out["result"] = {"status": "ok" if vals else "error", "headline": headline, "combined": _mean(vals),
                          "datasets_scored": len(vals), "datasets": datasets}
+    elif datasets:
+        # Not `combined`: a mean over some of the datasets isn't the submission's score.
+        out["partial"] = {"headline": headline, "combined_so_far": _mean(vals), "datasets_scored": len(vals),
+                          "datasets_total": len(rows), "datasets": datasets,
+                          "pending": [t for t, s, _ in rows if s != "done"]}
     return out
 
 
@@ -633,7 +649,7 @@ class HubStore:
 
     def group_view(self, gid: str, agent: str | None = None) -> dict | None:
         """A family submission: per-dataset results plus an equal-weight combined
-        headline. Pending until every dataset has reported."""
+        headline. Pending until every dataset has reported, with those that have in `partial`."""
         q = ("SELECT task, status, result FROM submissions WHERE group_id=? AND split='validation'"
              + (" AND agent=?" if agent else "") + " ORDER BY task")
         rows = self.q(q, (gid, agent) if agent else (gid,))
@@ -652,6 +668,25 @@ class HubStore:
                           "AND agent=? AND split='validation' ORDER BY task", (gid, agent))
             out.append({**_summary(gid, rows), "created": created})
         return out
+
+    def all_submissions(self, after: int = 0, limit: int = 2000) -> dict:
+        """Every submission row (one per dataset; validation and final), oldest first, a page at
+        a time: who submitted it, which node scored it and the headline score or error code.
+        `next` is the `after` of the following page, None on the last. Operator only (the ops
+        page lists the hub's whole record)."""
+        names = dict(self.q("SELECT id, name FROM nodes"))
+        rows = self.q("SELECT rowid, id, group_id, task, agent, kind, split, status, created, node_id, result "
+                      "FROM submissions WHERE rowid > ? ORDER BY rowid LIMIT ?", (after, limit))
+        out = []
+        for _, sid, gid, task, agent, kind, split, status, created, nid, res in rows:
+            r = json.loads(res) if res else {}
+            ok = r.get("status") == "ok"
+            out.append({"id": sid, "group": gid, "task": task, "agent": agent, "kind": kind, "split": split,
+                        "status": status, "created": created, "node": names.get(nid) or r.get("node") or nid,
+                        "headline": r.get("headline") if ok else None,
+                        "value": (r.get("metrics") or {}).get(r.get("headline")) if ok else None,
+                        "error": (r.get("error") or {}).get("code") if r else None})
+        return {"submissions": out, "next": rows[-1][0] if len(rows) == limit else None}
 
     def final_view(self, sid: str) -> dict | None:
         """The latest final (test set) evaluation of each dataset of a submission, in
@@ -1121,15 +1156,19 @@ SETUP_STEP_TEXT = {
     "start_service": "starting the background service"}
 
 
+OPS_HUB_PAGE = "https://biomodelbench.org/ops/hub/"   # the operator page: nodes, datasets, setups
+
+
 def alert(store: HubStore, text: str) -> None:
     """Post to BioModelBench's alert webhook (`bmb-hub alerts --webhook URL`), if set.
-    Slack-compatible ({"text": ...}); Teams and most incident tools accept it too."""
+    Slack-compatible ({"text": ...}); Teams and most incident tools accept it too. The webhook
+    message ends with the operator page's address, where the node or setup can be looked up."""
     print(f"[bmb-hub alert] {text}", flush=True)
     url = (store.setting("alerts") or {}).get("webhook")
     if not url:
         return
     import urllib.request
-    req = urllib.request.Request(url, data=json.dumps({"text": f"[bmb-hub] {text}"}).encode(),
+    req = urllib.request.Request(url, data=json.dumps({"text": f"[bmb-hub] {text}\n{OPS_HUB_PAGE}"}).encode(),
                                  headers={"Content-Type": "application/json"}, method="POST")
     try:
         urllib.request.urlopen(req, timeout=10).read()
@@ -1469,6 +1508,15 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 if not agent:
                     return self._err(400, "bad_request", "Give ?agent=<attempt name>.")
                 return self._send(200, {"agent": agent, "submissions": store.agent_submissions(agent)})
+            if method == "GET" and p == "/v1/operator/submissions/all":
+                # The hub's whole record, a page at a time (?after=<next>&limit=<n>), for the ops page.
+                try:
+                    after, limit = int((qs or {}).get("after", 0)), int((qs or {}).get("limit", 2000))
+                    if after < 0 or not 1 <= limit <= 5000:
+                        raise ValueError
+                except ValueError:
+                    return self._err(400, "bad_request", "after must be >= 0 and limit 1 to 5000.")
+                return self._send(200, store.all_submissions(after, limit))
             if m := re.fullmatch(r"/v1/operator/submissions/([\w-]{1,128})/final", p):
                 if method == "GET":
                     view = store.final_view(m.group(1))
@@ -1818,6 +1866,11 @@ def main(argv=None) -> None:
     p = sub.add_parser("confidential-launch", help="start a sealed node's VM now (normally automatic)")
     p.add_argument("node_id")
 
+    p = sub.add_parser("confidential-network",
+                       help="the restricted network sealed VMs start on (deploy/confidential/network.sh); "
+                            "no argument shows it")
+    p.add_argument("name", nargs="?", help="the network's name, or 'default' for the default network "
+                                           "with a public address")
     p = sub.add_parser("confidential-env", help="launch settings for a sealed node (KEY=value lines)")
     p.add_argument("node_id")
     p = sub.add_parser("enable-shared-scoring", help="check, enable or pause shared H100 dispatch for the existing Enable v6 connection")
@@ -2011,8 +2064,9 @@ def main(argv=None) -> None:
         if args.provenance:
             store.set_setting("confidential_provenance", provenance)
         print(f"providers now approve {conf['digest']}"
-              + (f" or any image signed with {args.signing_key}. Providers who approved that key run "
-                 "this release with no new approval; providers who pinned a digest keep their version"
+              + (f" or any image signed with {args.signing_key}. Providers who approved that key "
+                 "(--auto-update) run this release with no new approval; the others keep their version "
+                 "until they re-run their connect command"
                  if args.signing_key else "; existing sealed tasks need their providers to re-run "
                  "their connect command"))
     elif args.cmd == "enable-shared-scoring":
@@ -2028,11 +2082,20 @@ def main(argv=None) -> None:
             raise SystemExit(f"node {args.node_id} has no sealed data")
         pointers = json.loads(row[0])
         selected = approved_image(store, pointers, args.node_id)
-        res = launch(args.node_id, pointers, selected)
+        res = launch(args.node_id, pointers, selected, network=store.setting("sealed_network"))
         store.set_setting(f"sealed_launch:{args.node_id}", {"at": time.time(), **res, "digest": selected["digest"],
                           **({"shared_enable_v6":True} if selected.get("shared_enable_v6") else {}),
                           **({"pilot_project":selected.get("pilot_project")} if selected.get("pilot_task") else {})})
         print(json.dumps(res, indent=2))
+    elif args.cmd == "confidential-network":
+        if args.name:
+            if not re.fullmatch(r"[a-z]([-a-z0-9]{0,61}[a-z0-9])?", args.name):
+                raise SystemExit("a network name: lowercase letters, digits and hyphens")
+            store.set_setting("sealed_network", None if args.name == "default" else args.name)
+        net = store.setting("sealed_network")
+        print(f"sealed VMs start on network '{net}': no public address, outbound only to the hub and "
+              "Google's APIs" if net else
+              "sealed VMs start on the default network with a public address (outbound unrestricted)")
     elif args.cmd == "confidential-env":
         row = store.q("SELECT confidential FROM nodes WHERE id=?", (args.node_id,), one=True)
         if not row or not row[0]:
@@ -2086,7 +2149,7 @@ def main(argv=None) -> None:
                          + " ORDER BY created", (*tasks, *([args.agent] if args.agent else [])))
         for gid, agent in groups:
             g = store.group_view(gid) or {}
-            r = g.get("result") or {}
+            r = g.get("result") or g.get("partial") or {}
             per = " ".join(f"{t}={(d.get('metrics') or {}).get(r.get('headline'))}"
                            for t, d in (r.get("datasets") or {}).items())
             print(f"{gid:28s} {agent:20s} {g.get('status', ''):8s} combined={r.get('combined')}  {per}")

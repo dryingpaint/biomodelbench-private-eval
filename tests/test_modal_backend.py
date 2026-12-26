@@ -400,11 +400,21 @@ def test_a_lost_staging_exec_times_out_and_is_staged_afresh(modal_connected, mon
     staging gives up after STAGE_TIMEOUT_S, its volume is deleted, and the job's retry
     stages the bundle afresh instead of holding the job (2026-11-04: 16 h)."""
     cfg, *_, fm = modal_connected
-    monkeypatch.setattr(modal_backend, "STAGE_TIMEOUT_S", 0.5)
+    t0 = time.time()
+    runner = Runner(cfg, send_alerts=False)
+    stage = runner.sandbox._stage_bundle
     fm.hang_stages = 1
+
+    def stage_with_deadline(*args):
+        # Only the lost exec needs a short deadline. The retry starts a real Python process.
+        with monkeypatch.context() as patch:
+            if fm.hang_stages:
+                patch.setattr(modal_backend, "STAGE_TIMEOUT_S", 0.5)
+            return stage(*args)
+
+    monkeypatch.setattr(runner.sandbox, "_stage_bundle", stage_with_deadline)
     try:
-        t0 = time.time()
-        assert Runner(cfg, send_alerts=False).evaluate("split_task", pack_dir(EXAMPLE_BUNDLE))["status"] == "ok"
+        assert runner.evaluate("split_task", pack_dir(EXAMPLE_BUNDLE))["status"] == "ok"
         assert time.time() - t0 < 60
     finally:
         fm.unhang.set()

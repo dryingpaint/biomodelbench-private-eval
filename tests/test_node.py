@@ -2020,8 +2020,8 @@ def test_run_forever_drains_on_sigterm_and_restores_handlers(connected, monkeypa
     assert w.run_forever() is True
     assert signal.getsignal(signal.SIGTERM) is before
 
-def test_next_bare_code_works_after_a_connect_stops_at_bad_data(hub, node_dir, provider_files,
-                                                                 tmp_path):
+def test_next_bare_code_works_after_a_connect_stops_at_bad_data(hub, provider_files,
+                                                                 tmp_path, monkeypatch, capsys):
     """Multi-task email, own machine: the first command (with the hub) hits a data problem;
     the next task's command has just the code."""
     import pandas as pd
@@ -2029,22 +2029,27 @@ def test_next_bare_code_works_after_a_connect_stops_at_bad_data(hub, node_dir, p
     data, task_dir = provider_files
     fresh = tmp_path / "fresh"
     fresh.mkdir()
+    # Exercise first-time setup without detecting or building a host container image.
+    monkeypatch.setattr(cli, "detect_engine", lambda: "local")
+    config = fresh / "config.yaml"
     first, _ = store.add_enrollment(task_dir)
     pd.read_csv(data).drop(columns=["sequence"]).to_csv(tmp_path / "bad.csv", index=False)
-    with pytest.raises(SystemExit):
-        cli.main(["--config", str(fresh / "config.yaml"), "connect", first, "--hub", url,
+    with pytest.raises(SystemExit, match="Fix it"):
+        cli.main(["--config", str(config), "connect", first, "--hub", url,
                   "--data", str(tmp_path / "bad.csv"), "--yes", "--no-service"])
+    assert "It has no column 'sequence'" in capsys.readouterr().out
+    assert not Config.load(config).hub
+    assert (fresh / "hub_url").read_text().strip() == url
     second = scaffold.write_task("second", tmp_path / "authored_second",
                                  [("variant_id", "string", False), ("sequence", "string", False)],
                                  [("variant_id", "string", False), ("fitness", "float", False)],
                                  ["variant_id"], "regression", "fitness")
     code, _ = store.add_enrollment(second)
-    # Must get past parsing the bare code (it would say "doesn't look like a connect code").
-    try:
-        cli.main(["--config", str(fresh / "config.yaml"), "connect", code, "--data", str(data),
-                  "--yes", "--no-service"])
-    except SystemExit as e:
-        assert "connect code" not in str(e)
+    cli.main(["--config", str(config), "connect", code, "--data", str(data),
+              "--yes", "--no-service"])
+    connected_cfg = Config.load(config)
+    assert connected_cfg.hub["url"] == url
+    assert set(connected_cfg.tasks) == {"second"}
 
 
 class _Overlap:

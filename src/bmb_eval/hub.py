@@ -258,7 +258,7 @@ def _mean(vals: list[float]) -> float | None:
     return round(sum(vals) / len(vals), 4) if vals else None
 
 
-def _summary(sid: str, rows) -> dict:
+def _summary(sid: str, rows, *, validation: bool = False) -> dict:
     """(task, status, result) rows of one submission -> its status and, once every
     dataset is done, an equal-weight combined headline over the datasets (`result`).
     While some datasets are still out, `partial` has the ones that have reported, so one
@@ -268,7 +268,15 @@ def _summary(sid: str, rows) -> dict:
     out = {"submission_id": sid, "tasks": [r[0] for r in rows],
            "status": status.pop() if len(status) == 1 else "pending"}
     datasets = {t: json.loads(r) for t, s, r in rows if s == "done"}
-    headline, vals = _combined(datasets)
+    reported = datasets
+    if validation:
+        # With no previous best the ladder can release metrics=null. Treat that as
+        # no headline value for the summary only; return the exact released payload.
+        reported = datasets.copy()
+        for task, d in datasets.items():
+            if d.get("status") == "ok" and d.get("improved") is False and d["metrics"] is None:
+                reported[task] = {**d, "metrics": {}}
+    headline, vals = _combined(reported)
     if out["status"] == "done":
         out["result"] = {"status": "ok" if vals else "error", "headline": headline, "combined": _mean(vals),
                          "datasets_scored": len(vals), "datasets": datasets}
@@ -653,7 +661,7 @@ class HubStore:
         q = ("SELECT task, status, result FROM submissions WHERE group_id=? AND split='validation'"
              + (" AND agent=?" if agent else "") + " ORDER BY task")
         rows = self.q(q, (gid, agent) if agent else (gid,))
-        return _summary(gid, rows) if rows else None
+        return _summary(gid, rows, validation=True) if rows else None
 
     def agent_submissions(self, agent: str) -> list[dict]:
         """Every validation submission of one attempt, oldest first: a family submission once,
@@ -668,7 +676,7 @@ class HubStore:
             rows = self.q("SELECT task, status, result, manifest_id, group_id FROM submissions "
                           "WHERE COALESCE(group_id, id)=? "
                           "AND agent=? AND split='validation' ORDER BY task", (gid, agent))
-            view = {**_summary(gid, [r[:3] for r in rows]), "created": created}
+            view = {**_summary(gid, [r[:3] for r in rows], validation=True), "created": created}
             # Read identity and results together. Never pick one child's manifest for
             # mixed groups, duplicate tasks or a standalone id colliding with a group.
             mid = rows[0][3] if rows else None

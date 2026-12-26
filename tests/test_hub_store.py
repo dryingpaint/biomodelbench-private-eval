@@ -121,6 +121,43 @@ def test_family_manifest_is_stored_once(hub):
     assert set(job["downloads"]) == set(contents)
 
 
+def test_validation_ladder_without_a_previous_best(hub):
+    """A reported null ladder result isn't pending, zero, or an excuse to drop the attempt."""
+    from types import SimpleNamespace
+
+    from bmb_eval.runner import Runner
+
+    store, url, *_ = hub
+    agent, op = store.add_agent("attempt"), store.set_operator()
+    manifest, _ = _bundle()
+    store.add_submission("group", ["a", "b"], "attempt", manifest, family=True, final=False)
+    store.add_submission("solo", ["a"], "attempt", manifest, family=False, final=False)
+    runner = SimpleNamespace(store=SimpleNamespace(ladder_best=lambda *args: None))
+    contract = SimpleNamespace(id="a", version=1, ladder_step=0.05, headline="m",
+                               metric=lambda name: SimpleNamespace(goal="max"))
+    row = Runner._ladder(runner, {"status": "ok", "headline": "m", "metrics": {"m": None}},
+                         contract, "attempt")
+    assert row["metrics"] is None and row["improved"] is False
+    store.q("UPDATE submissions SET status='queued'")
+    store.q("UPDATE submissions SET status='done', result=? WHERE task='a'", (json.dumps(row),))
+    part = store.group_view("group")["partial"]
+    assert part["datasets"] == {"a": row} and part["pending"] == ["b"]
+    assert part["combined_so_far"] is None and part["datasets_scored"] == 0
+    assert _req(url, "/v1/submissions/group", agent)[1]["partial"] == part
+    views = _req(url, "/v1/operator/submissions?agent=attempt", op)[1]["submissions"]
+    by_id = {v["submission_id"]: v for v in views}
+    assert by_id["group"]["partial"] == part
+    assert by_id["solo"]["result"] == {"status": "error", "headline": "m", "combined": None,
+                                      "datasets_scored": 0, "datasets": {"a": row}}
+    assert all(r["value"] is None for r in store.all_submissions()["submissions"])
+    for value in (0, 0.75):
+        other = {**row, "metrics": {"m": value}}
+        store.q("UPDATE submissions SET status='done', result=? WHERE task='b'", (json.dumps(other),))
+        result = store.group_view("group")["result"]
+        assert result["status"] == "ok" and result["datasets_scored"] == 1
+        assert result["combined"] == value and result["datasets"] == {"a": row, "b": other}
+
+
 def test_attempt_manifest_is_operator_only_and_independent_of_results(hub):
     store, url, *_ = hub
     agent, op = store.add_agent("attempt"), store.set_operator()

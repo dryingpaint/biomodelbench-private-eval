@@ -882,12 +882,17 @@ class Worker:
         # has its own final cap; anything else counts as an agent's, as before kinds existed.
         kind = "baseline" if job.get("kind") == "baseline" else "agent"
         lim = t.contract.limits_for(split, sealed=self.cfg.sealed) if t else None
+        # What the task's other nodes used of these caps, by the hub's count. It only ever adds
+        # to this node's own, so whatever the hub sends, no cap here gets looser.
+        used = job.get("used_elsewhere")
+        today, total, finals = (n if isinstance(n, int) and n > 0 else 0 for n in (
+            (used if isinstance(used, dict) else {}).get(k) for k in ("today", "total", "finals")))
         refusal, files = None, []
         if t is None or split not in ("validation", "test"):
             refusal = EvalError("task_unknown")
         elif split == "test" and not (t.contract.split and t.test_inputs_dir):
             refusal = EvalError("no_test_split")
-        elif split == "test" and self.store.count_final(task, kind) >= (
+        elif split == "test" and self.store.count_final(task, kind) + finals >= (
                 t.contract.split.baseline_final_evaluations if kind == "baseline"
                 else t.contract.split.final_evaluations):
             # Enforced here, not at the hub: even a compromised hub can't run the test set again.
@@ -899,8 +904,9 @@ class Worker:
             # Refused before it counts, so the final can run once GPUs are added.
             refusal = EvalError("final_hardware_missing")
         elif split == "validation" and (
-                self.store.count_today(submitter, task) >= lim.submissions_per_day or (
-                lim.submissions_total and self.store.count_total(submitter, task) >= lim.submissions_total)):
+                self.store.count_today(submitter, task) + today >= lim.submissions_per_day or (
+                lim.submissions_total
+                and self.store.count_total(submitter, task) + total >= lim.submissions_total)):
             refusal = EvalError("quota_exceeded")
         else:
             try:
@@ -1190,8 +1196,9 @@ class Worker:
         except SandboxRefused as e:
             # A configuration problem (e.g. a contract asking Modal for more than a container
             # can have): every retry would be refused the same way, so it isn't handed back.
-            # Finished as an infra_error the agent isn't charged for; the operator fixes it.
-            self.store.finish(sid, {"run_id": sid, "task": task, "status": "error",
+            # Finished as an infra_error the agent isn't charged for, here or (`counted`) on the
+            # task's other nodes; the operator fixes it.
+            self.store.finish(sid, {"run_id": sid, "task": task, "status": "error", "counted": False,
                                     "error": EvalError("infra_error").public()})
             self.store.uncount(sid)
             path.unlink(missing_ok=True)

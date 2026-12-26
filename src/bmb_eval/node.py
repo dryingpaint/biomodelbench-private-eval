@@ -592,6 +592,8 @@ class Worker:
         """The model files a job this node holds still needs: those of every queued job
         whose bundle Modal hasn't staged, and those still downloading."""
         with self._fetch_lock:
+            # Staging can finish before the next disk poll, especially on a full node.
+            self._refresh_pending_locked()
             staged = set(self._staged_sids)
         keep: set[str] = set()
         held: set[str] = set()
@@ -815,10 +817,14 @@ class Worker:
         self.store.start(sid)
         return float(lim.cpus), mem_bytes(lim.memory), int(lim.gpus)
 
+    def _refresh_pending_locked(self) -> None:
+        """Retire completed downloads from the disk reservation under _fetch_lock."""
+        self._pending_files = {s: n for s, n in self._pending_files.items() if not self.cache.has(s, n)}
+
     def _free_bytes(self) -> int:
         """Free disk at the cache, less what taken jobs still have to download."""
         with self._fetch_lock:
-            self._pending_files = {s: n for s, n in self._pending_files.items() if not self.cache.has(s, n)}
+            self._refresh_pending_locked()
             pending = sum(self._pending_files.values())
         return shutil.disk_usage(self.cfg.blob_dir).free - pending
 

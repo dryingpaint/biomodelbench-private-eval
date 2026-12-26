@@ -194,11 +194,13 @@ def test_no_capacity_waits_instead_of_failing(modal_connected, monkeypatch):
     assert "modal_infra_failure" not in events
 
 
-def test_a_job_waiting_for_a_gpu_lets_go_of_its_staged_files(modal_connected, monkeypatch):
+@pytest.mark.parametrize("parallel", [1, 4])
+def test_a_job_waiting_for_a_gpu_lets_go_of_its_staged_files(modal_connected, monkeypatch, parallel):
     """Once Modal holds the bundle, the node drops its folder and lets the cache evict its
     files while the job waits: 156 waiting jobs kept theirs and filled the disk (2026-11-03)."""
     cfg, store, url, agent, fm = modal_connected
     w = Worker(cfg)
+    w.parallel = parallel                           # with one slot, no disk poll before staging
     w.cfg.cache_gb = 0                               # evict everything a held job doesn't need
     seen = []
     attempt = w.runner.sandbox._attempt
@@ -224,14 +226,19 @@ def test_files_of_a_job_not_yet_staged_are_kept(modal_connected):
     for sid in ("s1", "s2"):
         (w.queue_dir / f"{sid}.json").write_text(json.dumps({"files": files}))
     (cfg.blob_dir / ("a" * 64)).write_text("abc")
+    w._pending_files = {"a" * 64: 3, "b" * 64: 5}     # first download complete, second in progress
+    incoming = cfg.blob_dir / ".incoming-partial"
+    incoming.write_text("part")
     bundle = cfg.blob_dir.parent / "bundles" / "s1"
     bundle.mkdir(parents=True)
     w._assembled[bundle.resolve()] = ["s1"]
     w._bundle_staged(bundle)
     assert not bundle.exists() and (cfg.blob_dir / ("a" * 64)).exists()   # s2 still holds it
-    (w.queue_dir / "s2.json").unlink()
+    assert w._pending_files == {"b" * 64: 5}
+    (w.queue_dir / "s2.json").unlink()                  # s2 cancelled before staging
     w._evict()
     assert not (cfg.blob_dir / ("a" * 64)).exists()
+    assert incoming.read_text() == "part" and w._pending_files == {"b" * 64: 5}
 
 
 def test_rate_limited_staging_waits_instead_of_failing(modal_connected, monkeypatch):

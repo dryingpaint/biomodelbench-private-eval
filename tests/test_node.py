@@ -23,7 +23,7 @@ from bmb_eval.blobs import BlobCache, check_manifest, manifest_for
 from bmb_eval.bundle import pack_dir, unpack
 from bmb_eval.client import Client
 from bmb_eval.config import Config
-from bmb_eval.contract import Contract, gate_metrics
+from bmb_eval.contract import Contract, Split, gate_metrics
 from bmb_eval.errors import EvalError
 from bmb_eval.redteam import ATTACKS, bundle_bytes
 from bmb_eval.runner import Runner
@@ -2527,6 +2527,85 @@ def test_random_split_task_cannot_get_a_second_node(hub, tmp_path):
     store.add_enrollment(d)
     with pytest.raises(ValueError, match="random"):
         store.add_node_code("split_task")
+
+
+def test_ladder_task_cannot_have_two_nodes(hub, provider_files):
+    """Each node knows only the best score it gave itself."""
+    store, url = hub
+    _, task_dir = provider_files
+    path = task_dir / "contract.yaml"
+    plain = path.read_text()
+    ladder = plain.replace("export:\n", "export:\n  ladder_step: 0.01\n", 1)
+    path.write_text(ladder)
+    store.add_enrollment(task_dir)
+    with pytest.raises(ValueError, match="ladder_step"):
+        store.add_node_code("binding")
+    path.write_text(plain)
+    store.add_enrollment(task_dir)
+    second, _ = store.add_node_code("binding")
+    path.write_text(ladder)
+    with pytest.raises(ValueError, match="several nodes"):      # nor get one by an update
+        store.add_enrollment(task_dir)
+    store.q("UPDATE enrollments SET used_by='revoked' WHERE code=?", (second,))
+    store.add_enrollment(task_dir)
+
+
+def _two_nodes(hub, tmp_path, provider_files):
+    store, url = hub
+    data, task_dir = provider_files
+    code, _ = store.add_enrollment(task_dir)
+    a = Worker(_connect(_fresh_node(tmp_path / "node_a"), url, code, data))
+    second, _ = store.add_node_code("binding")
+    b = Worker(_connect(_fresh_node(tmp_path / "node_b"), url, second, data))
+    return store, url, a, b
+
+
+@pytest.mark.parametrize("cap", ["submissions_per_day", "submissions_total"])
+def test_two_nodes_share_a_tasks_caps(hub, tmp_path, provider_files, cap):
+    from bmb_eval.approval import fingerprint_tasks
+    store, url, a, b = _two_nodes(hub, tmp_path, provider_files)
+    assert fingerprint_tasks(a.cfg) == fingerprint_tasks(b.cfg)      # OPERATOR.md compares them
+    for w in (a, b):
+        setattr(w.cfg.tasks["binding"].contract.limits, cap, 1)
+    agent, other = (Client(url, store.add_agent(n)) for n in ("agent-1", "agent-2"))
+    first, second = (agent.submit_async("binding", EXAMPLE_BUNDLE)["submission_id"] for _ in range(2))
+    a.step(), b.step()                      # b is handed the second while a still runs the first
+    others = other.submit_async("binding", EXAMPLE_BUNDLE)["submission_id"]
+    a.drain(), b.drain()
+    assert agent.status(first)["result"]["status"] == "ok"
+    assert agent.status(second)["result"]["error"]["code"] == "quota_exceeded"
+    assert other.status(others)["result"]["status"] == "ok"
+    paused_path(a.cfg).write_text("")
+    a._last_hello = 0.0
+    a.step()
+    assert agent.tasks()["tasks"][0]["node"] == "online"            # b still serves it
+
+
+def test_what_the_hub_says_other_nodes_used_only_tightens_caps(connected):
+    cfg, store, url, agent = connected
+    w = Worker(cfg)
+    t = cfg.tasks["binding"]
+    t.contract.limits.submissions_per_day, t.contract.limits.submissions_total = 2, 4
+    t.contract.split, t.test_inputs_dir = Split(by_column="half", final_evaluations=2,
+                                                baseline_final_evaluations=1), t.inputs_dir
+    manifest = {"files": [{"path": "predict.py", "sha256": "0" * 64, "size": 1}]}
+    n = iter(range(100))
+
+    def taken(split="validation", kind="agent", **job):
+        sid = f"s{next(n)}"
+        ok = w._take({"submission_id": sid, "task": "binding", "submitter": "a", "split": split,
+                      "kind": kind, "manifest": manifest, **job}) is not None
+        w.store.forget(sid)
+        return ok
+    assert taken() and taken(used_elsewhere={"today": 1, "total": 3, "finals": 9})
+    assert not taken(used_elsewhere={"today": 2}) and not taken(used_elsewhere={"total": 4})
+    assert taken("test", used_elsewhere={"finals": 1, "today": 9, "total": 9})
+    assert not taken("test", used_elsewhere={"finals": 2})
+    assert taken("test", "baseline") and not taken("test", "baseline", used_elsewhere={"finals": 1})
+    w.store.add("mine1", "binding", "a", 0)
+    w.store.add("mine2", "binding", "a", 0)
+    for sent in ({"today": -5, "total": -5}, {"today": None}, {"today": "x"}, {"today": -1.5}, [], "x", None):
+        assert not taken(used_elsewhere=sent)
 
 
 def test_update_reaches_every_node_of_a_task(hub, provider_files):

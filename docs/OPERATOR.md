@@ -248,13 +248,49 @@ Connect the second machine with that code and the same data, as for the first. U
 
 - **Same rows everywhere.** Only tasks without a split, or with a fixed `split.by_column`,
   can have a second node: a random split is drawn on each node with its own secret seed,
-  so two nodes would score different validation rows. `add-node` refuses those.
-- **Caps are per node.** Each node enforces `submissions_per_day`, `submissions_total` and
-  the final-evaluation caps on its own, so N nodes allow up to N times as many, and the
-  leakage budget a provider approves grows with them. Use several nodes for our own
-  public data; ask before doing it with a provider's.
+  so two nodes would score different validation rows. `add-node` refuses those, and tasks
+  with `export.ladder_step` (each node knows only the best score it gave itself); `enroll`
+  refuses to turn either on while a task has several nodes.
+- **Caps are shared.** With each job the hub says what the task's other nodes have used of
+  `submissions_per_day`, `submissions_total` and the final-evaluation caps, and the node
+  adds its own count. The other nodes' part is the hub's word (docs/THREAT_MODEL.md), so
+  ask before adding a node for a provider's data. Every node must run code that knows this;
+  an older one counts only its own jobs.
+- **Update them together.** Until every node has approved a new version, a task's jobs are
+  scored by whichever version the node that takes them has.
 - A job re-queued to another node while the first node's result was in flight can be
   reported twice; the first report stands.
+- **A node that dies keeps its jobs.** New jobs go to the other node, but the ones it had
+  taken wait until it checks in again.
+
+### Second node for the same datasets
+
+To run a second Modal node beside `bmb-node-public-modal`, on another VM, so either can
+be taken down:
+
+1. Deploy the hub and update the first node, so both know about shared caps.
+2. Set up the second VM as in "Run a Modal node" below, from the same commit and with the same
+   `config.yaml` except **its own `node_name`** (e.g. `bmb-node-public-modal-2`). The first 24
+   characters name its Modal volumes: if they match the first node's, the two overwrite each
+   other's data. `max_gpus` is per node; the two add up on the Modal workspace.
+3. Copy the datasets' source files to it, run `./bmb-eval modal-deploy`, and for each task:
+
+   ```bash
+   deploy/gcp/hub add-node <task> --public-url https://<hub address>          # prints the code
+   ./bmb-eval connect <code> --data <folder> --yes --no-service               # on the second VM
+   ```
+
+4. Before starting it, check that both hold the same rows, split and scorer. This must
+   print the same on both VMs for the tasks they share (nothing else compares them):
+
+   ```bash
+   jq -S '.tasks | map_values(.data)' state/modal/MANIFEST.json | sha256sum
+   ```
+
+5. `./bmb-eval install-service`, then `deploy/gcp/hub status`: both nodes `accepting`.
+
+To take one down, `systemctl --user stop bmb-eval-modal`: it finishes the jobs it is running
+first, and the other takes all new ones. Agents see a task as online while either serves it.
 
 ## Held-out test set and final evaluations
 

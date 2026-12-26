@@ -109,6 +109,8 @@ URL_REUSE_MIN = datetime.timedelta(hours=12)   # a reused download link has at l
 RENEW_S = 4 * 3600      # how often Presigner checks a queued job's links
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I
 AGENT_KINDS = ("agent", "baseline")
+# A final answered with one of these never ran, and its node doesn't count it (node._refuse).
+UNCOUNTED_FINALS = [c for c, (_, category) in ERRORS.items() if category == "policy" or c.startswith("bundle_")]
 
 
 def _h(s: str) -> str:
@@ -316,6 +318,17 @@ def _move_manifests(db: sqlite3.Connection) -> int:
     return len(moved)
 
 
+def _one_node_only(c: Contract) -> str | None:
+    """Why several nodes can't serve this task consistently, or None when they can."""
+    if c.split and not c.split.by_column:
+        return ("splits its rows at random on each node; a second node would score different "
+                "validation rows. Use split.by_column to serve it from several nodes.")
+    if c.ladder_step is not None:
+        return ("has export.ladder_step: each node knows only the best score it gave itself, so two "
+                "would report different improvements. Remove ladder_step to serve it from several nodes.")
+    return None
+
+
 def _package_contract(files: dict) -> Contract:
     """The contract of a task package (HubStore.package_files), loaded with its folder so
     files it names (e.g. a perturbation task's genes.txt labels) resolve."""
@@ -425,6 +438,8 @@ class HubStore:
                                      ("agents", "kind", "TEXT NOT NULL DEFAULT 'agent'"),
                                      ("submissions", "kind", "TEXT NOT NULL DEFAULT 'agent'"),
                                      ("submissions", "manifest_id", "TEXT"),
+                                     # when a node last took it: the day it counts for
+                                     ("submissions", "assigned", "REAL"),
                                      # 1: a code that adds another node to a task (add_node_code)
                                      ("enrollments", "extra", "INTEGER NOT NULL DEFAULT 0"),
                                      # {"why": why it takes no work, "tasks": {task it won't run: why}}
@@ -618,6 +633,27 @@ class HubStore:
                            (rid, task, agent, now, "uploading_final" if final else "uploading", mid, gid, kind))
         return mid
 
+    @staticmethod
+    def used_elsewhere(db: sqlite3.Connection, node: str, task: str, agent: str, kind: str) -> dict[str, int]:
+        """What the task's other nodes have used of its caps, for the node taking a job: this
+        agent's validation jobs today (UTC) and ever, and finals of this kind. It counts what
+        those nodes count themselves (store.py): every validation job, refused ones too, and the
+        finals that weren't refused; no job a node says it didn't count. A job counts where it is
+        now, so not on a node that handed it back. Inside the claim's transaction, so of two
+        nodes taking jobs at once the second sees the first's."""
+        now = time.time()
+        row = db.execute(
+            "SELECT SUM(split='validation' AND agent=? AND COALESCE(assigned, created) >= ?), "
+            "SUM(split='validation' AND agent=?), "
+            "SUM(split='test' AND (kind='baseline')=? AND COALESCE(json_extract(r, '$.error.code'), '') "
+            f"NOT IN ({','.join('?' * len(UNCOUNTED_FINALS))})) "
+            "FROM (SELECT *, CASE WHEN json_valid(result) THEN result END AS r FROM submissions "
+            "WHERE task=? AND status IN ('assigned', 'done') "
+            "AND node_id IN (SELECT node_id FROM node_tasks WHERE task=? AND node_id<>?)) "
+            "WHERE COALESCE(json_extract(r, '$.counted'), 1)",
+            (agent, now - now % 86400, agent, kind == "baseline", *UNCOUNTED_FINALS, task, task, node)).fetchone()
+        return dict(zip(("today", "total", "finals"), (n or 0 for n in row)))
+
     def manifest(self, mid: str) -> dict:
         return json.loads(self.q("SELECT manifest FROM manifests WHERE id=?", (mid,), one=True)[0])
 
@@ -741,6 +777,9 @@ class HubStore:
         then reports an update, which the provider reviews and approves with
         `bmb-eval update`; until then it keeps serving the approved version."""
         c = Contract.load(task_dir / "contract.yaml")
+        if (why := _one_node_only(c)) and self.q("SELECT 1 FROM enrollments WHERE task=? AND extra=1 AND "
+                                                 "(used_by IS NULL OR used_by <> 'revoked')", (c.id,)):
+            raise ValueError(f"task {c.id} has several nodes, and this version {why}")
         files = self.package_files(task_dir)
         code = self.code_for(c.id)
         if code:
@@ -778,18 +817,15 @@ class HubStore:
     def add_node_code(self, task: str) -> tuple[str, Contract]:
         """A connect code that adds one more node to an enrolled task, with the same package
         and version. Jobs then go to whichever of its nodes asks first, so a busy task isn't
-        limited to one machine. Only for a task whose rows are split the same way on every
-        node (no split, or a fixed `by_column` split): a random split is drawn on each node
-        with its own secret seed, so two nodes would score different validation rows."""
+        limited to one machine. Refused for a task its nodes would score differently
+        (_one_node_only)."""
         code = self.code_for(task)
         if not code:
             raise KeyError(f"no task {task!r} on this hub")
         _, files, _, version = self.enrollment(code)
         c = _package_contract(files)
-        if c.split and not c.split.by_column:
-            raise ValueError(f"task {task} splits its rows at random on each node; a second node "
-                             "would score different validation rows. Use split.by_column to serve "
-                             "it from several nodes.")
+        if why := _one_node_only(c):
+            raise ValueError(f"task {task} {why}")
         new = new_code()
         self.q("INSERT INTO enrollments (code, task, files, created, used_by, version, extra) "
                "VALUES (?,?,?,?,NULL,?,1)", (new, task, json.dumps(files), time.time(), version))
@@ -1662,11 +1698,11 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                     where += " AND s.task=? AND ?"
                     args.extend((enable_shared.TASK, bool(row and json.loads(row[0]) == enable_shared.ACTIVE)))
                 rows = db.execute(
-                    "UPDATE submissions SET status='assigned', node_id=? WHERE id = (SELECT s.id "
+                    "UPDATE submissions SET status='assigned', node_id=?, assigned=? WHERE id = (SELECT s.id "
                     "FROM submissions s JOIN node_tasks t ON t.task = s.task WHERE t.node_id=? "
                     "AND s.status='queued'" + where + " ORDER BY s.created LIMIT 1) "
                     "RETURNING id, task, agent, manifest_id, split, kind, group_id",
-                    (node, node, *args)).fetchall()
+                    (node, time.time(), node, *args)).fetchall()
                 if rows:
                     # What a node that batches families may claim with it, counted now: a
                     # family's jobs are queued together when it is committed.
@@ -1674,13 +1710,14 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                         "SELECT COUNT(*) FROM submissions s JOIN node_tasks t ON t.task = s.task "
                         "WHERE t.node_id=? AND s.status='queued' AND s.manifest_id=? AND s.split=? "
                         "AND s.agent=?", (node, rows[0][3], rows[0][4], rows[0][2])).fetchone()[0]
+                    elsewhere = store.used_elsewhere(db, node, rows[0][1], rows[0][2], rows[0][5])
             if not rows:
                 return self._send(204)
             sid, task, agent, mid, split, kind, gid = rows[0]
             manifest = store.manifest(mid)
             self._send(200, {"submission_id": sid, "task": task, "submitter": agent,
                              "split": split, "kind": kind, "manifest": manifest, "bundle_id": mid,
-                             "group_id": gid, "siblings": siblings,
+                             "group_id": gid, "siblings": siblings, "used_elsewhere": elsewhere,
                              "downloads": sign_all(blobs, agent, manifest["files"])})
 
         def _node_post(self, p: str) -> None:
@@ -1972,7 +2009,10 @@ def main(argv=None) -> None:
                     f"{', connected to a provider' if used else ''}) with a different package; "
                     f"these files differ: {', '.join(changed)}.\nIf you mean to replace it, run "
                     f"again with --replace. Use another task id for a separate task.")
-        code, c = store.add_enrollment(Path(args.task_dir))
+        try:
+            code, c = store.add_enrollment(Path(args.task_dir))
+        except ValueError as e:
+            raise SystemExit(str(e))
         version = store.enrollment(code)[3]
         if not existing or not used:
             if existing:

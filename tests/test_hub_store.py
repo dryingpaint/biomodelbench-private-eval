@@ -459,3 +459,96 @@ def test_offsite_backup_uploads_a_checked_copy(tmp_path):
     assert not (tmp_path / "hub.db.offsite.tmp").exists()
     assert store.setting("last_offsite_backup")["url"] == url
     assert not list(tmp_path.glob("hub.db.bak-*"))          # local copies untouched
+
+
+def _second_node(store):
+    store.q("INSERT INTO nodes (id, secret_sha256, name, created, last_seen, accepting) "
+            "VALUES ('node_2', ?, 'n2', 0, NULL, 1)", (hub_mod._h("bmbn_2"),))
+    store.q("INSERT INTO node_tasks VALUES ('t', 'node_2', NULL)")
+
+
+def _queue(store, sid, agent="a1", split="validation", kind="agent"):
+    store.add_submission(sid, ["t"], agent, _bundle()[0], family=False, final=False)
+    store.q("UPDATE submissions SET status='queued', split=?, kind=? WHERE id=?", (split, kind, sid))
+
+
+def _take(url, secret, sid):
+    code, job = _req(url, "/v1/node/next", secret)
+    assert code == 200 and job["submission_id"] == sid
+    return tuple(job["used_elsewhere"][k] for k in ("today", "total", "finals"))
+
+
+def test_a_job_says_what_the_tasks_other_nodes_used(hub):
+    store, url, *_ = hub
+    _serve_tasks(store, "t")
+    _second_node(store)
+    one, two = NODE_SECRET, "bmbn_2"
+    for a in ("a1", "a2"):
+        store.add_agent(a)
+    _queue(store, "v1")
+    assert _take(url, one, "v1") == (0, 0, 0)
+    _queue(store, "v2")
+    assert _take(url, one, "v2") == (0, 0, 0)               # a node's own jobs are its own count
+    _queue(store, "v3")
+    assert _take(url, two, "v3") == (2, 2, 0)
+    _queue(store, "other", agent="a2")
+    assert _take(url, two, "other") == (0, 0, 0)            # caps are per agent
+    # The day is the one a node took the job on, not the one it was submitted on.
+    store.q("UPDATE submissions SET created=created-86400 WHERE id='v1'")
+    store.q("UPDATE submissions SET assigned=assigned-86400 WHERE id='v2'")
+    _queue(store, "v4")
+    assert _take(url, two, "v4") == (1, 2, 0)
+    # Handed back and taken by the other node: it counts there only.
+    assert _req(url, "/v1/node/hello", one, {"accepting": True, "held": ["v2"]})[0] == 200
+    assert _take(url, two, "v1") == (0, 1, 0)
+    # A refused validation job counts, as on its node; one its node says it didn't count doesn't.
+    _req(url, "/v1/node/results/v3", two, {"status": "error", "error": {"code": "quota_exceeded"}})
+    _req(url, "/v1/node/results/v4", two, {"status": "error", "error": {"code": "infra_error"}, "counted": False})
+    _queue(store, "v5")
+    assert _take(url, one, "v5") == (2, 2, 0)               # v1, v3
+    # A node that no longer serves the task counts for nothing, as before it had another.
+    store.q("DELETE FROM node_tasks WHERE node_id='node_2'")
+    _queue(store, "v6")
+    assert _take(url, one, "v6") == (0, 0, 0)
+
+
+def test_other_nodes_finals_are_counted_by_kind_unless_refused(hub):
+    store, url, *_ = hub
+    _serve_tasks(store, "t")
+    _second_node(store)
+    store.add_agent("a1")
+    results = {"f1": {"status": "ok"}, "f2": {"status": "error", "error": {"code": "predict_timeout"}},
+               "f3": {"status": "error", "error": {"code": "final_quota_exceeded"}},
+               "f4": {"status": "error", "error": {"code": "bundle_invalid"}}, "f5": None}
+    for sid, res in results.items():
+        _queue(store, sid, split="test")
+        _take(url, NODE_SECRET, sid)
+        if res:
+            _req(url, f"/v1/node/results/{sid}", NODE_SECRET, res)
+    _queue(store, "b1", split="test", kind="baseline")
+    assert _take(url, "bmbn_2", "b1") == (0, 0, 0)
+    _queue(store, "f6", split="test", agent="a2")
+    assert _take(url, "bmbn_2", "f6") == (0, 0, 3)          # f1, f2 and f5, still running
+    _queue(store, "b2", split="test", kind="baseline")
+    assert _take(url, NODE_SECRET, "b2") == (0, 0, 1)
+
+
+def test_two_nodes_claiming_at_once_never_both_see_the_last_slot_free(hub):
+    store, url, *_ = hub
+    _serve_tasks(store, "t")
+    _second_node(store)
+    store.add_agent("a1")
+    for i in range(20):
+        _queue(store, f"s{i:02d}")
+    seen = {NODE_SECRET: [], "bmbn_2": []}
+
+    def poll(secret):
+        while (r := _req(url, "/v1/node/next", secret))[0] == 200:
+            seen[secret].append(r[1]["used_elsewhere"]["total"])
+    threads = [threading.Thread(target=poll, args=(s,)) for s in seen]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    # Own jobs before this one + the other node's: each count from 0 to 19 exactly once.
+    assert sorted(i + n for got in seen.values() for i, n in enumerate(got)) == list(range(20))

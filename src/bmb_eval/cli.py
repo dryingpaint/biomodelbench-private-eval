@@ -761,6 +761,9 @@ def _install_service(cfg) -> tuple[bool, str]:
     unit.parent.mkdir(parents=True, exist_ok=True)
     # PYTHONUNBUFFERED: the service's stdout is a pipe to the journal, which Python
     # block-buffers, so the node's output reached `journalctl` kilobytes late or never.
+    before = unit.read_text() if unit.exists() else None
+    # A Modal node replaces its worker without a gap on SIGHUP (handoff.py).
+    reload = "ExecReload=/bin/kill -HUP $MAINPID\n" if cfg.backend == "modal" else ""
     unit.write_text(f"""[Unit]
 Description=BioModelBench evaluation node
 After=network-online.target
@@ -770,7 +773,7 @@ WorkingDirectory={cfg.path.parent}
 Environment=BMB_CONFIG={cfg.path}
 Environment=PYTHONUNBUFFERED=1
 {env}ExecStart={exe} --config {cfg.path} run
-Restart=always
+{reload}Restart=always
 RestartSec=10
 # A stop or restart drains: the node finishes the evaluations it is running, then exits.
 # SIGTERM goes to the node alone: by default every process of the unit gets it, and the
@@ -787,6 +790,9 @@ WantedBy=default.target
     r = subprocess.run(["systemctl", "--user", "enable", "--now", name], capture_output=True, text=True)
     if r.returncode != 0:
         return False, (r.stderr or r.stdout or "").strip()
+    if reload and before == unit.read_text() and _service_state(name) == "active":
+        subprocess.run(["systemctl", "--user", "reload", name], capture_output=True)
+        return True, ""
     if _service_state(name) == "active":
         print(f"  Restarting {name}: it first finishes the evaluations it is running "
               f"(at most {cfg.drain_timeout_s // 60} min).", flush=True)
@@ -891,7 +897,11 @@ def cmd_install_service(args) -> None:
 
 def cmd_run(args) -> None:
     from .node import Worker
-    if not Worker(_cfg(args)).run_forever():
+    cfg = _cfg(args)
+    if cfg.backend == "modal" and not args.worker:
+        from .handoff import Supervisor
+        return Supervisor(cfg.path, cfg.state_dir).run()
+    if not Worker(cfg).run_forever():
         # Stopped before its jobs finished: their threads may be inside Modal or a sandbox
         # call that interpreter shutdown would wait on. The next start re-runs them.
         sys.stdout.flush()
@@ -1048,7 +1058,8 @@ def cmd_approve(args) -> None:
         if tasks := unsynced(cfg):
             print(f"  uploading the changed data of {', '.join(tasks)} to Modal")
             sync(cfg)
-    for d in approval.diff(cfg):
+    changed = approval.diff(cfg)
+    for d in changed:
         print("  changed:", d)
     fp = approval.approve(cfg)
     audit.record(cfg.state_dir, "approved", fingerprint=fp)
@@ -1056,6 +1067,10 @@ def cmd_approve(args) -> None:
     if _live(cfg) is None:
         print("The node isn't running; it will use these settings when it starts.")
         return
+    if cfg.backend == "modal" and any(not d.startswith("tasks.") for d in changed):
+        # The running worker keeps the code and sandbox it started with.
+        print("  replacing the running worker with one on the approved code")
+        subprocess.run(["systemctl", "--user", "reload", cfg.service_name], capture_output=True)
     lock, deadline = approval.lock_path(cfg).stat().st_mtime_ns, time.monotonic() + APPROVE_WAIT_S
     while time.monotonic() < deadline:
         live = _live(cfg)
@@ -1304,7 +1319,9 @@ def main(argv=None) -> None:
     p = sub.add_parser("build-image", help="(setup) get or build the sandbox image")
     p.add_argument("--from", dest="from_url", help="URL of a prebuilt image tarball")
     p.set_defaults(fn=cmd_build_image)
-    sub.add_parser("run", help="(service) run the node in the foreground").set_defaults(fn=cmd_run)
+    p = sub.add_parser("run", help="(service) run the node in the foreground")
+    p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)   # one of handoff.Supervisor's
+    p.set_defaults(fn=cmd_run)
     sub.add_parser("install-service", help="(service) reinstall the background service"
                    ).set_defaults(fn=cmd_install_service)
     sub.add_parser("check", help="(troubleshoot) check data, sandbox, leakage budget"

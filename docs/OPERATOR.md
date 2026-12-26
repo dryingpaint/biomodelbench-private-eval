@@ -366,8 +366,8 @@ and approves:
 ./bmb-eval modal-sync --verify                 # volumes match the approved manifest
 ```
 
-After a code update: `./bmb-eval modal-deploy && ./bmb-eval approve`, then
-`systemctl --user restart bmb-eval-modal`. After a data change: `./bmb-eval approve`,
+After a code update: `./bmb-eval modal-deploy && ./bmb-eval approve`, which also puts a
+worker on the new code in place of the running one, without a gap (below). After a data change: `./bmb-eval approve`,
 which uploads what changed, then waits until the running node has taken it up and
 prints what it accepts.
 
@@ -419,14 +419,23 @@ about 2 minutes in transfer per stage that returns them.
 
 ## Restart a node without losing work
 
-A node stops gracefully on SIGTERM, which is what `systemctl --user restart` and `stop`
+**A Modal node** is replaced without a gap. `bmb-eval run` is a small supervisor of worker
+processes (`handoff.py`); `systemctl --user reload bmb-eval-modal` (which `approve` does for
+you when code or sandbox settings changed) starts a new worker, waits until it takes work,
+and only then lets the old one finish its evaluations and exit. A new worker that takes no
+work within 5 minutes is stopped and another is tried a minute later. Until the update is
+approved, the running worker keeps working with the code and image it started with. After an
+update to the supervisor itself (`handoff.py`), or once when moving to this version
+(`./bmb-eval install-service`), restart instead, as below.
+
+**Any node** stops gracefully on SIGTERM, which is what `systemctl --user restart` and `stop`
 send. It tells the hub at once that it takes no new work (`accepting: false`), lets the
 evaluations it is running finish and post their results, then exits; a restart then
-starts the new code. So after a code update:
+starts the new code. So after a code update of a container node:
 
 ```bash
-systemctl --user restart --no-block bmb-eval-modal    # returns now; the restart waits for the drain
-journalctl --user -u bmb-eval-modal -f                # "stopping: ..." then the new node's start
+systemctl --user restart --no-block bmb-eval    # returns now; the restart waits for the drain
+journalctl --user -u bmb-eval -f                # "stopping: ..." then the new node's start
 ```
 
 Without `--no-block`, `systemctl` waits in the shell until the running evaluations finish.

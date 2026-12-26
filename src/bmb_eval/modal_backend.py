@@ -294,7 +294,8 @@ class ModalSandbox:
         # Each staging gets a volume name never used before, so a volume being deleted (idle,
         # or failed) is never the one a new staging writes, and two processes of one node
         # (the node, a selftest) never share one.
-        self._volume_names = (f"{secrets.token_hex(3)}{n}" for n in itertools.count())
+        self.instance = secrets.token_hex(3)       # names this process's sandboxes and volumes
+        self._volume_names = (f"{self.instance}{n}" for n in itertools.count())
 
     # Modal handles, made on first use (the node can start, and be approved, offline).
     @property
@@ -325,6 +326,10 @@ class ModalSandbox:
     def tags(self) -> dict:
         return {"bmb-eval": "1", "node": str(self.cfg.hub.get("node_id") or self.cfg.node_name)}
 
+    def pin_image(self) -> None:
+        """Keep the approved image this process started with, whatever is deployed later."""
+        self.image()
+
     # ------------------------------------------------------------- interface
 
     def image_id(self) -> str:
@@ -334,9 +339,15 @@ class ModalSandbox:
         """GPUs one job can have (memory, GB, each): a Modal container's maximum."""
         return [self.s.gpu_memory_gb] * self.s.max_gpus_per_job
 
-    def kill_all(self) -> int:
+    def kill_all(self, live: set[str] = frozenset()) -> int:
+        """Stop every sandbox of this node, but not those of its workers in `live`."""
+        def ids(tags: dict) -> dict:
+            return {sb.object_id: sb for sb in self.m.Sandbox.list(app_id=self.app().app_id, tags=tags)}
+        keep = {i for w in live for i in ids({**self.tags(), "instance": w})}
         n = 0
-        for sb in self.m.Sandbox.list(app_id=self.app().app_id, tags=self.tags()):
+        for i, sb in ids(self.tags()).items():
+            if i in keep:
+                continue
             try:
                 sb.terminate()
                 n += 1
@@ -479,7 +490,7 @@ class ModalSandbox:
                 "sleep", str(sb_timeout + 60), app=self.app(), image=self.image(), volumes=vols,
                 gpu=f"{self.s.gpu}:{gpus}" if gpus else None,
                 cpu=(cpus, cpus), memory=(mem_mib, mem_mib),
-                timeout=sb_timeout, block_network=True, tags=self.tags())
+                timeout=sb_timeout, block_network=True, tags={**self.tags(), "instance": self.instance})
         except Exception as e:
             raise _Infra(f"create: {type(e).__name__}: {e}") from e
         stopped = threading.Event()          # set when the backstop watchdog terminated it
@@ -738,7 +749,8 @@ class ModalSandbox:
                 "sleep", "7200", app=self.app(), image=self.image(),
                 volumes={"/blobs": self.volume(vol_name(self.s.volume_prefix, "blobs")).read_only(),
                          "/out": self.volume(vol)},
-                cpu=(4.0, 8.0), memory=(4096, 8192), timeout=7200, block_network=True, tags=self.tags())
+                cpu=(4.0, 8.0), memory=(4096, 8192), timeout=7200, block_network=True,
+                tags={**self.tags(), "instance": self.instance})
             try:
                 root = getattr(sb, "fake_root", "")
                 sb.filesystem.make_directory(root + RUN)
@@ -793,16 +805,16 @@ class ModalSandbox:
             audit.record(self.cfg.state_dir, "modal_volume_delete_failed", volume=name, error=type(e).__name__)
 
 
-def cleanup_jobs(cfg, modal_mod=None) -> int:
-    """Delete bundle volumes a previous run of the node left behind (at node start),
-    and per-job volumes from before bundles were staged once (-job-)."""
+def cleanup_jobs(cfg, modal_mod=None, live: set[str] = frozenset()) -> int:
+    """Delete bundle volumes a previous run of the node left behind (at node start), not
+    those of its workers in `live`."""
     sb = ModalSandbox(cfg, modal_mod)
     # By the whole name, not a prefix: a task called "bun" or "job" has volumes <p>-bun-val, ...
-    ours = re.compile(re.escape(vol_name(cfg.modal.volume_prefix, "")) + r"(bun-[0-9a-f]{16}-[0-9a-f]{6}\d+|job-[0-9a-f]{20})")
+    ours = re.compile(re.escape(vol_name(cfg.modal.volume_prefix, "")) + r"bun-[0-9a-f]{16}-([0-9a-f]{6})\d+")
     n = 0
     for v in sb.m.Volume.objects.list(environment_name=cfg.modal.environment):
         name = getattr(v, "name", None) or ""
-        if ours.fullmatch(name):
+        if (mine := ours.fullmatch(name)) and mine.group(1) not in live:
             sb._delete_volume(name)
             n += 1
     return n

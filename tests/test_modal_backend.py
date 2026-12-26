@@ -377,7 +377,7 @@ def test_idle_bundle_volumes_are_deleted(modal_connected, monkeypatch):
     assert c[1].volume != a[1].volume and _bundle_volumes(fm) == [c[1].volume]
     # At node start, every bundle volume no running worker made is an orphan.
     fm.Volume.from_name(modal_backend.vol_name(cfg.modal.volume_prefix, "bun", "val"),       # task "bun"'s
-                        environment_name="bmb-eval", create_if_missing=True)
+                        environment_name="bmb-eval", create_if_missing=True).hydrate()
     others = sorted(p.name for p in (fm.root / "volumes" / "bmb-eval").iterdir() if p.name != c[1].volume)
     assert modal_backend.vol_name(cfg.modal.volume_prefix, "bun", "val") in others
     assert modal_backend.cleanup_jobs(cfg, live={sb.instance}) == 0

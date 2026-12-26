@@ -113,8 +113,7 @@ class FakeModal:
         for path, v in (volumes or {}).items():
             target = Path(sb.fake_root + path)
             target.parent.mkdir(parents=True, exist_ok=True)
-            if not v.dir.exists():
-                raise NotFoundError(v.name)
+            v.hydrate()
             target.symlink_to(v.dir)
         self.created.append({"cmd": cmd, "gpu": gpu, "cpu": cpu, "memory": memory, "timeout": timeout,
                              "block_network": block_network, "tags": dict(tags or {}),
@@ -145,14 +144,14 @@ class FakeImage:
 class FakeVolume:
     def __init__(self, fm: FakeModal, name: str, env: str | None, create: bool, ro: bool = False):
         self.fm, self.name, self.env, self.ro = fm, name, env, ro
-        self.dir = fm.volume_dir(env, name)
-        if create:
-            self.dir.mkdir(parents=True, exist_ok=True)
+        self.dir, self.create = fm.volume_dir(env, name), create
 
     def read_only(self):
         return FakeVolume(self.fm, self.name, self.env, False, ro=True)
 
     def hydrate(self):
+        if self.create:                # as Modal: created by this handle's first use, not by from_name
+            self.dir.mkdir(parents=True, exist_ok=True)
         if not self.dir.exists():
             raise NotFoundError(self.name)
         return self
@@ -163,8 +162,7 @@ class FakeVolume:
             if self.fm.rate_limit:
                 self.fm.rate_limit -= 1
                 raise ResourceExhaustedError("fake: rate limit exceeded")
-        if not self.dir.exists():
-            raise NotFoundError(self.name)
+        self.hydrate()
 
     def listdir(self, path, recursive=False):
         self._need()

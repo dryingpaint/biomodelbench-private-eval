@@ -260,8 +260,11 @@ Connect the second machine with that code and the same data, as for the first. U
   scored by whichever version the node that takes them has.
 - A job re-queued to another node while the first node's result was in flight can be
   reported twice; the first report stands.
-- **A node that dies keeps its jobs.** New jobs go to the other node, but the ones it had
-  taken wait until it checks in again.
+- **A dead node's jobs move.** Once a node hasn't checked in for 15 minutes (`DEAD_NODE_S`,
+  also counted from the hub's own start), the task's other nodes take over the jobs it held,
+  if they accept that task. If it returns it may finish them too; the first report stands,
+  and the hub counts the job once. A task with one node, or with a sealed one, keeps waiting
+  for the node that took the job.
 
 ### Second node for the same datasets
 

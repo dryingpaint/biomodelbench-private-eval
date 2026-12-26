@@ -78,7 +78,19 @@ CREATE TABLE IF NOT EXISTS setup_reports (   -- a provider's connect command tha
     at REAL NOT NULL);
 """
 ONLINE_S = 120          # a node that polled within this window is "online"
+DEAD_NODE_S = 900       # after this long without a check-in, a node's jobs may move to another
 STALL_S = 3600          # a code used this long ago whose setup never finished is "stalled"
+# A submission s the polling node (t: its node_tasks row) may take: queued, or held by a node
+# that stopped checking in (last_seen before ?), if this one says it accepts the task's jobs.
+# Taken over in one step, so a job counts against its caps on the old node until it does on the
+# new one. Never of a task a sealed node serves.
+CLAIMABLE = """(s.status='queued' OR (s.status='assigned' AND s.node_id <> t.node_id
+    AND s.node_id IN (SELECT d.node_id FROM node_tasks d JOIN nodes n ON n.id = d.node_id
+                      WHERE d.task = s.task AND n.last_seen < ?)
+    AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = t.node_id AND n.accepting
+                AND s.task NOT IN (SELECT key FROM json_each(COALESCE(n.blocked, '{}'), '$.tasks')))
+    AND NOT EXISTS (SELECT 1 FROM node_tasks d JOIN nodes n ON n.id = d.node_id WHERE d.task = s.task
+                    AND (n.confidential IS NOT NULL OR n.name LIKE 'sealed-%'))))"""
 # What a failed connect may report: its step and a fixed reason, plus an exception's
 # class name for unexpected errors. Never data, paths or error text.
 SETUP_STEPS = {"start", "gcloud_check", "fetch_task", "sandbox_image", "data_check",
@@ -638,9 +650,10 @@ class HubStore:
         """What the task's other nodes have used of its caps, for the node taking a job: this
         agent's validation jobs today (UTC) and ever, and finals of this kind. It counts what
         those nodes count themselves (store.py): every validation job, refused ones too, and the
-        finals that weren't refused; no job a node says it didn't count. A job counts where it is
-        now, so not on a node that handed it back. Inside the claim's transaction, so of two
-        nodes taking jobs at once the second sees the first's."""
+        finals that weren't refused; no job a node says it didn't count. A job counts once, where
+        it is now: not on a node that handed it back, or that it was taken over from (if that
+        one returns, its own count still has the job, which is only stricter). Inside the claim's
+        transaction, so of two nodes taking jobs at once the second sees the first's."""
         now = time.time()
         row = db.execute(
             "SELECT SUM(split='validation' AND agent=? AND COALESCE(assigned, created) >= ?), "
@@ -1690,6 +1703,9 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                     args += [only["bundle_id"], only["split"], only["submitter"]]
             # Claimed in one statement under the write lock: two polls never get one job.
             with store.tx() as db:
+                now = time.time()
+                # While the hub was down no node could check in: none is dead until it has been up as long.
+                dead = now - DEAD_NODE_S if now - Handler.started > DEAD_NODE_S else 0
                 if node == enable_shared.NODE:
                     # Serialize normal and sibling claims with activate/pause. Already
                     # assigned work can still report its result through the usual route.
@@ -1700,16 +1716,16 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 rows = db.execute(
                     "UPDATE submissions SET status='assigned', node_id=?, assigned=? WHERE id = (SELECT s.id "
                     "FROM submissions s JOIN node_tasks t ON t.task = s.task WHERE t.node_id=? "
-                    "AND s.status='queued'" + where + " ORDER BY s.created LIMIT 1) "
+                    "AND " + CLAIMABLE + where + " ORDER BY s.created LIMIT 1) "
                     "RETURNING id, task, agent, manifest_id, split, kind, group_id",
-                    (node, time.time(), node, *args)).fetchall()
+                    (node, now, node, dead, *args)).fetchall()
                 if rows:
                     # What a node that batches families may claim with it, counted now: a
                     # family's jobs are queued together when it is committed.
                     siblings = db.execute(
                         "SELECT COUNT(*) FROM submissions s JOIN node_tasks t ON t.task = s.task "
-                        "WHERE t.node_id=? AND s.status='queued' AND s.manifest_id=? AND s.split=? "
-                        "AND s.agent=?", (node, rows[0][3], rows[0][4], rows[0][2])).fetchone()[0]
+                        "WHERE t.node_id=? AND " + CLAIMABLE + " AND s.manifest_id=? AND s.split=? "
+                        "AND s.agent=?", (node, dead, rows[0][3], rows[0][4], rows[0][2])).fetchone()[0]
                     elsewhere = store.used_elsewhere(db, node, rows[0][1], rows[0][2], rows[0][5])
             if not rows:
                 return self._send(204)
@@ -1781,6 +1797,7 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 return self._send(200, {"ok": True})
             self._err(404, "not_found", "No such endpoint.")
 
+    Handler.started = time.time()
     Handler.presigner = presigner   # for serve's sweep (main)
     return Handler
 

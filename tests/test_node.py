@@ -2581,6 +2581,24 @@ def test_two_nodes_share_a_tasks_caps(hub, tmp_path, provider_files, cap):
     assert agent.tasks()["tasks"][0]["node"] == "online"            # b still serves it
 
 
+def test_a_node_that_returns_after_its_job_moved_changes_nothing(hub, tmp_path, provider_files, monkeypatch):
+    store, url, a, b = _two_nodes(hub, tmp_path, provider_files)
+    agent = Client(url, store.add_agent("agent-1"))
+    sid = agent.submit_async("binding", EXAMPLE_BUNDLE)["submission_id"]
+    a.step()                                # takes it, then loses the hub until b has run it
+    monkeypatch.setattr(hub_mod, "DEAD_NODE_S", 0)
+    b.drain()
+    row = store.q("SELECT status, node_id, result FROM submissions WHERE id=?", (sid,), one=True)
+    assert row[:2] == ("done", b.cfg.hub["node_id"])
+    a._last_hello = 0.0
+    a.drain()
+    assert store.q("SELECT status, node_id, result FROM submissions WHERE id=?", (sid,), one=True) == row
+    assert a.store.unposted() == [] and a.store.count_total("agent-1", "binding") == 1
+    again = agent.submit_async("binding", EXAMPLE_BUNDLE)["submission_id"]
+    a.drain()
+    assert agent.status(again)["result"]["status"] == "ok"
+
+
 def test_what_the_hub_says_other_nodes_used_only_tightens_caps(connected):
     cfg, store, url, agent = connected
     w = Worker(cfg)

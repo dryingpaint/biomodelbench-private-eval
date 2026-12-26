@@ -552,3 +552,96 @@ def test_two_nodes_claiming_at_once_never_both_see_the_last_slot_free(hub):
         t.join()
     # Own jobs before this one + the other node's: each count from 0 to 19 exactly once.
     assert sorted(i + n for got in seen.values() for i, n in enumerate(got)) == list(range(20))
+
+
+def _silent(store, node, seconds):
+    store.q("UPDATE nodes SET last_seen=? WHERE id=?", (time.time() - seconds, node))
+
+
+def _hello(url, secret, held=(), **kw):
+    assert _req(url, "/v1/node/hello", secret, {"accepting": True, "held": list(held), **kw})[0] == 200
+
+
+@pytest.fixture
+def stranded(hub):
+    """Two nodes serve t; node_1 took final f1 and went silent. The hub has been up for a day."""
+    store, url, _, handler = hub
+    _serve_tasks(store, "t")
+    _second_node(store)
+    store.add_agent("a1")
+    handler.started -= 86400
+    _queue(store, "f1", split="test")
+    _take(url, NODE_SECRET, "f1")
+    _silent(store, "node_1", hub_mod.DEAD_NODE_S + 60)
+    return store, url, handler
+
+
+def _row(store, sid):
+    return store.q("SELECT status, node_id, result FROM submissions WHERE id=?", (sid,), one=True)
+
+
+def test_a_dead_nodes_job_moves_and_its_late_result_is_ignored(stranded):
+    store, url, _ = stranded
+    assert _take(url, "bmbn_2", "f1") == (0, 0, 0)          # no longer counted on node_1
+    # node_1 returns, still holding it: it stays where it is, is handed to nobody, counts once.
+    _hello(url, NODE_SECRET, held=["f1"])
+    assert _row(store, "f1")[:2] == ("assigned", "node_2")
+    for secret in (NODE_SECRET, "bmbn_2"):
+        assert _req(url, "/v1/node/next", secret)[0] == 204
+    _req(url, "/v1/node/results/f1", "bmbn_2", {"status": "ok", "from": 2})
+    assert _req(url, "/v1/node/results/f1", NODE_SECRET, {"status": "ok", "from": 1})[0] == 200
+    status, node, result = _row(store, "f1")
+    assert (status, node, json.loads(result)["from"]) == ("done", "node_2", 2)
+    _queue(store, "f2", split="test")
+    assert _take(url, NODE_SECRET, "f2") == (0, 0, 1)
+
+
+def test_a_returned_nodes_result_stands_if_it_is_first(stranded):
+    store, url, _ = stranded
+    _take(url, "bmbn_2", "f1")
+    _req(url, "/v1/node/results/f1", NODE_SECRET, {"status": "ok", "from": 1})
+    _hello(url, "bmbn_2", held=["f1"])
+    _req(url, "/v1/node/results/f1", "bmbn_2", {"status": "ok", "from": 2})
+    _hello(url, "bmbn_2")
+    status, node, result = _row(store, "f1")
+    assert (status, node, json.loads(result)["from"]) == ("done", "node_1", 1)
+    assert _req(url, "/v1/node/next", "bmbn_2")[0] == 204
+
+
+@pytest.mark.parametrize("why", ["checked in", "hub just started", "blocked", "not accepting", "not asked for",
+                                 "sealed name", "sealed data"])
+def test_a_job_stays_with_its_node(stranded, why):
+    store, url, handler = stranded
+    path = "/v1/node/next"
+    if why == "checked in":
+        _silent(store, "node_1", hub_mod.DEAD_NODE_S - 60)
+    elif why == "hub just started":
+        handler.started = time.time()
+    elif why == "blocked":
+        _hello(url, "bmbn_2", blocked={"t": "not approved"})
+    elif why == "not accepting":
+        _hello(url, "bmbn_2", accepting=False)
+    elif why == "not asked for":
+        path += "?tasks=u"
+    else:
+        sealed = "name='sealed-x'" if why == "sealed name" else "confidential='{}'"
+        store.q(f"UPDATE nodes SET {sealed} WHERE id='node_1'")
+    assert _req(url, path, "bmbn_2")[0] == 204
+    assert _row(store, "f1")[:2] == ("assigned", "node_1")
+
+
+def test_a_one_node_tasks_job_waits_for_its_node(stranded):
+    store, url, _ = stranded
+    store.q("UPDATE node_tasks SET task='u' WHERE node_id='node_2'")
+    assert _req(url, "/v1/node/next", "bmbn_2")[0] == 204
+    assert _row(store, "f1")[:2] == ("assigned", "node_1")
+
+
+def test_a_dead_nodes_family_moves_together(stranded):
+    store, url, _ = stranded
+    for n in ("node_1", "node_2"):
+        store.q("INSERT INTO node_tasks VALUES ('u', ?, NULL)", (n,))
+    store.add_submission("fam", ["u"], "a1", _bundle()[0], family=True, final=False)
+    store.q("UPDATE submissions SET status='assigned', node_id='node_1', split='test' WHERE group_id='fam'")
+    code, job = _req(url, "/v1/node/next", "bmbn_2")
+    assert code == 200 and job["siblings"] == 1

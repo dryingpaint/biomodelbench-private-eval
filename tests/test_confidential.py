@@ -46,20 +46,64 @@ def test_unpack_rejects_unsafe_members(tmp_path, name):
         conf.unpack(buf.getvalue(), tmp_path / "t", tmp_path / "d")
 
 
-def test_pack_stores_a_file_shared_by_both_halves_as_two_files(tmp_path):
+@pytest.mark.parametrize("stream", [False, True])
+def test_pack_stores_a_file_shared_by_both_halves_as_two_files(tmp_path, stream):
     """prepare hard-links pass-through files (data.include) into the validation and the test
     half. tar would store the second as a link, and the sealed node refuses links."""
     task, data = tmp_path / "task", tmp_path / "data"
     task.mkdir()
     (task / "contract.yaml").write_text("id: t\n")
+    (task / "unlisted.txt").write_text("not in the streaming manifest")
     for half in ("inputs_validation", "inputs_test"):
         (data / half / "structures").mkdir(parents=True)
-    (data / "inputs_validation" / "structures" / "a.pdb").write_text("ATOM")
-    os.link(data / "inputs_validation" / "structures" / "a.pdb", data / "inputs_test" / "structures" / "a.pdb")
-    node = conf.unpack(conf.pack(task, data, {"task": "t"}), tmp_path / "t", tmp_path / "d")
+    validation = "inputs_validation/structures/a.pdb"
+    test = "inputs_test/structures/a.pdb"
+    (data / validation).write_text("ATOM")
+    os.link(data / validation, data / test)
+    if stream:
+        from bmb_eval.sealed_stream import MAGIC
+        out, key = io.BytesIO(), os.urandom(32)
+        conf.pack_stream(out, task, data, {"task": "t"}, key, b"wrap", ["contract.yaml"])
+        out.seek(len(MAGIC))
+        node = conf.unpack_stream(out, "t", lambda _: key, tmp_path / "t", tmp_path / "d")
+    else:
+        node = conf.unpack(conf.pack(task, data, {"task": "t"}), tmp_path / "t", tmp_path / "d")
     assert node == {"task": "t"}
-    for half in ("inputs_validation", "inputs_test"):
-        assert (tmp_path / "d" / half / "structures" / "a.pdb").read_text() == "ATOM"
+    assert (tmp_path / "t" / "contract.yaml").read_text() == "id: t\n"
+    assert (tmp_path / "t" / "unlisted.txt").exists() == (not stream)
+    restored = tmp_path / "d"
+    assert not (restored / validation).samefile(restored / test)
+    for path in (validation, test):
+        assert (restored / path).read_text() == "ATOM"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("link", [
+    "task/code", "task/code/score.py", "data/inputs", "data/inputs/nested",
+    "data/inputs/nested/file", "data/answers.parquet",
+])
+def test_pack_rejects_links(tmp_path, stream, link):
+    task, data = tmp_path / "task", tmp_path / "data"
+    task.mkdir()
+    data.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "score.py").write_text("not approved")
+    path = tmp_path / link
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.name in ("score.py", "file"):
+        path.symlink_to(outside / "score.py")
+    elif path.name == "answers.parquet":
+        path.symlink_to(outside / "missing")
+    else:
+        path.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="link"):
+        if stream:
+            files = ["code/score.py"] if link.startswith("task/") else []
+            conf.pack_stream(io.BytesIO(), task, data, {"task": "t"},
+                             os.urandom(32), b"wrap", files)
+        else:
+            conf.pack(task, data, {"task": "t"})
 
 
 def test_attestation_rule_trusting_the_release_key():

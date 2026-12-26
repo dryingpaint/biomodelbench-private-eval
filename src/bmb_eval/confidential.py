@@ -35,6 +35,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -68,22 +69,77 @@ def decrypt(dek: bytes, blob: bytes, aad: str) -> bytes:
     return AESGCM(dek).decrypt(blob[:12], blob[12:], aad.encode())
 
 
+@contextlib.contextmanager
+def _bundle_dir(name, parent=None):
+    """Pin each directory while walking it; never follow links between checks and reads."""
+    if stat.S_ISLNK(os.lstat(name, dir_fd=parent).st_mode):
+        raise ValueError("link in approved data or task")
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _write_bundle(tar, task_dir, data_dir, node, task_files=None):
+    def add(parent, name, arcname, *, file_only=False):
+        info = os.lstat(name, dir_fd=parent)
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError("link in approved data or task")
+        member = tarfile.TarInfo(arcname)
+        if stat.S_ISDIR(info.st_mode) and not file_only:
+            with _bundle_dir(name, parent) as directory:
+                if arcname.startswith("data/"):
+                    member.type = tarfile.DIRTYPE
+                    member.mode = 0o755
+                    tar.addfile(member)
+                for child in sorted(os.listdir(directory)):
+                    if child != "__pycache__" or arcname.startswith("data/"):
+                        add(directory, child, f"{arcname}/{child}")
+            return
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("expected regular file or directory")
+        # prepare hard-links pass-through files into both splits. Emit an independent
+        # regular member from each open file, without enabling tar's link traversal.
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(name, flags, dir_fd=parent), "rb") as src:
+            if not os.path.samestat(info, os.fstat(src.fileno())):
+                raise ValueError("file changed during packaging")
+            member.size = info.st_size
+            tar.addfile(member, src)
+
+    with _bundle_dir(task_dir) as root:
+        if task_files is None:
+            for name in sorted(os.listdir(root)):
+                if name != "__pycache__":
+                    add(root, name, f"task/{name}")
+        else:
+            for name in task_files:
+                path = Path(name)
+                if not path.parts or path.is_absolute() or ".." in path.parts:
+                    raise ValueError("invalid task file name")
+                with contextlib.ExitStack() as stack:
+                    parent = root
+                    for part in path.parts[:-1]:
+                        parent = stack.enter_context(_bundle_dir(part, parent))
+                    add(parent, path.name, f"task/{path.as_posix()}", file_only=True)
+
+    with _bundle_dir(data_dir) as root:
+        present = set(os.listdir(root))
+        for name in ("inputs_validation", "inputs_test", "inputs", "answers.parquet", "answers_files"):
+            if name in present:
+                add(root, name, f"data/{name}")
+    raw = json.dumps(node).encode()
+    ti = tarfile.TarInfo("node.json")
+    ti.size = len(raw)
+    tar.addfile(ti, io.BytesIO(raw))
+
+
 def pack(task_dir: Path, data_dir: Path, node: dict) -> bytes:
     """The sealed bundle's plaintext: a gzipped tar of task/, data/ and node.json."""
     buf = io.BytesIO()
-    # dereference: prepare hard-links a pass-through file into both halves of a split, and tar
-    # would store the second as a link, which unpack refuses. Each copy goes in as a file.
-    with tarfile.open(fileobj=buf, mode="w:gz", dereference=True) as tar:
-        for p in sorted(task_dir.rglob("*")):
-            if p.is_file() and "__pycache__" not in p.parts:
-                tar.add(p, f"task/{p.relative_to(task_dir).as_posix()}")
-        for name in ("inputs_validation", "inputs_test", "inputs", "answers.parquet", "answers_files"):
-            if (data_dir / name).exists():
-                tar.add(data_dir / name, f"data/{name}")
-        raw = json.dumps(node).encode()
-        ti = tarfile.TarInfo("node.json")
-        ti.size = len(raw)
-        tar.addfile(ti, io.BytesIO(raw))
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        _write_bundle(tar, task_dir, data_dir, node)
     return buf.getvalue()
 
 
@@ -128,28 +184,8 @@ def pack_stream(out, task_dir, data_dir, node, key, wrapped, task_files):
     from .sealed_stream import Writer
     enc = Writer(out, node["task"], key, wrapped)
     with gzip.GzipFile(fileobj=enc, mode="wb", compresslevel=1, mtime=0) as gz, \
-            tarfile.open(fileobj=gz, mode="w|", bufsize=256 << 10, dereference=True) as tar:
-        def add(path, name, base):
-            if path.is_symlink() or not path.resolve().is_relative_to(base.resolve()):
-                raise ValueError("link in approved data or task")
-            if not path.is_dir() and not path.is_file():
-                raise ValueError("expected regular file or directory")
-            tar.add(path, name, recursive=False)
-        for name in sorted(task_files):
-            if Path(name).is_absolute() or ".." in Path(name).parts:
-                raise ValueError("invalid task file name")
-            add(task_dir / name, "task/" + name, task_dir)
-        for name in ("inputs_validation","inputs_test","inputs","answers.parquet","answers_files"):
-            top = data_dir / name
-            if top.exists():
-                add(top, "data/" + name, data_dir)
-                if top.is_dir():
-                    for path in sorted(top.rglob("*")):
-                        add(path, "data/" + path.relative_to(data_dir).as_posix(), data_dir)
-        raw = json.dumps(node).encode()
-        ti = tarfile.TarInfo("node.json")
-        ti.size = len(raw)
-        tar.addfile(ti, io.BytesIO(raw))
+            tarfile.open(fileobj=gz, mode="w|", bufsize=256 << 10) as tar:
+        _write_bundle(tar, task_dir, data_dir, node, sorted(task_files))
     enc.finish()
 
 

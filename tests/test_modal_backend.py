@@ -675,6 +675,7 @@ def test_rate_limits_keep_the_last_good_check_and_back_off(modal_connected):
     cfg, *_, fm = modal_connected
     w = Worker(cfg)
     assert w.accepting()                                   # a full, successful check
+    w._verify_thread.join(30)                              # its calls in the background aren't counted below
     fm.rate_limit = 10 ** 6                                # Modal says ResourceExhausted to everything
     w._modal_verified = 0.0                                # the hourly volume check is due too
     _due(w)
@@ -889,7 +890,7 @@ def two_tasks(modal_connected, provider_files, tmp_path):  # noqa: F811
 def _change_answers(cfg, task):
     import pandas as pd
     p = cfg.tasks[task].answers
-    pd.read_parquet(p).iloc[:-1].to_parquet(p)
+    pd.read_parquet(p).iloc[::-1].to_parquet(p)      # not fewer rows: every input needs its answer
 
 
 def _submit(agent, task, bundle=EXAMPLE_BUNDLE):

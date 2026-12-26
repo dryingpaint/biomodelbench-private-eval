@@ -81,7 +81,8 @@ def test_connect_syncs_and_an_agent_gets_scores(modal_connected):
     fp = json.loads(approval.lock_path(cfg).read_text())
     assert fp["sandbox"]["modal"]["environment"] == "bmb-eval"
     assert fp["sandbox"]["image_id"] == "im-fake0001"
-    assert fp["sandbox"]["modal"]["manifest"] == modal_sync.local_manifest_hash(cfg) != "missing"
+    uploaded = modal_sync.task_digest(modal_sync.local_manifest(cfg), "split_task")
+    assert fp["tasks"]["split_task"]["uploaded"] == uploaded != "missing"
     w = Worker(cfg)
     assert w.accepting()
     w.step()
@@ -272,18 +273,19 @@ def test_infra_failures_requeue_the_job_uncounted_then_alert(modal_connected, mo
     sid = agent.submit_async("split_task", EXAMPLE_BUNDLE)["submission_id"]
     fm.fail_creates = 10 ** 6                                      # Modal is down
     for n in range(MAX_INFRA_REQUEUES):
-        w._infra_pause_until = 0                                    # (the back-off has passed)
+        w._infra_pause_until, w._task_pause = 0, {}                 # (the back-off has passed)
         w.drain(max_s=60)
         # Handed back, uncounted: no quota used, the hub has it queued again.
         assert w.store.count_today("agent-modal", "split_task") == 0 and not w.store.has(sid)
         assert store.q("SELECT status FROM submissions WHERE id=?", (sid,), one=True)[0] == "queued"
         assert agent.status(sid)["status"] == "pending"
-        assert w._infra_pause_until > time.time()                  # no new work for a while
+        assert w._task_pause["split_task"] > time.time()           # none of its jobs for a while
+        assert (w._infra_pause_until > time.time()) == (n == 1)     # at the threshold: no jobs at all
         w.drain(max_s=5)
         assert not w.store.has(sid)
     assert [k for k, _ in sent] == ["infra"]                        # alerted at the threshold
     fm.fail_creates = 0                                             # Modal is back
-    w._infra_pause_until = 0
+    w._infra_pause_until, w._task_pause = 0, {}
     w.drain(max_s=60)
     assert agent.status(sid)["result"]["status"] == "ok"
     assert w.store.count_today("agent-modal", "split_task") == 1
@@ -296,7 +298,7 @@ def test_requeues_are_bounded_per_job(modal_connected):
     sid = agent.submit_async("split_task", EXAMPLE_BUNDLE)["submission_id"]
     fm.fail_creates = 10 ** 6
     for _ in range(MAX_INFRA_REQUEUES + 1):
-        w._infra_pause_until = 0
+        w._infra_pause_until, w._task_pause = 0, {}
         w.drain(max_s=60)
     res = agent.status(sid)
     assert res["status"] == "done" and res["result"]["error"]["code"] == "infra_error"
@@ -488,17 +490,24 @@ def test_kill_all_by_tag(modal_connected):
     assert all(s.poll() is not None for s in mine) and other.poll() is None
 
 
+def store_view(store):
+    return store.operator_status()["nodes"][0]
+
+
 def test_manifest_drift_stops_accepting(modal_connected):
-    cfg, *_, fm = modal_connected
+    cfg, store, *_, fm = modal_connected
     w = Worker(cfg)
     assert w.accepting()
     meta = fm.volume_dir("bmb-eval", modal_backend.vol_name(cfg.modal.volume_prefix, "meta")) / "MANIFEST.json"
     m = json.loads(meta.read_text())
-    m["tasks"]["split_task"]["answers"] = "0" * 64
+    m["tasks"]["split_task"]["data"]["answers"] = "0" * 64
     meta.write_text(json.dumps(m))
     w._accepting, w._modal_next_check = (0.0, False), 0.0
     assert not w.accepting()
     assert modal_sync.drift(cfg)
+    assert store_view(store)["blocked"] == {}
+    w.step()                                                # tells the hub which task, and why
+    assert "isn't the approved data" in store_view(store)["blocked"]["split_task"]
     # Restored by a sync of the approved data.
     modal_sync.sync(cfg, say=lambda *a: None)
     w._accepting, w._modal_next_check = (0.0, False), 0.0
@@ -516,10 +525,10 @@ def _after_volume_check(w):
 
 def test_volume_changed_behind_the_manifest_is_found(modal_connected):
     cfg, *_, fm = modal_connected
-    assert modal_sync.verify(cfg) == []
+    assert modal_sync.verify(cfg) == {}
     ans = fm.volume_dir("bmb-eval", modal_backend.vol_name(cfg.modal.volume_prefix, "split_task", "ans"))
     (ans / "extra.csv").write_text("x")
-    assert any("1 unexpected" in p for p in modal_sync.verify(cfg, max_age_s=0))
+    assert "1 unexpected" in modal_sync.verify(cfg, max_age_s=0)["split_task"]
     w = Worker(cfg)
     _after_volume_check(w)
     assert not w.accepting()
@@ -666,11 +675,12 @@ def test_rate_limits_keep_the_last_good_check_and_back_off(modal_connected):
     cfg, *_, fm = modal_connected
     w = Worker(cfg)
     assert w.accepting()                                   # a full, successful check
+    w._verify_thread.join(30)                              # its calls in the background aren't counted below
     fm.rate_limit = 10 ** 6                                # Modal says ResourceExhausted to everything
     w._modal_verified = 0.0                                # the hourly volume check is due too
     _due(w)
     assert w.accepting()                                   # couldn't check: the last answer stands
-    assert not _events(cfg, "modal_drift") and len(_events(cfg, "modal_check_failed")) == 1
+    assert not _events(cfg, "tasks_blocked") and len(_events(cfg, "modal_check_failed")) == 1
     assert w._modal_next_check - time.time() >= 60 * 0.75  # backs off rather than retrying at once
     calls = fm.api_calls
     for _ in range(5):                                     # the node loop asks again and again
@@ -684,7 +694,7 @@ def test_rate_limits_keep_the_last_good_check_and_back_off(modal_connected):
     fm.rate_limit = 0                                      # Modal answers again
     _due(w)
     assert w.accepting() and w._modal_check_failures == 0
-    assert _events(cfg, "modal_check_recovered") and not _events(cfg, "modal_drift")
+    assert _events(cfg, "modal_check_recovered") and not _events(cfg, "tasks_blocked")
     assert w._modal_next_check - time.time() > 200         # then the regular interval
     calls = fm.api_calls
     w._accepting = (0.0, False)
@@ -712,7 +722,7 @@ def test_volume_check_runs_in_the_background_and_its_failures_stop_nothing(modal
     assert w.accepting()
     w._verify_thread.join(30)
     _due(w)
-    assert w.accepting() and _events(cfg, "modal_verify_failed") and not _events(cfg, "modal_drift")
+    assert w.accepting() and _events(cfg, "modal_verify_failed") and not _events(cfg, "tasks_blocked")
 
 
 def test_no_check_yet_means_no_work_but_no_drift(modal_connected):
@@ -720,7 +730,7 @@ def test_no_check_yet_means_no_work_but_no_drift(modal_connected):
     fm.rate_limit = 10 ** 6
     w = Worker(cfg)
     assert not w.accepting()                               # never checked: don't run anything
-    assert not _events(cfg, "modal_drift")
+    assert not _events(cfg, "tasks_blocked")
     fm.rate_limit = 0
     _due(w)
     assert w.accepting()
@@ -743,7 +753,7 @@ def test_rate_limited_listings_are_retried_and_paced(modal_connected, monkeypatc
                 seen[0] -= 1
     monkeypatch.setattr(fake_modal.FakeVolume, "listdir", counting)
     fm.rate_limit = 5                                      # a burst of rate limits, then answers
-    assert modal_sync.verify(cfg, max_age_s=0) == []
+    assert modal_sync.verify(cfg, max_age_s=0) == {}
     assert fm.rate_limit == 0 and peak[0] <= modal_sync.LIST_CONCURRENCY
 
 
@@ -756,7 +766,7 @@ def test_a_cut_short_verification_resumes_and_real_drift_still_counts(modal_conn
     with pytest.raises(modal_sync.ModalCheckError):
         modal_sync.verify(cfg, max_age_s=0)
     calls = fm.api_calls
-    assert modal_sync.verify(cfg) == []                    # only the two that failed are listed again
+    assert modal_sync.verify(cfg) == {}                    # only the two that failed are listed again
     assert fm.api_calls - calls == 2 < len(vols)
     # A listing that answers and differs is drift, even when others couldn't be listed
     # (here the first volume, -ans, is rate-limited; -val has changed).
@@ -764,12 +774,12 @@ def test_a_cut_short_verification_resumes_and_real_drift_still_counts(modal_conn
     (val / "extra.csv").write_text("x")
     fm.rate_limit = 1
     problems = modal_sync.verify(cfg, max_age_s=0)
-    assert problems == [f"{modal_backend.vol_name(cfg.modal.volume_prefix, 'split_task', 'val')}: "
-                        "1 unexpected, 0 missing, 0 changed file(s)"]
+    assert problems == {"split_task": "split_task-val: "
+                        "1 unexpected, 0 missing, 0 changed file(s)"}
     w = Worker(cfg)
     fm.rate_limit = 0
     _after_volume_check(w)
-    assert not w.accepting() and _events(cfg, "modal_drift")
+    assert not w.accepting() and _events(cfg, "tasks_blocked")
 
 
 def test_modal_sync_verify_reports_couldnt_check_not_drift(modal_connected, capsys):
@@ -863,3 +873,158 @@ def test_a_request_modal_refuses_fails_fast_uncounted_with_an_alert(modal_big_fi
     assert "modal_infra_failure" not in events and "job_requeued_infra" not in events
     assert w.store.count_final("split_task") == 0             # the final isn't used up
     assert any("refused" in s for k, s in sent if k == "infra")
+
+
+# ------------------------------------- one task's trouble stays that task's
+
+@pytest.fixture
+def two_tasks(modal_connected, provider_files, tmp_path):  # noqa: F811
+    """The connected Modal node, serving a second task too."""
+    cfg, store, url, agent, fm = modal_connected
+    code, _ = store.add_enrollment(_split_task(tmp_path / "b", name="other"))
+    cfg = _connect(cfg.path.parent, url, code, provider_files[0])
+    assert set(cfg.tasks) == {"split_task", "other"}
+    return cfg, store, agent, fm
+
+
+def _change_answers(cfg, task):
+    import pandas as pd
+    p = cfg.tasks[task].answers
+    pd.read_parquet(p).iloc[::-1].to_parquet(p)      # not fewer rows: every input needs its answer
+
+
+def _submit(agent, task, bundle=EXAMPLE_BUNDLE):
+    return agent.submit_async(task, bundle)["submission_id"]
+
+
+def test_one_tasks_changed_data_stops_only_that_task(two_tasks, capsys):
+    """2026-12-26: one task's answers were corrected and approved without uploading them, and
+    the node refused all 152 tasks for 33 minutes."""
+    cfg, store, agent, fm = two_tasks
+    w = Worker(cfg)
+    w.step()
+    _change_answers(cfg, "other")
+    _due(w)
+    held, fine = _submit(agent, "other"), _submit(agent, "split_task")   # the blocked one is first
+    w.drain(max_s=60)
+    assert agent.status(fine)["result"]["status"] == "ok"
+    assert agent.status(held)["status"] == "pending" and not w.store.has(held)
+    node = store_view(store)
+    assert node["accepting"] and list(node["blocked"]) == ["other"] and node["why"] is None
+    assert {t["contract"]["id"]: t["node"] for t in agent.tasks()["tasks"]} == {"split_task": "online",
+                                                                                 "other": "paused"}
+    w._live_written = 0.0
+    w.step()
+    capsys.readouterr()
+    cli.main(["--config", str(cfg.path), "status"])
+    assert "yes, except 1 task(s):" in (out := capsys.readouterr().out) and "other: its settings or data" in out
+    # Approving uploads it first, and only it.
+    (cfg.state_dir / "live.json").unlink()                     # (don't wait for a running node)
+    listed = fm.api_calls
+    cli.main(["--config", str(cfg.path), "approve"])
+    assert "uploading the changed data of other" in capsys.readouterr().out
+    assert fm.api_calls - listed <= 4                          # not every volume of both tasks
+    assert modal_sync.drift(cfg) == {} and not approval.diff(cfg)
+    _due(w)
+    w.drain(max_s=60)
+    assert agent.status(held)["result"]["status"] == "ok" and store_view(store)["blocked"] == {}
+
+
+def test_a_changed_sandbox_setting_still_stops_every_task(two_tasks):
+    cfg, store, agent, fm = two_tasks
+    lock = approval.lock_path(cfg)
+    fp = json.loads(lock.read_text())
+    fp["node_code"] = "0" * 64
+    lock.write_text(json.dumps(fp))
+    w = Worker(cfg)
+    w.step()
+    assert not w.accepting() and not store_view(store)["accepting"]
+    assert "not approved" in store_view(store)["why"]
+
+
+def test_status_says_unknown_when_the_node_is_silent(modal_connected, capsys):
+    cfg, *_ = modal_connected
+    cli.main(["--config", str(cfg.path), "status"])
+    assert "accepting   UNKNOWN" in capsys.readouterr().out
+    w = Worker(cfg)
+    w.step()
+    cli.main(["--config", str(cfg.path), "status"])
+    assert "accepting   yes" in capsys.readouterr().out
+
+
+def test_a_shared_volume_is_part_of_every_task_that_mounts_it():
+    m = {"tasks": {"a": {"data": 1, "volumes": ["a-in", "sh"]}, "b": {"data": 1, "volumes": ["b-in"]}},
+         "volumes": {"a-in": {}, "b-in": {}, "sh": {"blob": [1, "x"]}}}
+    before = {t: modal_sync.task_digest(m, t) for t in "ab"}
+    m["volumes"]["sh"]["blob"] = [1, "y"]
+    assert modal_sync.task_digest(m, "a") != before["a"] and modal_sync.task_digest(m, "b") == before["b"]
+
+
+def test_a_lost_sandbox_pauses_its_task_and_a_wave_counts_once(two_tasks):
+    cfg, store, agent, fm = two_tasks
+    w = Worker(cfg)
+    w.step()
+    w._started = {"s1": 1.0, "s2": 1.0, "s3": 1.0, "s4": 1.0}       # running together
+    for sid in list(w._started):
+        assert w._requeue_lost(sid, "other", SandboxLost("gone"))
+    assert w.store.count("consecutive_sandbox_lost") == 1 and w._infra_pause_until == 0
+    assert w._open_tasks() == ["split_task"]
+    sid = _submit(agent, "split_task")
+    w.drain(max_s=60)
+    assert agent.status(sid)["result"]["status"] == "ok"
+
+
+# --------------------------------- model files Modal has aren't downloaded again
+
+def _bytes_fetched(cfg):
+    return [e["bytes"] for e in _events(cfg, "job_downloaded")]
+
+
+def test_a_bundle_on_modal_is_not_downloaded_again(two_tasks):
+    cfg, store, agent, fm = two_tasks
+    w = Worker(cfg)
+    w.cfg.cache_gb = 0                                         # nothing stays on this machine
+    for task in ("split_task", "other", "split_task"):
+        sid = _submit(agent, task)
+        w.drain(max_s=60)
+        assert agent.status(sid)["result"]["status"] == "ok"
+    assert len(_bytes_fetched(cfg)) == 1 and len(_stage_records(fm, "stage")) == 1
+    # Nor by a node that has restarted, which stages it afresh from Modal's copy.
+    w = Worker(cfg)
+    w.runner.sandbox.learn_blobs()
+    sid = _submit(agent, "other")
+    w.drain(max_s=60)
+    assert agent.status(sid)["result"]["status"] == "ok"
+    assert len(_bytes_fetched(cfg)) == 1 and len(_stage_records(fm, "stage")) == 2
+
+
+def test_model_files_gone_from_modal_are_downloaded_after_a_hand_back(modal_connected):
+    cfg, store, url, agent, fm = modal_connected
+    w = Worker(cfg)
+    w.cfg.cache_gb = 0
+    first = _submit(agent, "split_task")
+    w.drain(max_s=60)
+    w = Worker(cfg)
+    w.cfg.cache_gb = 0
+    w.runner.sandbox.learn_blobs()
+    blobs = fm.volume_dir("bmb-eval", modal_backend.vol_name(cfg.modal.volume_prefix, "blobs"))
+    for f in blobs.iterdir():
+        f.unlink()
+    sid = _submit(agent, "split_task")
+    w.drain(max_s=60)
+    assert agent.status(sid)["status"] == "pending"             # handed back, uncounted
+    w._task_pause = {}
+    w.drain(max_s=60)
+    assert agent.status(first)["result"]["status"] == agent.status(sid)["result"]["status"] == "ok"
+    assert len(_bytes_fetched(cfg)) == 2
+
+
+def test_executable_files_stay_executable_from_modals_copy(modal_connected, tmp_path):
+    cfg, *_ = modal_connected
+    from bmb_eval.blobs import BlobCache
+    sb = Runner(cfg).sandbox
+    sb.use_manifest(tmp_path, [{"path": "./bin/tool", "sha256": "a" * 64, "size": 1, "executable": True},
+                               {"path": "a.py", "sha256": "b" * 64, "size": 2}], BlobCache(tmp_path / "c"))
+    assert [(f["path"], f.get("executable")) for f in sb._bundle_files(tmp_path)] == [("a.py", None), ("bin/tool", True)]
+    sb.drop_manifest(tmp_path)
+    assert not sb._manifests

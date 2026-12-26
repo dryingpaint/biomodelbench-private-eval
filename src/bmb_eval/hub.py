@@ -97,6 +97,7 @@ DOWNLOADS = {"uv": "https://github.com/astral-sh/uv/releases/download",
 DOWNLOAD_RE = re.compile(r"/dl/(uv|python)/([A-Za-z0-9._+-]{1,40})/([A-Za-z0-9._+-]{1,160})")
 MAX_DOWNLOAD = 512 << 20
 MAX_JSON_BYTES = 16 << 20   # manifests of large bundles can be a few MB
+MAX_CLAIM_TASKS = 500     # task names in one claim
 MAX_HELLO_BYTES = 4 << 20   # a node's hello carries every task's public contract (~2-6 KB each)
 MAX_RESULT_BYTES = 64 << 10
 MAX_PACKAGE_BYTES = 16 << 20   # a task folder: contract, scorer, labels, small reference files
@@ -425,7 +426,9 @@ class HubStore:
                                      ("submissions", "kind", "TEXT NOT NULL DEFAULT 'agent'"),
                                      ("submissions", "manifest_id", "TEXT"),
                                      # 1: a code that adds another node to a task (add_node_code)
-                                     ("enrollments", "extra", "INTEGER NOT NULL DEFAULT 0")]:
+                                     ("enrollments", "extra", "INTEGER NOT NULL DEFAULT 0"),
+                                     # {"why": why it takes no work, "tasks": {task it won't run: why}}
+                                     ("nodes", "blocked", "TEXT")]:
                 if col not in _columns(db, table):
                     db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
             if "manifest" in _columns(db, "submissions"):
@@ -499,8 +502,10 @@ class HubStore:
         """Nodes, the submission queue by task/split/status, the latest submissions, families
         and connect codes."""
         nodes = []
-        for nid, name, seen, acc in self.q("SELECT id, name, last_seen, accepting FROM nodes"):
+        for nid, name, seen, acc, b in self.q("SELECT id, name, last_seen, accepting, blocked FROM nodes"):
+            b = json.loads(b or "{}")
             nodes.append({"id": nid, "name": name, "last_seen": seen, "accepting": bool(acc),
+                          "why": b.get("why"), "blocked": b.get("tasks") or {},
                           "tasks": [r[0] for r in self.q("SELECT task FROM node_tasks WHERE node_id=?", (nid,))]})
         subs = [{"task": t, "split": sp, "status": st, "n": n, "oldest_created": oc}
                 for t, sp, st, n, oc in self.q("SELECT task, split, status, COUNT(*), MIN(created) "
@@ -1397,13 +1402,14 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 return self._err(401, "unauthorized", "Missing or invalid token.")
             if p == "/v1/tasks":
                 now = time.time()
-                rows = store.q("SELECT t.task, t.contract, n.last_seen, n.accepting FROM node_tasks t "
+                rows = store.q("SELECT t.task, t.contract, n.last_seen, n.accepting, n.blocked FROM node_tasks t "
                                "JOIN nodes n ON n.id = t.node_id WHERE t.contract IS NOT NULL")
                 rank = {"offline": 0, "paused": 1, "online": 2}
                 tasks: dict[str, dict] = {}     # a task served by several nodes is listed once
-                for task, c, seen, acc in rows:
+                blocks = {b: set(json.loads(b).get("tasks") or {}) for *_, b in rows if b}
+                for task, c, seen, acc, b in rows:
                     state = ("offline" if not seen or now - seen > ONLINE_S
-                             else "online" if acc else "paused")
+                             else "online" if acc and task not in blocks.get(b, ()) else "paused")
                     if task not in tasks or rank[state] > rank[tasks[task]["node"]]:
                         tasks[task] = {"contract": json.loads(c), "node": state}
                 cap, used = store.budget(agent)
@@ -1629,20 +1635,23 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 return
             if p != "/v1/node/next":
                 return self._err(404, "not_found", "No such endpoint.")
-            # A sibling of a job the node holds (family batching): only that bundle, split and
-            # agent, on the tasks it names.
+            # `tasks`: only jobs of these tasks (a node some of whose tasks are blocked). With
+            # bundle_id, split and submitter: a sibling of a job the node holds (family batching).
             only = {k: urllib.parse.unquote_plus(qs[k]) for k in ("bundle_id", "split", "submitter", "tasks")
                     if k in qs}
             where, args = "", []
             if only:
-                if set(only) != {"bundle_id", "split", "submitter", "tasks"}:
-                    return self._err(400, "invalid", "A sibling claim names bundle_id, split, submitter, tasks.")
-                tasks = [t for t in only["tasks"].split(",") if t][:500]
-                where = (" AND s.manifest_id=? AND s.split=? AND s.agent=? AND s.task IN ("
-                         + ",".join("?" * len(tasks)) + ")")
-                args = [only["bundle_id"], only["split"], only["submitter"], *tasks]
+                if set(only) not in ({"tasks"}, {"bundle_id", "split", "submitter", "tasks"}):
+                    return self._err(400, "invalid", "A claim names tasks, and for a sibling also "
+                                     "bundle_id, split and submitter.")
+                tasks = [t for t in only["tasks"].split(",") if t][:MAX_CLAIM_TASKS]
                 if not tasks:
                     return self._send(204)
+                where = " AND s.task IN (" + ",".join("?" * len(tasks)) + ")"
+                args = [*tasks]
+                if "bundle_id" in only:
+                    where += " AND s.manifest_id=? AND s.split=? AND s.agent=?"
+                    args += [only["bundle_id"], only["split"], only["submitter"]]
             # Claimed in one statement under the write lock: two polls never get one job.
             with store.tx() as db:
                 if node == enable_shared.NODE:
@@ -1688,8 +1697,8 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                     if task in owned:
                         store.q("UPDATE node_tasks SET contract=? WHERE task=? AND node_id=?",
                                 (json.dumps(contract), task, node))
-                store.q("UPDATE nodes SET accepting=? WHERE id=?",
-                        (1 if body.get("accepting") else 0, node))
+                store.q("UPDATE nodes SET accepting=?, blocked=? WHERE id=?",
+                        (1 if body.get("accepting") else 0, _blocked(body, owned), node))
                 st = body.get("status")
                 if isinstance(st, dict) and len(json.dumps(st)) < 8192:
                     store.q("UPDATE nodes SET status=? WHERE id=?", (json.dumps(st), node))
@@ -1737,6 +1746,15 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
 
     Handler.presigner = presigner   # for serve's sweep (main)
     return Handler
+
+
+def _blocked(hello: dict, owned: set[str]) -> str:
+    """What a node's hello says it won't run and why, cut to size for the operator's view."""
+    tasks = hello.get("blocked")
+    tasks = tasks if isinstance(tasks, dict) else {}
+    why = hello.get("why")
+    return json.dumps({"why": str(why)[:300] if why else None,
+                       "tasks": {t: str(r)[:300] for t, r in tasks.items() if t in owned}})
 
 
 def make_blobs(state: Path, public_url: str, bucket: str | None):
@@ -2134,10 +2152,15 @@ def main(argv=None) -> None:
         b = store.setting("last_offsite_backup")
         print("hub.db backup: " + (f"{b['url']}, {(now - b['at']) / 3600:.0f} h ago" if b else
                                    "never (the bmb-hub-backup timer runs `bmb-hub backup` daily)"))
-        for nid, name, seen, acc, st in store.q("SELECT id, name, last_seen, accepting, status FROM nodes"):
+        for nid, name, seen, acc, st, b in store.q(
+                "SELECT id, name, last_seen, accepting, status, blocked FROM nodes"):
             age = f"{int(now - seen)}s ago" if seen else "never"
             tasks = [r[0] for r in store.q("SELECT task FROM node_tasks WHERE node_id=?", (nid,))]
             print(f"node {nid} ({name}) last seen {age}, {'accepting' if acc else 'NOT accepting'}: {tasks}")
+            b = json.loads(b or "{}")
+            for what, why in [("every task", b.get("why")), *(b.get("tasks") or {}).items()]:
+                if why:
+                    print(f"    no work for {what}: {why}")
             for step, kv in sorted((json.loads(st) if st else {}).items(), key=lambda x: x[1].get("at", 0)):
                 fields = ", ".join(f"{k}={v}" for k, v in kv.items() if k not in ("step", "at"))
                 print(f"    {time.strftime('%m-%d %H:%M', time.gmtime(kv.get('at', 0)))} {step}: {fields}")

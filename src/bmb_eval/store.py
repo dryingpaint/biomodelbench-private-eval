@@ -184,6 +184,12 @@ class Store:
             return self.db.execute("SELECT value FROM counters WHERE name=?",
                                    (name,)).fetchone()[0]
 
+    def count(self, name: str) -> int:
+        """A counter's value, unchanged."""
+        with self.lock:
+            row = self.db.execute("SELECT value FROM counters WHERE name=?", (name,)).fetchone()
+            return row[0] if row else 0
+
     # ---------------------------------------------------------------- ladder
 
     def ladder_best(self, submitter: str, task: str, version: int) -> tuple[float, dict] | None:

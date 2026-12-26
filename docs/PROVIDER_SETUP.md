@@ -273,8 +273,8 @@ Large data files are linked rather than copied.
 
 ### Records and changes
 Every evaluation is recorded in `~/bmb-eval/state/` in a tamper-evident audit
-log that stays on your machine. If your data or settings change, the evaluator
-pauses until you approve the change with `~/bmb-eval/bmb-eval approve`.
+log that stays on your machine. If your data or settings change, evaluations on
+that data (all of them, for a change in the evaluator itself) pause until you approve the change with `~/bmb-eval/bmb-eval approve`.
 
 ### Alerts
 Alerts are optional. To be notified of security events or problems, put a

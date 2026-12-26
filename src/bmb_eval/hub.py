@@ -657,16 +657,27 @@ class HubStore:
 
     def agent_submissions(self, agent: str) -> list[dict]:
         """Every validation submission of one attempt, oldest first: a family submission once,
-        with each dataset's result, in group_view's shape plus `created`. Operator only (the run
-        pages chart an attempt's submissions from the hub's records, not from its own log)."""
+        with each dataset's result, in group_view's shape plus `created`. Operator only.
+        The optional `manifest_id` identifies the submitted bundle, not a released score.
+        Include it only for an unambiguous, committed validation submission."""
         groups = self.q("SELECT COALESCE(group_id, id), MIN(created) FROM submissions WHERE agent=? "
                         "AND split='validation' AND status NOT IN ('uploading', 'uploading_final') "
                         "GROUP BY COALESCE(group_id, id) ORDER BY MIN(created)", (agent,))
         out = []
         for gid, created in groups:
-            rows = self.q("SELECT task, status, result FROM submissions WHERE COALESCE(group_id, id)=? "
+            rows = self.q("SELECT task, status, result, manifest_id, group_id FROM submissions "
+                          "WHERE COALESCE(group_id, id)=? "
                           "AND agent=? AND split='validation' ORDER BY task", (gid, agent))
-            out.append({**_summary(gid, rows), "created": created})
+            view = {**_summary(gid, [r[:3] for r in rows]), "created": created}
+            # Read identity and results together. Never pick one child's manifest for
+            # mixed groups, duplicate tasks or a standalone id colliding with a group.
+            mid = rows[0][3] if rows else None
+            if (isinstance(mid, str) and re.fullmatch(r"[0-9a-f]{64}", mid)
+                    and len(set(view["tasks"])) == len(rows)
+                    and all(r[1] in ("queued", "assigned", "done") and r[3:] == rows[0][3:]
+                            for r in rows)):
+                view["manifest_id"] = mid
+            out.append(view)
         return out
 
     def all_submissions(self, after: int = 0, limit: int = 2000) -> dict:

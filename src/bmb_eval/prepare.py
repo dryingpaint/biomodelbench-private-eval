@@ -192,6 +192,16 @@ def prepare(c: Contract, data: Path, dest: Path) -> tuple[Path, Path, int]:
     return final, dest / "answers.parquet", len(df)
 
 
+def split_labels(answers: pd.DataFrame, column: str) -> pd.Series:
+    """Validate the whole fixed split before selecting either partition."""
+    values = answers[column].astype(str).str.strip().str.lower()
+    bad = (~values.isin(["validation", "test"])).sum()
+    if bad:
+        raise DataError([f"Column '{column}' must be 'validation' or 'test' "
+                         f"on every row; {bad} invalid row(s)."])
+    return values
+
+
 def apply_split(c: Contract, dest: Path) -> tuple[Path, Path, int, int]:
     """Split dest/inputs/ into dest/inputs_validation/ and dest/inputs_test/.
 
@@ -210,11 +220,7 @@ def apply_split(c: Contract, dest: Path) -> tuple[Path, Path, int, int]:
         # Fixed split from the provider's own column (it lives with the answers).
         ans = pd.read_parquet(dest / "answers.parquet", columns=[*c.key, c.split.by_column])
         akeys = ans[c.key].astype(str).agg("\x1f".join, axis=1)
-        values = ans[c.split.by_column].astype(str).str.strip().str.lower()
-        bad = sorted(set(values) - {"validation", "test"})
-        if bad:
-            raise DataError([f"Column '{c.split.by_column}' must be 'validation' or 'test' "
-                             f"on every row; found {bad[:3]}."])
+        values = split_labels(ans, c.split.by_column)
         groups = keys
         assignment = dict(zip(akeys, values))
     else:

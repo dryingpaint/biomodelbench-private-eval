@@ -9,10 +9,11 @@ modal_backend.py for the layout), then writes:
   hashes, exactly as approval.fingerprint computes them, and every uploaded
   file's size and sha256 per volume.
 
-The approval fingerprint holds the manifest's hash, so `bmb-eval approve`
-approves the data as uploaded, and the node stops accepting work when the
-manifest on Modal differs from the approved one (drift()), or when a volume's
-files differ from the manifest (verify(), at start and hourly).
+The approval fingerprint holds each task's part of the manifest (task_digest), so
+`bmb-eval approve` approves the data as uploaded, and the node stops taking a
+task's jobs when its part on Modal differs from the approved one (drift()), or
+when one of its volumes' files differ from the manifest (verify(), at start and
+hourly).
 
 Large files (SHARED_MIN_BYTES and up) that both halves of a task see (pass-
 through files, such as the reference genome every genomic task links in) go
@@ -24,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 
 from . import approval, audit, modal_backend
@@ -31,12 +33,14 @@ from .modal_backend import modal_dir, vol_name
 
 SHARED_MIN_BYTES = 256 << 20
 MANIFEST = "MANIFEST.json"
+LINKS = ".bmb_links.json"        # in an inputs volume: which of its files are shared ones
 # Modal rate-limits its API (ResourceExhaustedError when ~100 volumes are listed at once).
 LIST_TRIES = 6                  # attempts per call, with exponential back-off and jitter
 LIST_BACKOFF_S = 1.0            # first back-off; doubles each time, capped at LIST_BACKOFF_MAX_S
 LIST_BACKOFF_MAX_S = 30.0
 LIST_CONCURRENCY = 4            # volumes listed at once
-VERIFY_MAX_AGE_S = 3600         # a volume verified this recently (same manifest) isn't listed again
+VERIFY_MAX_AGE_S = 3600         # a volume verified this recently (same files) isn't listed again
+ALL = "*"                       # in drift() and verify(): a problem that concerns every task
 
 
 class ModalCheckError(Exception):
@@ -138,11 +142,18 @@ def plan(cfg) -> tuple[dict, list[dict], dict]:
     return vols, entries, shared
 
 
-def build_manifest(cfg, vols: dict) -> dict:
+def task_volumes(cfg, entries: list[dict], tid: str) -> list[str]:
+    """Every volume a task's stages may mount: its own, and the large shared files'."""
+    mine = [e for e in entries if e["task"] == tid]
+    return sorted({e["volume"] for e in mine} | {vol_name(cfg.modal.volume_prefix, "sh", sha[:16])
+                                                 for e in mine for sha in (e.get("links") or {}).values()})
+
+
+def build_manifest(cfg, vols: dict, entries: list[dict]) -> dict:
     fp = approval.fingerprint_tasks(cfg)
     return {
         "environment": cfg.modal.environment,
-        "tasks": fp,
+        "tasks": {t: {"data": fp[t], "volumes": task_volumes(cfg, entries, t)} for t in fp},
         "volumes": {v: {rel: [f.stat().st_size, approval._file_hash(f)] for rel, f in sorted(files.items())}
                     for v, files in sorted(vols.items())},
     }
@@ -152,52 +163,99 @@ def manifest_bytes(m: dict) -> bytes:
     return (json.dumps(m, indent=1, sort_keys=True) + "\n").encode()
 
 
-def local_manifest_hash(cfg) -> str:
-    p = modal_dir(cfg) / MANIFEST
-    return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else "missing"
+def local_manifest(cfg) -> dict:
+    try:
+        return json.loads((modal_dir(cfg) / MANIFEST).read_text())
+    except (OSError, ValueError):
+        return {}
 
 
-def sync(cfg, modal_mod=None, say=print) -> dict:
-    """Upload what changed; write the mount table and the manifest (local and on Modal)."""
+def task_digest(manifest: dict, tid: str) -> str:
+    """Hash of everything a manifest says about one task: its data's hashes and every file
+    in every volume its stages mount."""
+    try:
+        t = manifest["tasks"][tid]
+        part = {"data": t["data"], "volumes": {v: manifest["volumes"][v] for v in t["volumes"]}}
+    except (KeyError, TypeError):
+        return "missing"
+    return hashlib.sha256(json.dumps(part, sort_keys=True).encode()).hexdigest()
+
+
+def unsynced(cfg) -> list[str]:
+    """Tasks whose data on this machine isn't what was last uploaded."""
+    have = local_manifest(cfg).get("tasks") or {}
+    return [t for t, fp in approval.fingerprint_tasks(cfg).items() if (have.get(t) or {}).get("data") != fp]
+
+
+def sync(cfg, modal_mod=None, say=print, relist: bool = False) -> dict:
+    """Upload what changed; write the mount table and the manifest (local and on Modal).
+
+    Volumes whose files are the ones last uploaded aren't listed, unless `relist`: listing
+    all 610 took over 6 minutes to send two small files (2026-12-26). The node's hourly
+    check (verify) lists them, and forgets the upload record of one that differs."""
+    from concurrent.futures import ThreadPoolExecutor
     m = modal_mod or modal_backend.import_modal(cfg.modal)
     env = cfg.modal.environment
     vols, entries, shared = plan(cfg)
-    manifest = build_manifest(cfg, vols)
-    sent = 0
-    for name, files in sorted(vols.items()):
+    manifest = build_manifest(cfg, vols, entries)
+    links = {e["volume"]: e["links"] for e in entries if e.get("links") is not None}
+    uploaded = _uploaded(cfg)
+
+    def record(name: str) -> dict:
+        """What a volume holds, for uploaded.json: its files' hashes and its links."""
+        rec = {rel: h for rel, (_, h) in manifest["volumes"][name].items()}
+        if name in links:
+            rec[LINKS] = hashlib.sha256(json.dumps(links[name], sort_keys=True).encode()).hexdigest()
+        return rec
+    todo = [n for n in sorted(vols) if relist or uploaded.get(n) != record(n)]
+
+    def one(name: str) -> int:
+        files, want, was = vols[name], manifest["volumes"][name], uploaded.get(name, {})
         vol = m.Volume.from_name(name, environment_name=env, create_if_missing=True)
         # A listing that fails (rate limit) must not look like an empty volume: that would
         # re-upload everything. Retried, then the sync stops with the error.
-        have = call_with_retry(lambda: {e.path.strip("/"): e.size for e in vol.listdir("/", recursive=True)
-                                        if _is_file(e)}, f"listing {name}")
-        want = manifest["volumes"][name]
+        have = _listing(m, cfg, name)
         # The size check catches most changes; a recorded hash catches same-size edits.
-        uploaded = _uploaded(cfg).get(name, {})
-        todo = {rel: f for rel, f in files.items()
-                if have.get(rel) != want[rel][0] or uploaded.get(rel) != want[rel][1]}
-        if todo:
-            say(f"  {name}: uploading {len(todo)} file(s), {sum(f.stat().st_size for f in todo.values()) >> 20} MB")
+        send = {rel: f for rel, f in files.items()
+                if have.get(rel) != want[rel][0] or was.get(rel) != want[rel][1]}
+        if send:
+            say(f"  {name}: uploading {len(send)} file(s), {sum(f.stat().st_size for f in send.values()) >> 20} MB")
             with vol.batch_upload(force=True) as up:
-                for rel, f in todo.items():
+                for rel, f in send.items():
                     up.put_file(str(f), "/" + rel)
-            sent += len(todo)
-        links = next((e["links"] for e in entries if e["volume"] == name and e.get("links")), None)
-        if links is not None:
+        if name in links:
             with vol.batch_upload(force=True) as up:
-                up.put_file(io.BytesIO(json.dumps(links, sort_keys=True).encode()), "/.bmb_links.json")
-        for rel in sorted(set(have) - set(want) - {".bmb_links.json"}):
+                up.put_file(io.BytesIO(json.dumps(links[name], sort_keys=True).encode()), "/" + LINKS)
+        for rel in sorted(set(have) - set(want) - {LINKS}):
             vol.remove_file("/" + rel)
-        _record_uploaded(cfg, name, {rel: h for rel, (_, h) in want.items()})
+        return len(send)
+    sent, error = 0, None
+    with ThreadPoolExecutor(LIST_CONCURRENCY) as pool:
+        for name, job in [(n, pool.submit(one, n)) for n in todo]:
+            try:
+                sent += job.result()
+                _record_uploaded(cfg, name, record(name))
+            except Exception as e:
+                error = error or e       # the volumes that did finish stay recorded
+    if error is not None:
+        raise error
     body = manifest_bytes(manifest)
     meta = m.Volume.from_name(vol_name(cfg.modal.volume_prefix, "meta"), environment_name=env,
                               create_if_missing=True)
     with meta.batch_upload(force=True) as up:
         up.put_file(io.BytesIO(body), "/" + MANIFEST)
-    (modal_dir(cfg) / MANIFEST).write_bytes(body)
-    (modal_dir(cfg) / "mounts.json").write_text(json.dumps({"entries": entries}, indent=1) + "\n")
-    audit.record(cfg.state_dir, "modal_sync", volumes=len(vols), files_sent=sent, shared=len(shared),
-                 manifest=hashlib.sha256(body).hexdigest())
+    _write(modal_dir(cfg) / MANIFEST, body.decode())
+    _write(modal_dir(cfg) / "mounts.json", json.dumps({"entries": entries}, indent=1) + "\n")
+    audit.record(cfg.state_dir, "modal_sync", volumes=len(vols), checked=len(todo), files_sent=sent,
+                 shared=len(shared), manifest=hashlib.sha256(body).hexdigest())
     return manifest
+
+
+def _write(path: Path, text: str) -> None:
+    """Whole or not at all: the running node reads these files while a command writes them."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}")
+    tmp.write_text(text)
+    tmp.replace(path)
 
 
 def _uploaded(cfg) -> dict:
@@ -207,10 +265,13 @@ def _uploaded(cfg) -> dict:
         return {}
 
 
-def _record_uploaded(cfg, volume: str, files: dict) -> None:
+def _record_uploaded(cfg, volume: str, files: dict | None) -> None:
+    """What a volume holds now; None when that isn't known any more."""
     rec = _uploaded(cfg)
-    rec[volume] = files
-    (modal_dir(cfg) / "uploaded.json").write_text(json.dumps(rec))
+    rec.pop(volume, None)
+    if files is not None:
+        rec[volume] = files
+    _write(modal_dir(cfg) / "uploaded.json", json.dumps(rec))
 
 
 def remote_manifest(cfg, modal_mod=None) -> bytes:
@@ -219,33 +280,29 @@ def remote_manifest(cfg, modal_mod=None) -> bytes:
     return call_with_retry(lambda: b"".join(meta.read_file("/" + MANIFEST)), "reading the manifest")
 
 
-def drift(cfg, modal_mod=None) -> list[str]:
-    """Why the data on Modal isn't what the operator approved; [] when it is.
-    Raises ModalCheckError when Modal couldn't be asked."""
+def drift(cfg, modal_mod=None) -> dict[str, str]:
+    """Why the data on Modal isn't what the operator approved, by task (ALL: every task);
+    {} when it is. Raises ModalCheckError when Modal couldn't be asked."""
     try:
         approved = json.loads(approval.lock_path(cfg).read_text())
     except (OSError, ValueError):
-        return ["no approved.lock.json"]
-    want = ((approved.get("sandbox") or {}).get("modal") or {}).get("manifest")
+        return {ALL: "no approved.lock.json"}
     try:
-        body = remote_manifest(cfg, modal_mod)
+        manifest = json.loads(remote_manifest(cfg, modal_mod))
+        tasks = manifest["tasks"]
     except ModalCheckError:
         raise
+    except (ValueError, KeyError, TypeError):
+        return {ALL: "the manifest on Modal is unreadable (run `bmb-eval modal-sync`)"}
     except Exception as e:
         if _not_found(e):
-            return ["the manifest on Modal is missing (run `bmb-eval modal-sync`)"]
+            return {ALL: "the manifest on Modal is missing (run `bmb-eval modal-sync`)"}
         raise ModalCheckError(f"reading the manifest: {type(e).__name__}") from e
-    out = []
-    if hashlib.sha256(body).hexdigest() != want:
-        out.append("the manifest on Modal differs from the approved one (run `bmb-eval modal-sync`, "
-                   "then `bmb-eval approve`)")
-    try:
-        tasks = json.loads(body)["tasks"]
-    except (ValueError, KeyError):
-        return out + ["the manifest on Modal is unreadable"]
+    out = {}
     for tid, fp in (approved.get("tasks") or {}).items():
-        if tasks.get(tid) != fp:
-            out.append(f"task {tid}: the data on Modal isn't the approved data")
+        data = {k: v for k, v in fp.items() if k != "uploaded"}
+        if (tasks.get(tid) or {}).get("data") != data or task_digest(manifest, tid) != fp.get("uploaded"):
+            out[tid] = "the data on Modal isn't the approved data (run `bmb-eval approve`)"
     return out
 
 
@@ -253,33 +310,34 @@ def _verify_cache_path(cfg) -> Path:
     return modal_dir(cfg) / "verified.json"
 
 
-def verify(cfg, modal_mod=None, max_age_s: float | None = None) -> list[str]:
+def verify(cfg, modal_mod=None, max_age_s: float | None = None) -> dict[str, str]:
     """Each volume's files (paths and sizes) against the local manifest: catches a
-    volume changed on Modal behind the manifest's back. [] when every volume matches.
+    volume changed on Modal behind the manifest's back. The problems by task (ALL: every
+    task), {} when every volume matches.
 
     Volumes are listed a few at a time, each call retried with back-off. A volume that
-    matched within max_age_s (for this same manifest) isn't listed again, so a check cut
+    matched within max_age_s (with these same files) isn't listed again, so a check cut
     short by rate limits resumes where it stopped. Raises ModalCheckError when some
     volume couldn't be listed and no listing showed a difference (real drift wins)."""
     import time
     from concurrent.futures import ThreadPoolExecutor
     m = modal_mod or modal_backend.import_modal(cfg.modal)
-    try:
-        body = (modal_dir(cfg) / MANIFEST).read_bytes()
-        manifest = json.loads(body)
-    except (OSError, ValueError):
-        return ["no local manifest (run `bmb-eval modal-sync`)"]
-    mhash = hashlib.sha256(body).hexdigest()
+    manifest = local_manifest(cfg)
+    if not manifest:
+        return {ALL: "no local manifest (run `bmb-eval modal-sync`)"}
     max_age_s = VERIFY_MAX_AGE_S if max_age_s is None else max_age_s
     try:
-        cache = json.loads(_verify_cache_path(cfg).read_text())
-    except (OSError, ValueError):
+        cache = json.loads(_verify_cache_path(cfg).read_text())["checked"]
+    except (OSError, ValueError, KeyError, TypeError):
         cache = {}
-    if cache.get("manifest") != mhash:
-        cache = {"manifest": mhash, "volumes": {}}
+    digest = {n: hashlib.sha256(json.dumps(f, sort_keys=True).encode()).hexdigest()
+              for n, f in manifest["volumes"].items()}
     now = time.time()
-    todo = [(n, f) for n, f in sorted(manifest["volumes"].items())
-            if now - cache["volumes"].get(n, 0) > max_age_s]
+
+    def fresh(name: str) -> bool:
+        at, files = cache.get(name, (0, None))
+        return files == digest[name] and now - at <= max_age_s
+    todo = [(n, f) for n, f in sorted(manifest["volumes"].items()) if not fresh(n)]
 
     def check(item):
         name, files = item
@@ -291,7 +349,7 @@ def verify(cfg, modal_mod=None, max_age_s: float | None = None) -> list[str]:
             if _not_found(e):
                 return name, f"{name}: the volume is missing", None
             return name, None, f"{name}: {type(e).__name__}"
-        have.pop(".bmb_links.json", None)
+        have.pop(LINKS, None)
         want = {rel: v[0] for rel, v in files.items()}
         if have == want:
             return name, "", None
@@ -299,19 +357,22 @@ def verify(cfg, modal_mod=None, max_age_s: float | None = None) -> list[str]:
         changed = sorted(r for r in set(have) & set(want) if have[r] != want[r])
         return name, f"{name}: {len(extra)} unexpected, {len(missing)} missing, {len(changed)} changed file(s)", None
 
-    out, failed = [], []
+    wrong, failed = {}, []
     with ThreadPoolExecutor(max_workers=LIST_CONCURRENCY) as pool:
         for name, problem, err in pool.map(check, todo):
             if err is not None:
                 failed.append(err)
             elif problem:
-                out.append(problem)
-                cache["volumes"].pop(name, None)
+                wrong[name] = problem
+                cache.pop(name, None)
+                _record_uploaded(cfg, name, None)      # the next sync looks at this volume again
             else:
-                cache["volumes"][name] = time.time()
-    _verify_cache_path(cfg).write_text(json.dumps(cache))
-    if out:
-        return out
+                cache[name] = (time.time(), digest[name])
+    _write(_verify_cache_path(cfg), json.dumps({"checked": {n: v for n, v in cache.items() if n in digest}}))
+    if wrong:
+        # The reason goes to the hub and into launch reports: without this node's name.
+        wrong = {v: p.removeprefix(cfg.modal.volume_prefix + "-") for v, p in wrong.items()}
+        return {tid: wrong[v] for tid, t in manifest["tasks"].items() for v in t["volumes"] if v in wrong}
     if failed:
         raise ModalCheckError(f"{len(failed)} of {len(todo)} volume(s) couldn't be listed (first: {failed[0]})")
-    return []
+    return {}

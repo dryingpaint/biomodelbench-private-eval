@@ -838,6 +838,9 @@ def _install_service(cfg) -> tuple[bool, str]:
     unit.parent.mkdir(parents=True, exist_ok=True)
     # PYTHONUNBUFFERED: the service's stdout is a pipe to the journal, which Python
     # block-buffers, so the node's output reached `journalctl` kilobytes late or never.
+    before = unit.read_text() if unit.exists() else None
+    # A Modal node replaces its worker without a gap on SIGHUP (handoff.py).
+    reload = "ExecReload=/bin/kill -HUP $MAINPID\n" if cfg.backend == "modal" else ""
     unit.write_text(f"""[Unit]
 Description=BioModelBench evaluation node
 After=network-online.target
@@ -847,7 +850,7 @@ WorkingDirectory={cfg.path.parent}
 Environment=BMB_CONFIG={cfg.path}
 Environment=PYTHONUNBUFFERED=1
 {env}ExecStart={exe} --config {cfg.path} run
-Restart=always
+{reload}Restart=always
 RestartSec=10
 # A stop or restart drains: the node finishes the evaluations it is running, then exits.
 # SIGTERM goes to the node alone: by default every process of the unit gets it, and the
@@ -864,6 +867,9 @@ WantedBy=default.target
     r = subprocess.run(["systemctl", "--user", "enable", "--now", name], capture_output=True, text=True)
     if r.returncode != 0:
         return False, (r.stderr or r.stdout or "").strip()
+    if reload and before == unit.read_text() and _service_state(name) == "active":
+        subprocess.run(["systemctl", "--user", "reload", name], capture_output=True)
+        return True, ""
     if _service_state(name) == "active":
         print(f"  Restarting {name}: it first finishes the evaluations it is running "
               f"(at most {cfg.drain_timeout_s // 60} min).", flush=True)
@@ -968,7 +974,11 @@ def cmd_install_service(args) -> None:
 
 def cmd_run(args) -> None:
     from .node import Worker
-    if not Worker(_cfg(args)).run_forever():
+    cfg = _cfg(args)
+    if cfg.backend == "modal" and not args.worker:
+        from .handoff import Supervisor
+        return Supervisor(cfg.path, cfg.state_dir).run()
+    if not Worker(cfg).run_forever():
         # Stopped before its jobs finished: their threads may be inside Modal or a sandbox
         # call that interpreter shutdown would wait on. The next start re-runs them.
         sys.stdout.flush()
@@ -978,11 +988,9 @@ def cmd_run(args) -> None:
 # ------------------------------------------------------------- day to day
 
 def cmd_status(args) -> None:
-    from .node import paused_path
     from .store import Store
     cfg = _cfg(args)
     ok, n, msg = audit.verify(cfg.state_dir)
-    drift = approval.diff(cfg)
     running = subprocess.run(["systemctl", "--user", "is-active", cfg.service_name],
                              capture_output=True, text=True).stdout.strip() if shutil.which("systemctl") else "?"
     from . import release
@@ -993,7 +1001,8 @@ def cmd_status(args) -> None:
     for task, version in pending_updates(cfg).items():
         print(f"update      task {task} has a new version ({version}) from BioModelBench: "
               "run `bmb-eval update` to review it")
-    print(f"accepting   {'NO: stopped (bmb-eval resume)' if paused_path(cfg).exists() else 'NO: settings changed (bmb-eval approve)' if drift else 'yes'}")
+    for line in _accepting_lines(cfg):
+        print(f"accepting   {line}")
     print(f"sandbox     {cfg.backend}{' + gVisor' if cfg.runtime else ''}"
           + (f" (environment {cfg.modal.environment}, up to {cfg.modal.max_gpus} {cfg.modal.gpu}s)"
              if cfg.backend == "modal" else ""))
@@ -1007,6 +1016,31 @@ def cmd_status(args) -> None:
         print("recent      (all of it: bmb-eval logs)")
         for e in recent:
             print("  " + format_event(e))
+
+
+def _live(cfg) -> dict | None:
+    """What the running node last said about itself; None when it hasn't for a minute."""
+    from .node import live_path
+    try:
+        live = json.loads(live_path(cfg).read_text())
+        return live if time.time() - live["ts"] < 60 else None
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def _accepting_lines(cfg) -> list[str]:
+    live = _live(cfg)
+    if live is None:
+        return ["UNKNOWN: the node hasn't reported for over a minute (is the service running? bmb-eval logs)"]
+    if live["why"]:
+        return [f"NO: {live['why']}"]
+    blocked, now = live["blocked"], time.time()
+    if live["paused_until"] > now:
+        return [f"NO: Modal keeps failing; trying again in {(live['paused_until'] - now) / 60:.0f} min"]
+    out = [("yes" if live["accepting"] else "NO") + (f", except {len(blocked)} task(s):" if blocked else "")]
+    out += [f"  {t}: {why}" for t, why in sorted(blocked.items())]
+    return out + [f"  {t}: paused {(u - now) / 60:.0f} min after Modal lost its evaluation"
+                  for t, u in sorted(live["tasks_paused"].items()) if u > now]
 
 
 STATUS_EVENTS = 8
@@ -1094,11 +1128,40 @@ def cmd_resume(args) -> None:
 
 def cmd_approve(args) -> None:
     cfg = _cfg(args)
-    for d in approval.diff(cfg):
+    if cfg.backend == "modal":
+        # What is approved is the data as uploaded. Approving a changed file that wasn't
+        # uploaded left the node refusing all work for 33 minutes (2026-12-26).
+        from .modal_sync import sync, unsynced
+        if tasks := unsynced(cfg):
+            print(f"  uploading the changed data of {', '.join(tasks)} to Modal")
+            sync(cfg)
+    changed = approval.diff(cfg)
+    for d in changed:
         print("  changed:", d)
     fp = approval.approve(cfg)
     audit.record(cfg.state_dir, "approved", fingerprint=fp)
-    print("Approved. The node will accept evaluations with these settings.")
+    print("Approved.")
+    if _live(cfg) is None:
+        print("The node isn't running; it will use these settings when it starts.")
+        return
+    if cfg.backend == "modal" and any(not d.startswith("tasks.") for d in changed):
+        # The running worker keeps the code and sandbox it started with.
+        print("  replacing the running worker with one on the approved code")
+        subprocess.run(["systemctl", "--user", "reload", cfg.service_name], capture_output=True)
+    lock, deadline = approval.lock_path(cfg).stat().st_mtime_ns, time.monotonic() + APPROVE_WAIT_S
+    while time.monotonic() < deadline:
+        live = _live(cfg)
+        if live and (live["config_seen"] or [0])[0] == lock:
+            break
+        time.sleep(1)
+    else:
+        print("The running node hasn't taken this up yet; check with `bmb-eval status`.")
+        return
+    for line in _accepting_lines(cfg):
+        print(f"accepting   {line}")
+
+
+APPROVE_WAIT_S = 90        # the running node looks at its approval every 30 s
 
 
 # ------------------------------------------------------------ troubleshoot
@@ -1115,7 +1178,7 @@ def cmd_check(args) -> None:
         else:
             from .modal_sync import ModalCheckError
             try:
-                errors += [f"Modal: {p}" for p in verify(cfg) + drift(cfg)]
+                errors += [f"Modal: {t}: {p}" for t, p in {**verify(cfg), **drift(cfg)}.items()]
             except ModalCheckError as e:
                 warnings.append(f"Modal: couldn't check the volumes ({e})")
     elif (r := engine_query([cfg.backend, "info"])) is None or r.returncode != 0:
@@ -1184,17 +1247,17 @@ def cmd_modal_sync(args) -> None:
     if cfg.backend != "modal":
         raise SystemExit("this node's sandbox.backend isn't modal")
     if not args.verify:
-        sync(cfg)
+        sync(cfg, relist=True)
         print("Synced. Run `bmb-eval approve` to accept the uploaded data.")
     from .modal_sync import ModalCheckError
     try:
-        problems = verify(cfg) + drift(cfg)
+        problems = {**verify(cfg), **drift(cfg)}
     except ModalCheckError as e:
         print(f"Couldn't check every volume (Modal didn't answer: {e}). Nothing found differs; "
               "run it again later. Volumes checked so far aren't listed again for an hour.")
         sys.exit(2)
-    for p in problems:
-        print("  ", p)
+    for t, p in problems.items():
+        print(f"   {t}: {p}")
     if args.verify and problems:
         sys.exit(1)
     if args.verify:
@@ -1333,7 +1396,9 @@ def main(argv=None) -> None:
     p = sub.add_parser("build-image", help="(setup) get or build the sandbox image")
     p.add_argument("--from", dest="from_url", help="URL of a prebuilt image tarball")
     p.set_defaults(fn=cmd_build_image)
-    sub.add_parser("run", help="(service) run the node in the foreground").set_defaults(fn=cmd_run)
+    p = sub.add_parser("run", help="(service) run the node in the foreground")
+    p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)   # one of handoff.Supervisor's
+    p.set_defaults(fn=cmd_run)
     sub.add_parser("install-service", help="(service) reinstall the background service"
                    ).set_defaults(fn=cmd_install_service)
     sub.add_parser("check", help="(troubleshoot) check data, sandbox, leakage budget"

@@ -25,7 +25,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import alerts, approval, audit
+from . import alerts, approval, audit, handoff
 from .blobs import BlobCache, check_manifest
 from .config import Config
 from .errors import EvalError
@@ -35,6 +35,8 @@ from .store import Store
 
 POLL_S = 5
 HELLO_S = 60
+LIVE_S = 5             # between writes of live.json
+FIRST_CHECK = "waiting for Modal to answer the first check of the task data"
 HUB_ALERT_AFTER = 60   # consecutive failed hub calls (~5 minutes) before alerting
 # A job whose sandbox infrastructure failed goes back to the hub uncounted at most this
 # many times; after that it is finished as a counted infra_error. Requeues are not
@@ -135,16 +137,16 @@ class HubAPI:
             pass
 
     # work
-    def hello(self, tasks: dict, accepting: bool, held: list[str], status: dict | None = None) -> dict:
-        body = {"tasks": tasks, "accepting": accepting, "held": held}
+    def hello(self, tasks: dict, accepting: bool, held: list[str], status: dict | None = None,
+              why: str | None = None, blocked: dict[str, str] | None = None) -> dict:
+        body = {"tasks": tasks, "accepting": accepting, "held": held, "why": why, "blocked": blocked or {}}
         if status is not None:
             body["status"] = status      # fixed fields only (sealed node; it has no logs)
         return self._req("POST", "/v1/node/hello", body) or {}
 
     def next(self, **only) -> dict | None:
-        """Claim a job. `only` (bundle_id, split, submitter, tasks) claims a sibling of a job
-        already taken: a hub before family batching ignores it, so ask only a hub that
-        reported siblings."""
+        """Claim a job: any, one of `tasks`, or (with bundle_id, split and submitter too) a
+        sibling of a job already taken."""
         if only.get("tasks") is not None:
             only = {**only, "tasks": ",".join(only["tasks"])}
         q = urllib.parse.urlencode({k: v for k, v in only.items() if v is not None})
@@ -198,6 +200,11 @@ def updates_path(cfg: Config):
     return cfg.state_dir / "updates.json"
 
 
+def live_path(cfg: Config):
+    """What the running node last said about itself (Worker._write_live)."""
+    return cfg.state_dir / "live.json"
+
+
 def checkin_path(cfg: Config):
     """Touched after every successful check-in with the hub; `connect` waits for the first."""
     return cfg.state_dir / "last_checkin"
@@ -225,8 +232,20 @@ class Worker:
         self.cache = BlobCache(cfg.blob_dir)
         self._last_hello = 0.0
         self._hub_failures = 0
-        self._unapproved_alerted = False
-        self._accepting = (0.0, False)
+        self._accepting = (0.0, False)    # when the gates were last checked, and the answer
+        self._why: str | None = None      # why this node takes no work at all
+        self._blocked: dict[str, str] = {}        # task -> why its jobs aren't taken
+        self._blocked_alerted: dict[str, str] = {}
+        self._config_seen: tuple | None = None    # mtimes of the approval and config last loaded
+        self._task_pause: dict[str, float] = {}   # after a lost sandbox: no such task until then
+        self._last_lost = 0.0
+        self._started: dict[str, float] = {}      # held job -> when this node took it
+        self._live_written = 0.0
+        # The approved code and image a Modal worker started with, and goes on running (_gates).
+        self._running_as: dict | None = None
+        self._instance: handoff.Instance | None = None    # a Modal worker's, in run_forever
+        self._announced = False                           # it has said it takes work
+        self._others_checked = 0.0
         self._hello_rejected: str | None = None
         self._stale_alerted = False
         self.status: dict | None = None   # set by the sealed node: reported to the hub
@@ -239,10 +258,10 @@ class Worker:
         # every volume (~360 on the public Modal node), and in the loop it held up the node
         # for minutes and, rate-limited, kept it from taking work for hours (2026-11-02).
         self._verify_thread: threading.Thread | None = None
-        self._verify_drift: list[str] = []      # what the last finished volume check found
-        # Last answer of the Modal data check: None = not known yet, [] = matches, else the
-        # problems. A check Modal can't answer (rate limit, API error) leaves it as it was.
-        self._modal_state: list[str] | None = None
+        self._verify_drift: dict[str, str] = {}   # what the last finished volume check found
+        # Last answer of the Modal data check: None = not known yet, else the problems by task
+        # (none: it matches). A check Modal can't answer (rate limit, API error) leaves it as it was.
+        self._modal_state: dict[str, str] | None = None
         self._modal_next_check = 0.0
         self._modal_check_failures = 0
         self._modal_lock_mtime: float | None = None
@@ -254,7 +273,6 @@ class Worker:
         # Size of the last job turned away for lack of disk: no work is asked for until it
         # fits, or the hub would hand the same (oldest) job back at every poll.
         self._deferred_need = 0
-        self._modal_alerted: str | None = None
         # Model files being downloaded: sha256 -> set once that download ends, so a second
         # job needing the same file waits for it rather than fetching it again.
         self._fetching: dict[str, threading.Event] = {}
@@ -265,7 +283,9 @@ class Worker:
         # staged, whose model files the cache may evict (_bundle_staged).
         self._assembled: dict[Path, list[str]] = {}
         self._staged_sids: set[str] = set()
-        self._evict_lock = threading.Lock()
+        # Serialize eviction with publishing or reactivating a job. Acquire before
+        # _fetch_lock. Admission may itself evict to make room, hence the RLock.
+        self._evict_lock = threading.RLock()
         if hasattr(self.runner.sandbox, "on_staged"):
             self.runner.sandbox.on_staged = self._bundle_staged
         # Set by SIGTERM/SIGINT (run_forever): when draining began. A second signal forces exit.
@@ -275,57 +295,93 @@ class Worker:
     # ------------------------------------------------------------- gates
 
     def accepting(self) -> bool:
+        """Whether this node takes any work: nothing stops the whole node (self._why) and at
+        least one task isn't blocked (self._blocked). Checked every 30 s."""
         if self._draining is not None or paused_path(self.cfg).exists():
             return False
         checked, ok = self._accepting
         if time.time() - checked < 30:
             return ok
-        if stale := stale_image_message(self.cfg):
+        self._why, self._blocked = self._gates()
+        self._alert_blocked()
+        ok = self._why is None and any(t not in self._blocked for t in self.cfg.tasks)
+        self._accepting = (time.time(), ok)
+        return ok
+
+    def why_not(self) -> str | None:
+        """Why the whole node takes no work, for the hub and `bmb-eval status`."""
+        if self._draining is not None:
+            return "stopping: finishing the evaluations it is running"
+        if paused_path(self.cfg).exists():
+            return "stopped by its operator (bmb-eval resume)"
+        return self._why
+
+    def _gates(self) -> tuple[str | None, dict[str, str]]:
+        """(why the whole node must not run anything, or None; task -> why it must not run)."""
+        if self._running_as is None and (stale := stale_image_message(self.cfg)):
             if not self._stale_alerted:
                 audit.record(self.cfg.state_dir, "sandbox_stale")
                 alerts.send(self.cfg, "infra", stale)
                 self._stale_alerted = True
-            self._accepting = (time.time(), False)
-            return False
+            return stale, {}
         self._stale_alerted = False
-        drift = approval.diff(self.cfg)
-        if drift and self._reload_approved_tasks():
-            drift = approval.diff(self.cfg)
-        why = self._modal_drift() if not drift and self.cfg.backend == "modal" else []
-        if why is None:
-            # Not checked successfully yet (Modal hasn't answered): no work, but no drift either.
-            self._accepting = (time.time(), False)
-            return False
-        if why:
-            # The data on Modal must be what was approved. A local config that drifts gets
-            # the usual alert below; data drift on Modal gets its own.
-            if self._modal_alerted != why[0]:
-                audit.record(self.cfg.state_dir, "modal_drift", problems=why[:5])
-                alerts.send(self.cfg, "config", "the task data on Modal differs from what you approved; "
-                            "no new work until it matches", first=why[0][:200])
-                self._modal_alerted = why[0]
-            self._accepting = (time.time(), False)
-            return False
-        self._modal_alerted = None
-        self._accepting = (time.time(), not drift)
-        if drift and not self._unapproved_alerted:
-            alerts.send(self.cfg, "config", "configuration differs from what you approved; "
-                        "no new work until you run `bmb-eval approve`", changes=len(drift))
-        self._unapproved_alerted = bool(drift)
-        return not drift
+        everywhere, tasks = approval.blocks(self.cfg, self._running_as)
+        if self._running_as is None and not everywhere and self.cfg.backend == "modal":
+            self._running_as = {k: v for k, v in approval.fingerprint(self.cfg).items() if k != "tasks"}
+            self.runner.sandbox.pin_image()
+        seen = tuple(p.stat().st_mtime_ns if p.exists() else 0
+                     for p in (approval.lock_path(self.cfg), self.cfg.path))
+        # A new approval may cover a changed contract, which this process read at start.
+        if seen != self._config_seen and (everywhere or tasks or self._config_seen is not None):
+            if self._reload_approved_tasks():
+                everywhere, tasks = approval.blocks(self.cfg, self._running_as)
+        self._config_seen = seen
+        if everywhere:
+            if self._running_as is not None and not approval.blocks(self.cfg)[0]:
+                return "an approved update waits for its worker (systemctl --user reload)", {}
+            return "settings changed and not approved (bmb-eval approve)", {}
+        blocked = {t: "its settings or data changed and are not approved (bmb-eval approve)"
+                   for t in tasks if t in self.cfg.tasks}
+        if self.cfg.backend == "modal":
+            from .modal_sync import ALL
+            drift = self._modal_drift()
+            if drift is None:
+                # Not checked successfully yet (Modal hasn't answered): no work, but no drift either.
+                return FIRST_CHECK, {}
+            if ALL in drift:
+                return drift[ALL], {}
+            blocked = {**{t: p for t, p in drift.items() if t in self.cfg.tasks}, **blocked}
+        return None, blocked
+
+    def _alert_blocked(self) -> None:
+        """Tell the operator once about each new reason not to run a task, or anything."""
+        if self._why == FIRST_CHECK or self._stale_alerted:
+            return                           # nothing is wrong yet, or it has its own alert
+        now = {"every task": self._why} if self._why else dict(self._blocked)
+        if new := {t: r for t, r in now.items() if self._blocked_alerted.get(t) != r}:
+            audit.record(self.cfg.state_dir, "tasks_blocked", tasks=dict(list(new.items())[:20]), n=len(new))
+            reason = next(iter(new.values()))
+            alerts.send(self.cfg, "config", f"no new work for {', '.join(list(new)[:5])}"
+                        + (f" and {len(new) - 5} more" if len(new) > 5 else "") + f": {reason}")
+        self._blocked_alerted = now
+
+    def _open_tasks(self) -> list[str]:
+        """The tasks whose jobs this node takes now."""
+        now = time.time()
+        return [t for t in self.cfg.tasks if t not in self._blocked and self._task_pause.get(t, 0) <= now]
 
     def _reload_approved_tasks(self) -> bool:
-        """Take up tasks added (or removed) on disk and approved, e.g. by `bmb-eval connect`
-        while the service runs. The service compared the approval against the config it
-        loaded at start, so every connect stopped it taking work until a restart: 7 hours on
-        2026-11-02, while 63 tasks were added. Only the task list may differ; any other
-        change still waits for a restart."""
+        """Take up the task list, contracts and scorers on disk once they are approved, e.g.
+        by `bmb-eval connect` while the service runs. The service compared the approval
+        against the config it loaded at start, so every connect stopped it taking work until
+        a restart: 7 hours on 2026-11-02, while 63 tasks were added. Only tasks may differ
+        (one not approved yet stays blocked); any other change waits for a restart."""
         try:
             fresh = Config.load(self.cfg.path)
-        except Exception:
+        except (Exception, SystemExit):      # e.g. a command is writing it
             return False
         others = lambda c: {k: v for k, v in c.raw.items() if k != "tasks"}
-        if approval.diff(fresh) or others(fresh) != others(self.cfg):
+        if approval.blocks(fresh, self._running_as)[0] or others(fresh) != others(self.cfg):
             return False
         self.cfg = self.runner.cfg = fresh
         if getattr(self.runner.sandbox, "cfg", None) is not None:
@@ -334,9 +390,25 @@ class Worker:
         self._last_hello = 0.0        # publish the new tasks' contracts on the next step
         return True
 
-    def _modal_drift(self) -> list[str] | None:
-        """The data on Modal against what was approved: [] when it matches, the problems
-        when it doesn't, None while it has never been checked. The manifest is checked every
+    def _write_live(self, accepting: bool) -> None:
+        """What this process is doing, for `bmb-eval status`: that command used to work out
+        `accepting` from the files on disk, and said yes while this process refused all work."""
+        now = time.time()
+        if now - self._live_written < LIVE_S:
+            return
+        self._live_written = now
+        tmp = live_path(self.cfg).with_suffix(f".{os.getpid()}")
+        tmp.write_text(json.dumps({
+            "ts": now, "pid": os.getpid(), "accepting": accepting, "why": self.why_not(),
+            "blocked": self._blocked, "running": len(self._jobs),
+            "paused_until": self._infra_pause_until,
+            "tasks_paused": {t: u for t, u in self._task_pause.items() if u > now},
+            "config_seen": self._config_seen}))
+        tmp.replace(live_path(self.cfg))
+
+    def _modal_drift(self) -> dict[str, str] | None:
+        """The data on Modal against what was approved: the problems by task ({} when it
+        matches), None while it has never been checked. The manifest is checked every
         MODAL_DRIFT_S (at once after an approval), every volume hourly. When Modal can't
         answer, the last answer stands and the next try backs off."""
         import random
@@ -348,9 +420,9 @@ class Worker:
             lock = None
         if lock != self._modal_lock_mtime:
             # A new approval: the volume check's last answer was for other data. Check again.
-            self._verify_drift, self._modal_verified = [], 0.0
+            self._verify_drift, self._modal_verified = {}, 0.0
         if now < self._modal_next_check and lock == self._modal_lock_mtime:
-            return None if self._modal_state is None else self._modal_state + self._verify_drift
+            return None if self._modal_state is None else {**self._modal_state, **self._verify_drift}
         try:
             out = modal_sync.drift(self.cfg)          # the manifest: one call, in the loop
         except modal_sync.ModalCheckError as e:
@@ -363,7 +435,7 @@ class Worker:
                 audit.record(self.cfg.state_dir, "modal_check_failed", error=str(e)[:300])
             if n == MODAL_CHECK_ALERT_AFTER:
                 alerts.send(self.cfg, "infra", f"can't check the task data on Modal ({n} tries in a row); "
-                            + ("still accepting on the last good check" if self._modal_state == []
+                            + ("still accepting on the last good check" if self._modal_state == {}
                                else "no new work until a check succeeds"), error=str(e)[:200])
             return self._modal_state
         if self._modal_check_failures:
@@ -372,14 +444,14 @@ class Worker:
         self._modal_state = out
         self._modal_lock_mtime = lock
         self._modal_next_check = now + (MODAL_DRIFT_RETRY_S if out else MODAL_DRIFT_S)
-        if not out and now - self._modal_verified > MODAL_VERIFY_S:
+        if now - self._modal_verified > MODAL_VERIFY_S:
             self._start_verify()
-        return out + self._verify_drift
+        return {**out, **self._verify_drift}
 
     def _start_verify(self) -> None:
         """Every volume against the manifest, in the background. Drift it finds stops new work
-        (through _modal_drift) until a later check or approval clears it; a check Modal can't
-        answer stops nothing and is tried again in ten minutes."""
+        of the tasks it concerns (through _modal_drift) until a later check or approval clears
+        it; a check Modal can't answer stops nothing and is tried again in ten minutes."""
         from . import modal_sync
         if self._verify_thread is not None and self._verify_thread.is_alive():
             return
@@ -390,7 +462,7 @@ class Worker:
                 # Volumes listed in the last half hour (a check cut short) aren't listed again.
                 self._verify_drift = modal_sync.verify(cfg, max_age_s=MODAL_VERIFY_S / 2)
                 if self._verify_drift:
-                    self._accepting = (0.0, False)   # take no more work from the next step on
+                    self._accepting = (0.0, False)   # take none of their jobs from the next step on
             except modal_sync.ModalCheckError as e:
                 self._modal_verified = started - MODAL_VERIFY_S + 600
                 audit.record(cfg.state_dir, "modal_verify_failed", error=str(e)[:300])
@@ -405,16 +477,36 @@ class Worker:
     def step(self) -> bool:
         """One iteration. Returns True if it did anything."""
         did = False
+        was = self._accepting[1], self._blocked
         accepting = self.accepting()
-        if time.time() - self._last_hello > HELLO_S:
+        if (self._accepting[1], self._blocked) != was:
+            self._last_hello = 0.0        # the hub hands out jobs by it: tell it now
+        # During a reload one worker speaks for the node: the old one until the new one takes
+        # work, then the new one. The other's check-in would say the node takes none. Each
+        # reports the jobs of both (one store) as held.
+        quiet = (not accepting and not (self._draining is None and paused_path(self.cfg).exists())
+                 and self._others_take_work())
+        if not quiet:
+            self._write_live(accepting)
+        if self._instance is not None and time.time() - self._others_checked > HELLO_S:
+            # A worker that was finishing its evaluations and died: run them here.
+            self._others_checked = time.time()
+            if self._draining is None:
+                self.store.requeue_running(set(handoff.live(self.cfg.state_dir)))
+        if not quiet and time.time() - self._last_hello > HELLO_S:
             # Held = anything not yet delivered, including finished results the
             # hub hasn't received; otherwise the hub would re-queue them.
             held = sorted({p.stem for p in self.queue_dir.glob("*.json")} | set(self.store.unposted()))
             try:
-                reply = self.api.hello({t: b.contract.public() for t, b in self.cfg.tasks.items()},
-                                       accepting, held, self.status)
+                # Not a blocked task's contract: it may be one nobody approved.
+                reply = self.api.hello({t: b.contract.public() for t, b in self.cfg.tasks.items()
+                                        if t not in self._blocked},
+                                       accepting, held, self.status, self.why_not(), self._blocked)
                 checkin_path(self.cfg).write_text(str(time.time()))
                 self._note_updates(reply.get("versions") or {})
+                if (accepting or paused_path(self.cfg).exists()) and self._instance and not self._announced:
+                    self._instance.ready()
+                    self._announced = True
                 if self._hello_rejected:
                     audit.record(self.cfg.state_dir, "hello_accepted")
                     self._hello_rejected = None
@@ -448,7 +540,7 @@ class Worker:
         if self._draining is not None or not self._room_for_any():
             return did
         # Finish anything interrupted by a restart before taking new work.
-        local = self.store.next_queued()
+        local = self.store.next_queued(self._owner())
         if local:
             # No download links: a file evicted since is fetched by handing the job back.
             self._dispatch(*local, self._need(local[0], local[1]), {})
@@ -456,7 +548,10 @@ class Worker:
         if (not accepting or time.time() < self._infra_pause_until
                 or not self._room_on_disk(self._deferred_need, report=True)):
             return did
-        job = self.api.next()
+        tasks = self._open_tasks()
+        if not tasks:
+            return did
+        job = self.api.next(**({} if len(tasks) == len(self.cfg.tasks) else {"tasks": tasks}))
         if job:
             jobs = [job, *self._claim_siblings(job)]
             self._start([(j, need) for j in jobs if (need := self._take(j)) is not None])
@@ -529,7 +624,7 @@ class Worker:
 
         def gpu(b) -> bool:
             return bool(b.contract.limits_for(split, sealed=self.cfg.sealed).gpus)
-        tasks = [tid for tid, b in self.cfg.tasks.items() if tid != t.id and gpu(b) == gpu(t)]
+        tasks = [tid for tid in self._open_tasks() if tid != t.id and gpu(self.cfg.tasks[tid]) == gpu(t)]
         out: list[dict] = []
         while tasks and len(out) < want:
             try:
@@ -585,14 +680,15 @@ class Worker:
         holds (running or waiting) until Modal has staged its bundle. Evicting only when no
         job ran never happened on a busy node: on 2026-10-30 its 100 GB cache had grown to
         176 GB and the disk to 99%."""
-        keep = self._held_files()
         with self._evict_lock:
-            self.cache.evict(self.cfg.cache_gb << 30, keep=keep)
+            self.cache.evict(self.cfg.cache_gb << 30, keep=self._held_files())
 
     def _held_files(self) -> set[str]:
         """The model files a job this node holds still needs: those of every queued job
         whose bundle Modal hasn't staged, and those still downloading."""
         with self._fetch_lock:
+            # Staging can finish before the next disk poll, especially on a full node.
+            self._refresh_pending_locked()
             staged = set(self._staged_sids)
         keep: set[str] = set()
         held: set[str] = set()
@@ -609,7 +705,7 @@ class Worker:
             keep |= set(self._pending_files)
         return keep
 
-    def _make_room(self, need: int) -> None:
+    def _make_room(self, need: int, keep: set[str] = frozenset()) -> None:
         """Evict cached model files no held job needs until `need` more bytes leave
         min_free_gb free. The cache was trimmed only when a job finished: on 2026-12-23 a
         75 GB bundle didn't fit beside a full 100 GB cache on an idle node, so no job
@@ -617,9 +713,9 @@ class Worker:
         short = (self.cfg.min_free_gb << 30) + need - self._free_bytes()
         if short <= 0:
             return
-        keep = self._held_files()
         with self._evict_lock:
-            freed = self.cache.evict(max(0, self.cache.total_bytes() - short), keep=keep)
+            protected = self._held_files() | keep
+            freed = self.cache.evict(max(0, self.cache.total_bytes() - short), keep=protected)
         if freed:
             audit.record(self.cfg.state_dir, "cache_evicted_for_room", freed_gb=round(freed / 2**30, 1),
                          need_gb=round(need / 2**30, 1))
@@ -672,18 +768,33 @@ class Worker:
             audit.record(self.cfg.state_dir, "job_lost", run_id=sid)
         return len(lost)
 
+    def _owner(self) -> str | None:
+        return self._instance.id if self._instance else None
+
+    def _other_workers(self) -> set[str]:
+        """This node's other running workers (during a reload)."""
+        return set(handoff.live(self.cfg.state_dir)) - {self._owner()} if self._instance else set()
+
+    def _others_take_work(self) -> bool:
+        return self._instance is not None and any(
+            w.get("ready") for i, w in handoff.live(self.cfg.state_dir).items() if i != self._instance.id)
+
     def run_forever(self) -> bool:
+        if self.cfg.backend == "modal":
+            self._instance = handoff.Instance(self.cfg.state_dir, self.runner.sandbox.instance)
+        others = self._other_workers()
         if self.cfg.backend == "modal":
             # Sandboxes and job volumes of a previous run of this node are orphans now.
             from .modal_backend import cleanup_jobs
             try:
-                killed = self.runner.sandbox.kill_all()
-                volumes = cleanup_jobs(self.cfg)
+                killed = self.runner.sandbox.kill_all(others)
+                volumes = cleanup_jobs(self.cfg, live=others)
                 audit.record(self.cfg.state_dir, "modal_cleanup", sandboxes=killed, volumes=volumes)
             except Exception as e:
                 audit.record(self.cfg.state_dir, "modal_cleanup_failed", error=type(e).__name__)
+            threading.Thread(target=self._learn_blobs, daemon=True, name="learn-blobs").start()
         self.drop_lost_jobs()
-        n = self.store.requeue_running()
+        n = self.store.requeue_running(others)
         audit.record(self.cfg.state_dir, "node_start", requeued=n)
         print(f"bmb-eval node running; connected to {self.api.url}. Ctrl-C to stop "
               "(after running evaluations finish; twice to stop at once).", flush=True)
@@ -693,6 +804,14 @@ class Worker:
         finally:
             for s, h in prev.items():
                 signal.signal(s, h)
+            if self._instance is not None:
+                self._instance.close()
+
+    def _learn_blobs(self) -> None:
+        try:
+            self.runner.sandbox.learn_blobs()
+        except Exception as e:           # then files are downloaded, and listed at the first upload
+            audit.record(self.cfg.state_dir, "modal_verify_failed", error=f"blobs: {type(e).__name__}")
 
     def _on_signal(self, signum, frame) -> None:
         """SIGTERM/SIGINT: drain. Every deploy (systemctl restart) used to throw away the
@@ -700,6 +819,8 @@ class Worker:
         first. A second signal stops it at once, as before."""
         if self._draining is None:
             self._draining = time.time()
+            if self._instance is not None:
+                self._instance.ready(False)
             self._last_hello = 0.0        # tell the hub now that this node takes no more work
             print(f"stopping: no new work; waiting for {len(self._jobs)} running evaluation(s), "
                   f"at most {self.cfg.drain_timeout_s} s. Signal again to stop at once.", flush=True)
@@ -740,7 +861,7 @@ class Worker:
         deadline = time.time() + max_s
         if not self._jobs:
             # Only jobs no thread is running: requeuing one in flight would run it twice.
-            self.store.requeue_running()
+            self.store.requeue_running(self._other_workers())
         while time.time() < deadline:
             if not self.step() and not self.store.released_unposted() and not self._jobs:
                 break
@@ -791,39 +912,50 @@ class Worker:
             return None
         # A job whose model files don't fit isn't recorded: the next hello doesn't report it
         # held, so the hub hands it out again (uncounted) once this node, or another, has room.
-        with self._fetch_lock:
-            missing = {f["sha256"]: f["size"] for f in files
-                       if not self.cache.has(f["sha256"], f["size"]) and f["sha256"] not in self._pending_files}
-        if not self._room_on_disk(sum(missing.values())):
-            audit.record(self.cfg.state_dir, "job_deferred_disk", run_id=sid, task=task,
-                         need_gb=round(sum(missing.values()) / 2**30, 1))
-            self._deferred_need = sum(missing.values())
-            self._last_hello = 0.0
-            return None
-        self._deferred_need = 0
-        with self._fetch_lock:
-            self._pending_files.update(missing)
+        # No eviction can act on an old keep set between checking for cache hits and
+        # publishing this job's queue file. Downloads run outside both locks.
+        with self._evict_lock:
+            with self._fetch_lock:
+                missing = {f["sha256"]: f["size"] for f in self._to_download(files)
+                           if f["sha256"] not in self._pending_files
+                           and not self.cache.has(f["sha256"], f["size"])}
+            # Making room for misses must not evict the hits we just counted.
+            if not self._room_on_disk(sum(missing.values()), keep={f["sha256"] for f in files}):
+                audit.record(self.cfg.state_dir, "job_deferred_disk", run_id=sid, task=task,
+                             need_gb=round(sum(missing.values()) / 2**30, 1))
+                self._deferred_need = sum(missing.values())
+                self._last_hello = 0.0
+                return None
+            self._deferred_need = 0
+            with self._fetch_lock:
+                self._pending_files.update(missing)
+            (self.queue_dir / f"{sid}.json").write_text(json.dumps(
+                {"files": files, "bundle_id": job.get("bundle_id"), "split": split, "kind": kind}))
         # Taking a job is cheap: record it (so the next hello reports it held); its thread
         # (_start) downloads what this machine hasn't cached and then runs it. A
         # multi-GB download here used to stall the whole node: no new jobs, no results
         # posted, no check-ins.
-        (self.queue_dir / f"{sid}.json").write_text(json.dumps(
-            {"files": files, "bundle_id": job.get("bundle_id"), "split": split, "kind": kind}))
         self.store.add(sid, task, submitter, lim.release_after_s, split, kind)
         audit.record(self.cfg.state_dir, "job_received", run_id=sid, task=task, split=split, kind=kind,
                      submitter=submitter, bundle_id=job.get("bundle_id"),
                      bytes=sum(f["size"] for f in files))
-        self.store.start(sid)
+        self.store.start(sid, self._owner())
+        self._started[sid] = time.time()
         return float(lim.cpus), mem_bytes(lim.memory), int(lim.gpus)
+
+    def _refresh_pending_locked(self) -> None:
+        """Retire completed downloads from the disk reservation under _fetch_lock."""
+        self._pending_files = {s: n for s, n in self._pending_files.items() if not self.cache.has(s, n)}
 
     def _free_bytes(self) -> int:
         """Free disk at the cache, less what taken jobs still have to download."""
         with self._fetch_lock:
-            self._pending_files = {s: n for s, n in self._pending_files.items() if not self.cache.has(s, n)}
+            self._refresh_pending_locked()
             pending = sum(self._pending_files.values())
         return shutil.disk_usage(self.cfg.blob_dir).free - pending
 
-    def _room_on_disk(self, need: int = 0, report: bool = False) -> bool:
+    def _room_on_disk(self, need: int = 0, report: bool = False,
+                      keep: set[str] = frozenset()) -> bool:
         """Whether `need` more bytes of model files leave min_free_gb free. The node used to
         take jobs whatever the disk held: on 2026-11-03 a Modal node holding 156 jobs (10
         bundles, waiting for GPUs) filled the shared 484 GB disk, a half-written audit log
@@ -834,7 +966,7 @@ class Worker:
         or a disk hovering at it alerted at every other step (2026-11-04)."""
         floor = self.cfg.min_free_gb << 30
         if self._free_bytes() - need < floor:
-            self._make_room(need)
+            self._make_room(need, keep)
         free = self._free_bytes()
         ok = free - need >= floor
         if report:
@@ -862,6 +994,15 @@ class Worker:
         else:
             self.store.refuse(sid, refused, result)
             (self.queue_dir / f"{sid}.json").unlink(missing_ok=True)
+
+    def _to_download(self, files: list[dict]) -> list[dict]:
+        """The files of a bundle this machine needs. A Modal node runs a bundle from Modal's
+        copy, so not those Modal holds: each job of a bundle used to download it again once
+        the cache had let go of it (624 of 889 downloads, 2 of 3 TB, 2026-12-19 to 26)."""
+        sb = self.runner.sandbox
+        if self.cfg.retain_bundles or not hasattr(sb, "has_blob"):
+            return files
+        return [f for f in files if not sb.has_blob(f["sha256"], f["size"])]
 
     def _fetch(self, files: list[dict], downloads: dict) -> int:
         """Download every file of a job that isn't cached; returns the bytes fetched.
@@ -929,11 +1070,12 @@ class Worker:
         """The model's files for held jobs (sid, task, submitter) of one bundle, downloaded
         if need be and assembled; None when the jobs were handed back (a download failed)
         or refused (a file failed its hash) instead."""
-        with self._fetch_lock:              # needed on disk again (e.g. run alone after a batch)
+        # Publish the renewed need (e.g. after a batch) before checking the cache.
+        with self._evict_lock, self._fetch_lock:
             self._staged_sids.difference_update(sid for sid, *_ in members)
         t0 = time.time()
         try:
-            if fetched := self._fetch(job["files"], downloads):
+            if fetched := self._fetch(self._to_download(job["files"]), downloads):
                 audit.record(self.cfg.state_dir, "job_downloaded", run_id=members[0][0], bytes=fetched,
                              seconds=round(time.time() - t0, 1))
         except HubError as e:
@@ -949,7 +1091,12 @@ class Worker:
             self._download_failures = 0
         # Assembled next to the cache (hard links, same filesystem): the
         # confidential node keeps its state in memory but models on disk.
-        bundle = self.cache.assemble(job["files"], self.cfg.blob_dir.parent / "bundles" / members[0][0])
+        bundle = self.cfg.blob_dir.parent / "bundles" / members[0][0]
+        if hasattr(self.runner.sandbox, "use_manifest") and not self.cfg.retain_bundles:
+            bundle.mkdir(parents=True, exist_ok=True)
+            self.runner.sandbox.use_manifest(bundle, job["files"], self.cache)
+        else:
+            self.cache.assemble(job["files"], bundle)
         with self._fetch_lock:
             self._assembled[bundle.resolve()] = [sid for sid, *_ in members]
         return bundle
@@ -957,6 +1104,8 @@ class Worker:
     def _drop_bundle(self, bundle: Path) -> None:
         with self._fetch_lock:
             self._assembled.pop(bundle.resolve(), None)
+        if hasattr(self.runner.sandbox, "drop_manifest"):
+            self.runner.sandbox.drop_manifest(bundle)
         if not self.cfg.retain_bundles:
             shutil.rmtree(bundle, ignore_errors=True)
 
@@ -1029,6 +1178,7 @@ class Worker:
         """Run a held job (evaluate() gives its result, or None when it was already handed
         back or refused) and record the result, or hand the job back."""
         path = self.queue_dir / f"{sid}.json"
+        self._started.setdefault(sid, time.time())       # (a job resumed after a restart)
         try:
             result = evaluate()
             if result is None:
@@ -1058,16 +1208,26 @@ class Worker:
         path.unlink(missing_ok=True)
         if result.get("status") == "ok" or (result.get("error") or {}).get("code") != "infra_error":
             self.store.bump("consecutive_sandbox_lost", reset=True)
+        self._started.pop(sid, None)
 
     def _requeue_lost(self, sid: str, task: str, e: SandboxLost) -> bool:
         """The sandbox infrastructure failed (after the backend's retries): hand the job back
         to the hub without counting it against the agent, like a job a restart lost. True if
         it was handed back; False once this job has used up its requeues."""
         n = self.store.bump(f"infra_requeues:{sid}")
-        lost = self.store.bump("consecutive_sandbox_lost")
-        # Modal is failing: stop taking work for a while rather than burn the job's requeues.
-        self._infra_pause_until = time.time() + INFRA_BACKOFF_S[min(lost, len(INFRA_BACKOFF_S)) - 1]
-        if lost == self.cfg.infra_failure_threshold:
+        # Jobs already running at the last loss went down with it: one loss, not one each (a
+        # family of 26 used to pause the node for half an hour).
+        with self._fetch_lock:
+            again = self._started.pop(sid, time.time()) <= self._last_lost
+            self._last_lost = max(self._last_lost, time.time())
+        lost = self.store.count("consecutive_sandbox_lost") if again else self.store.bump("consecutive_sandbox_lost")
+        # Don't burn the job's requeues: leave its task for a while, and once losses go on
+        # without one success between them, Modal is failing: take nothing for a while.
+        wait = lambda n: INFRA_BACKOFF_S[min(max(n, 1), len(INFRA_BACKOFF_S)) - 1]
+        self._task_pause[task] = time.time() + wait(lost)
+        if (beyond := lost - self.cfg.infra_failure_threshold) >= 0:
+            self._infra_pause_until = time.time() + wait(beyond + 1)
+        if lost == self.cfg.infra_failure_threshold and not again:
             alerts.send(self.cfg, "infra", f"{lost} evaluations in a row lost to sandbox infrastructure "
                         "failures (Modal); jobs go back to the hub uncounted", last_run_id=sid, task=task)
         if n > MAX_INFRA_REQUEUES:

@@ -44,6 +44,9 @@ class Store:
         if "kind" not in cols:    # nodes installed before baseline finals: every job was an agent's
             self.db.execute("ALTER TABLE submissions ADD COLUMN kind TEXT NOT NULL DEFAULT 'agent'")
             self.db.commit()
+        if "owner" not in cols:   # nodes installed before reloads: one process ran everything
+            self.db.execute("ALTER TABLE submissions ADD COLUMN owner TEXT")
+            self.db.commit()
         self.lock = threading.Lock()
 
     def add(self, sid: str, task: str, submitter: str, release_after_s: int,
@@ -79,18 +82,18 @@ class Store:
                 f"SELECT COUNT(*) FROM submissions WHERE task=? AND split='test' AND kind {op} 'baseline'",
                 (task,)).fetchone()[0]
 
-    def next_queued(self) -> tuple[str, str, str] | None:
+    def next_queued(self, owner: str | None = None) -> tuple[str, str, str] | None:
+        """Claim the oldest queued job, in one statement: two workers never get one job."""
         with self.lock, self.db:
-            row = self.db.execute(
-                "SELECT id, task, submitter FROM submissions WHERE status='queued' "
-                "ORDER BY created LIMIT 1").fetchone()
-            if row:
-                self.db.execute("UPDATE submissions SET status='running' WHERE id=?", (row[0],))
-            return row
+            return next(iter(self.db.execute(
+                "UPDATE submissions SET status='running', owner=? WHERE id = (SELECT id FROM submissions "
+                "WHERE status='queued' ORDER BY created LIMIT 1) RETURNING id, task, submitter",
+                (owner,)).fetchall()), None)
 
-    def start(self, sid: str) -> None:
+    def start(self, sid: str, owner: str | None = None) -> None:
+        """`owner`: the worker process that runs it (handoff.Instance)."""
         with self.lock, self.db:
-            self.db.execute("UPDATE submissions SET status='running' WHERE id=?", (sid,))
+            self.db.execute("UPDATE submissions SET status='running', owner=? WHERE id=?", (owner, sid))
 
     def finish(self, sid: str, result: dict) -> None:
         with self.lock, self.db:
@@ -158,11 +161,13 @@ class Store:
             return self.db.execute("UPDATE submissions SET status='queued' WHERE id=? AND status='running'",
                                    (sid,)).rowcount > 0
 
-    def requeue_running(self) -> int:
-        """On restart, runs interrupted mid-flight go back to the queue."""
+    def requeue_running(self, live: set[str] = frozenset()) -> int:
+        """Runs interrupted mid-flight go back to the queue: all but those of the workers
+        still running (`live`)."""
         with self.lock, self.db:
             return self.db.execute(
-                "UPDATE submissions SET status='queued' WHERE status='running'").rowcount
+                "UPDATE submissions SET status='queued' WHERE status='running' AND (owner IS NULL OR owner "
+                f"NOT IN ({','.join('?' * len(live))}))", tuple(live)).rowcount
 
     def summary(self) -> dict:
         with self.lock:
@@ -183,6 +188,12 @@ class Store:
                 "ON CONFLICT(name) DO UPDATE SET value = value + 1", (name,))
             return self.db.execute("SELECT value FROM counters WHERE name=?",
                                    (name,)).fetchone()[0]
+
+    def count(self, name: str) -> int:
+        """A counter's value, unchanged."""
+        with self.lock:
+            row = self.db.execute("SELECT value FROM counters WHERE name=?", (name,)).fetchone()
+            return row[0] if row else 0
 
     # ---------------------------------------------------------------- ladder
 

@@ -23,9 +23,10 @@ import pandas as pd
 import yaml
 
 from . import leakage
-from .contract import SCALARS, Contract, gate_metrics, to_canonical, validate_predictions
+from .contract import (SCALARS, Contract, Field, check_frame, gate_metrics, to_canonical,
+                       validate_predictions)
 from .errors import EvalError
-from .prepare import DataError, prepare, synth_column
+from .prepare import DataError, prepare, split_labels, synth_column
 from .sandbox import LocalSandbox, Mount
 from .scaffold import synth_inputs
 
@@ -92,8 +93,50 @@ def real_data(c: Contract, data: Path, tmp: Path) -> tuple[pd.DataFrame, pd.Data
     """A provider-style table or folder, prepared the way `connect` prepares it."""
     inputs_dir, answers, _ = prepare(c, data, tmp / "prepared")
     private = answers.parent / "answers_files"
-    return (pd.read_parquet(inputs_dir / "samples.parquet"), pd.read_parquet(answers),
-            private if private.exists() else None)
+    truth = pd.read_parquet(answers)
+    # The constant case reads each item by name; reject malformed list cells up front.
+    lists = [f for f in c.answers if f.type == "list"]
+    if bad := check_frame(lists, truth, strict_columns=False):
+        raise DataError([f"Invalid list answer column '{bad[0]}' ({bad[1]})."])
+    return pd.read_parquet(inputs_dir / "samples.parquet"), truth, private if private.exists() else None
+
+
+def one_partition(c: Contract, inputs: pd.DataFrame, answers: pd.DataFrame
+                  ) -> tuple[pd.DataFrame, pd.DataFrame, str | None]:
+    """The rows one evaluation sees. With a `by_column` split the node scores the validation
+    rows and the test rows in separate runs, so the scorer never sees both at once and may
+    refuse a mix. Check it on the half the benchmark uses."""
+    if not (c.split and c.split.by_column):
+        return inputs, answers, None
+    col = split_labels(answers, c.split.by_column)
+    # A repeated key can pull rows from both partitions into the merge below.
+    if answers.duplicated(c.key).any() or inputs.duplicated(c.key).any():
+        raise DataError(["Duplicate sample keys in fixed split."])
+    if not len(col):
+        return inputs, answers, None
+    want = "validation" if (col == "validation").any() else "test"
+    answers = answers[col == want].reset_index(drop=True)
+    inputs = inputs.merge(answers[c.key], on=c.key).reset_index(drop=True)
+    return inputs, answers, (f"split '{c.split.by_column}': checking the {len(answers):,} {want} "
+                             "rows, the way one evaluation scores one half at a time")
+
+
+def _constant_lists(field: Field, rows: pd.Series) -> list:
+    """Keep each row's width, even for empty panels. Share a number only between items
+    with the same type and constraints; a float intensity needn't be a valid count."""
+    numbers, constants = {}, {}
+    for item in field.items:
+        if item.in_input:  # allowed candidates depend on the row
+            continue
+        first = next((x for row in rows for x in row[item.name] if pd.notna(x)), None)
+        if first is None:
+            continue
+        if item.type in ("int", "float"):
+            spec = (item.type, item.min, item.max, tuple(item.allowed or ()))
+            first = numbers.setdefault(spec, first)
+        constants[item.name] = first
+    return [{k: [constants[k]] * len(xs) if k in constants else xs for k, xs in row.items()}
+            for row in rows]
 
 
 def cases(c: Contract, inputs: pd.DataFrame, answers: pd.DataFrame) -> list[Case]:
@@ -102,7 +145,11 @@ def cases(c: Contract, inputs: pd.DataFrame, answers: pd.DataFrame) -> list[Case
     rng = np.random.default_rng(0)
     one_class = answers.copy()
     for f in c.answers:
-        if f.name not in c.key and not (c.split and f.name == c.split.by_column):
+        if f.name in c.key or (c.split and f.name == c.split.by_column):
+            continue
+        if f.type == "list":
+            one_class[f.name] = _constant_lists(f, answers[f.name])
+        else:
             one_class[f.name] = synth_column(f, inputs, rng, constant=True)
     out.append(Case("answers all one value (e.g. one class)", inputs, one_class))
     # A group with no rows: scorers that skip it emit fewer metrics than the contract
@@ -228,22 +275,26 @@ def check(task_dir: Path, data: Path | None = None, n: int = 300, seed: int = 0)
             task_dir = tmp / "task"
             (task_dir / "contract.yaml").write_text(yaml.safe_dump(patched, sort_keys=False))
         answers_dir = None
-        if data is not None:
-            try:
+        try:
+            if data is not None:
                 inputs, answers, answers_dir = real_data(c, data, tmp)
-            except DataError as e:
-                for p in e.problems:
-                    print(f"  FAIL  --data: {p}")
-                return len(problems) + len(e.problems)
-            print(f"  data: {len(inputs):,} rows from {data}; predictions are synthetic")
-        else:
-            inputs, answers = synth_data(c, n, seed)
-            print(f"  data: {n} synthetic rows (pass --data <table or folder> to use real-shaped rows)")
-            if c.data.private:
-                answers_dir = tmp / "answers_files"
-                answers_dir.mkdir()
-                print("  note: the scorer-only files (data.private) are missing in synthetic data; "
-                      "pass --data <folder> to check a scorer that reads them")
+                print(f"  data: {len(inputs):,} rows from {data}; predictions are synthetic")
+            else:
+                inputs, answers = synth_data(c, n, seed)
+                print(f"  data: {n} synthetic rows (pass --data <table or folder> to use real-shaped rows)")
+                if c.data.private:
+                    answers_dir = tmp / "answers_files"
+                    answers_dir.mkdir()
+                    print("  note: the scorer-only files (data.private) are missing in synthetic data; "
+                          "pass --data <folder> to check a scorer that reads them")
+            inputs, answers, note = one_partition(c, inputs, answers)
+        except DataError as e:
+            source = "--data" if data is not None else "synthetic data"
+            for p in e.problems:
+                print(f"  FAIL  {source}: {p}")
+            return len(problems) + len(e.problems)
+        if note:
+            print(f"  {note}")
         seen = {}
         for case in cases(c, inputs, answers):
             out, why = run_scorer(c, task_dir, case, answers_dir, tmp, seed, synthetic=data is None)

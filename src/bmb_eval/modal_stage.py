@@ -17,7 +17,10 @@ import os
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
+
+COPIES = 16          # files copied at once
 
 
 def main(spec_path: str) -> int:
@@ -30,7 +33,8 @@ def main(spec_path: str) -> int:
     if missing:
         print(json.dumps({"missing": missing}), flush=True)
         return 0
-    for f in files:
+
+    def copy(f: dict) -> None:
         rel = PurePosixPath(f["path"])
         if rel.is_absolute() or ".." in rel.parts:      # checked on the node too
             raise SystemExit(f"unsafe path {f['path']!r}")
@@ -39,6 +43,10 @@ def main(spec_path: str) -> int:
         if not (dst.is_file() and dst.stat().st_size == f["size"]):
             shutil.copyfile(blobs / f["sha256"], dst)
         os.chmod(dst, 0o555 if f.get("executable") else 0o444)
+    # Volume reads and writes are network calls: one file at a time, staging took 83 s at the
+    # median and up to 16 min for a bundle of thousands of small files.
+    with ThreadPoolExecutor(COPIES) as pool:
+        list(pool.map(copy, files))
     # Volumes mounted in a sandbox are persisted on sync (and when the sandbox ends).
     subprocess.run(["sync", str(out)], check=False)
     print(json.dumps({"ok": True, "files": len(files)}), flush=True)

@@ -2020,8 +2020,8 @@ def test_run_forever_drains_on_sigterm_and_restores_handlers(connected, monkeypa
     assert w.run_forever() is True
     assert signal.getsignal(signal.SIGTERM) is before
 
-def test_next_bare_code_works_after_a_connect_stops_at_bad_data(hub, node_dir, provider_files,
-                                                                 tmp_path):
+def test_next_bare_code_works_after_a_connect_stops_at_bad_data(hub, provider_files,
+                                                                 tmp_path, monkeypatch, capsys):
     """Multi-task email, own machine: the first command (with the hub) hits a data problem;
     the next task's command has just the code."""
     import pandas as pd
@@ -2029,22 +2029,27 @@ def test_next_bare_code_works_after_a_connect_stops_at_bad_data(hub, node_dir, p
     data, task_dir = provider_files
     fresh = tmp_path / "fresh"
     fresh.mkdir()
+    # Exercise first-time setup without detecting or building a host container image.
+    monkeypatch.setattr(cli, "detect_engine", lambda: "local")
+    config = fresh / "config.yaml"
     first, _ = store.add_enrollment(task_dir)
     pd.read_csv(data).drop(columns=["sequence"]).to_csv(tmp_path / "bad.csv", index=False)
-    with pytest.raises(SystemExit):
-        cli.main(["--config", str(fresh / "config.yaml"), "connect", first, "--hub", url,
+    with pytest.raises(SystemExit, match="Fix it"):
+        cli.main(["--config", str(config), "connect", first, "--hub", url,
                   "--data", str(tmp_path / "bad.csv"), "--yes", "--no-service"])
+    assert "It has no column 'sequence'" in capsys.readouterr().out
+    assert not Config.load(config).hub
+    assert (fresh / "hub_url").read_text().strip() == url
     second = scaffold.write_task("second", tmp_path / "authored_second",
                                  [("variant_id", "string", False), ("sequence", "string", False)],
                                  [("variant_id", "string", False), ("fitness", "float", False)],
                                  ["variant_id"], "regression", "fitness")
     code, _ = store.add_enrollment(second)
-    # Must get past parsing the bare code (it would say "doesn't look like a connect code").
-    try:
-        cli.main(["--config", str(fresh / "config.yaml"), "connect", code, "--data", str(data),
-                  "--yes", "--no-service"])
-    except SystemExit as e:
-        assert "connect code" not in str(e)
+    cli.main(["--config", str(config), "connect", code, "--data", str(data),
+              "--yes", "--no-service"])
+    connected_cfg = Config.load(config)
+    assert connected_cfg.hub["url"] == url
+    assert set(connected_cfg.tasks) == {"second"}
 
 
 class _Overlap:
@@ -2699,6 +2704,87 @@ def test_a_job_that_does_not_fit_evicts_cached_files_no_job_holds(connected, mon
     assert held.exists()
     events = [json.loads(x)["event"] for x in (cfg.state_dir / "audit.jsonl").read_text().splitlines()]
     assert "cache_evicted_for_room" in events
+
+
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("pressure", [False, True])
+def test_cache_eviction_cannot_race_bundle_acquisition(cfg, retry, pressure):
+    """Pause eviction after the keep snapshot. A new job or batch retry must either
+    pin its cache hit through assembly or see the miss and download it again."""
+    import hashlib
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import Mock
+
+    cfg.cache_gb = cfg.min_free_gb = 0
+    w = Worker(cfg, api=Mock())
+    sha = hashlib.sha256(b"abc").hexdigest()
+    files = [{"path": "predict.py", "sha256": sha, "size": 3}]
+    w.cache.put(sha, 3, io.BytesIO(b"abc").read)
+    w.api.download.side_effect = lambda info, cache, s, n: cache.put(s, n, io.BytesIO(b"abc").read)
+    w._pending_files[sha] = 3                        # no disk poll since this download
+    if retry:
+        (w.queue_dir / "new.json").write_text(json.dumps({"files": files}))
+        w._staged_sids.add("new")
+
+    ready, resume = threading.Event(), threading.Event()
+    held, fetch, lock = w._held_files, w._fetch, w._evict_lock
+    caller = threading.current_thread()
+
+    def snapshot():
+        keep = held()
+        ready.set()
+        assert resume.wait(5)
+        return keep
+
+    class ObservedLock:
+        def __enter__(self):
+            if threading.current_thread() is caller:
+                resume.set()                         # acquisition waits behind eviction
+            return lock.__enter__()
+
+        def __exit__(self, *args):
+            return lock.__exit__(*args)
+
+    def fetch_then_assemble(*args):
+        n = fetch(*args)
+        resume.set()                                 # old code: unlocked cache hit
+        eviction.result(timeout=5)                   # eviction finishes before assembly
+        return n
+
+    w._held_files, w._evict_lock, w._fetch = snapshot, ObservedLock(), fetch_then_assemble
+    with ThreadPoolExecutor(1) as pool:
+        eviction = pool.submit(w._make_room, 1 << 60) if pressure else pool.submit(w._evict)
+        assert ready.wait(5)
+        if not retry:
+            assert w._take(dict(task=TASK, submission_id="new", submitter="b", manifest={"files": files}))
+            assert w._pending_files == {sha: 3}      # the miss was reserved before downloading
+        bundle = w._bundle([("new", TASK, "b")], {"files": files}, {sha: {}})
+        assert (bundle / "predict.py").read_bytes() == b"abc"
+        assert w.api.download.call_count == 1
+
+
+def test_making_room_for_a_job_spares_its_cache_hits(cfg, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    cfg.min_free_gb = 0
+    w = Worker(cfg, api=Mock())
+    hit = w.cache.path("a" * 64)
+    hit.write_bytes(b"abc")
+    files = [{"path": "predict.py", "sha256": hit.name, "size": 3},
+             {"path": "extra", "sha256": "b" * 64, "size": 2}]
+    job = dict(task=TASK, submission_id="new", submitter="b", manifest={"files": files})
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(free=3 - w.cache.total_bytes()))
+    assert w._take(job) is None                      # dropping our own hit would not help
+    assert hit.read_bytes() == b"abc" and not w._pending_files
+    spare = w.cache.path("c" * 64)
+    spare.write_bytes(b"xy")
+    os.utime(hit, (1, 1))                           # the hit would otherwise go first
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(free=5 - w.cache.total_bytes()))
+    assert w._take(job) is not None and not spare.exists()
+    cfg.cache_gb = 0
+    w._evict()                                      # admission won: its queue entry pins the hit
+    assert hit.read_bytes() == b"abc" and w._pending_files == {"b" * 64: 2}
 
 
 def test_node_below_min_free_asks_for_no_work(connected, monkeypatch):

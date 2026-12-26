@@ -121,6 +121,97 @@ def test_family_manifest_is_stored_once(hub):
     assert set(job["downloads"]) == set(contents)
 
 
+def test_validation_ladder_without_a_previous_best(hub):
+    """A reported null ladder result isn't pending, zero, or an excuse to drop the attempt."""
+    from types import SimpleNamespace
+
+    from bmb_eval.runner import Runner
+
+    store, url, *_ = hub
+    agent, op = store.add_agent("attempt"), store.set_operator()
+    manifest, _ = _bundle()
+    store.add_submission("group", ["a", "b"], "attempt", manifest, family=True, final=False)
+    store.add_submission("solo", ["a"], "attempt", manifest, family=False, final=False)
+    runner = SimpleNamespace(store=SimpleNamespace(ladder_best=lambda *args: None))
+    contract = SimpleNamespace(id="a", version=1, ladder_step=0.05, headline="m",
+                               metric=lambda name: SimpleNamespace(goal="max"))
+    row = Runner._ladder(runner, {"status": "ok", "headline": "m", "metrics": {"m": None}},
+                         contract, "attempt")
+    assert row["metrics"] is None and row["improved"] is False
+    store.q("UPDATE submissions SET status='queued'")
+    store.q("UPDATE submissions SET status='done', result=? WHERE task='a'", (json.dumps(row),))
+    part = store.group_view("group")["partial"]
+    assert part["datasets"] == {"a": row} and part["pending"] == ["b"]
+    assert part["combined_so_far"] is None and part["datasets_scored"] == 0
+    assert _req(url, "/v1/submissions/group", agent)[1]["partial"] == part
+    views = _req(url, "/v1/operator/submissions?agent=attempt", op)[1]["submissions"]
+    by_id = {v["submission_id"]: v for v in views}
+    assert by_id["group"]["partial"] == part
+    assert by_id["solo"]["result"] == {"status": "error", "headline": "m", "combined": None,
+                                      "datasets_scored": 0, "datasets": {"a": row}}
+    assert all(r["value"] is None for r in store.all_submissions()["submissions"])
+    for value in (0, 0.75):
+        other = {**row, "metrics": {"m": value}}
+        store.q("UPDATE submissions SET status='done', result=? WHERE task='b'", (json.dumps(other),))
+        result = store.group_view("group")["result"]
+        assert result["status"] == "ok" and result["datasets_scored"] == 1
+        assert result["combined"] == value and result["datasets"] == {"a": row, "b": other}
+
+
+def test_attempt_manifest_is_operator_only_and_independent_of_results(hub):
+    store, url, *_ = hub
+    agent, op = store.add_agent("attempt"), store.set_operator()
+    manifest, _ = _bundle()
+    mid = store.add_submission("group", ["a", "b"], "attempt", manifest, family=True, final=False)
+    store.add_submission("solo", ["c"], "attempt", manifest, family=False, final=False)
+    store.q("UPDATE submissions SET status='queued'")
+    store.request_final("solo")
+    store.add_submission("reg", ["d"], "attempt", manifest, family=False, final=True)
+    store.q("UPDATE submissions SET status='registered' WHERE id='reg'")
+    result = json.dumps({"status": "ok", "headline": "test_metric", "metrics": {"test_metric": 0}})
+    store.q("UPDATE submissions SET status='done', result=? WHERE id='group-a'", (result,))
+    path = "/v1/operator/submissions?agent=attempt"
+    assert _req(url, path, agent)[0] == 401
+    views = {v["submission_id"]: v for v in _req(url, path, op)[1]["submissions"]}
+    assert set(views) == {"group", "solo", "reg"}  # no test split
+    assert views["group"]["manifest_id"] == views["solo"]["manifest_id"] == mid
+    assert "manifest_id" not in views["reg"]
+    group = _req(url, "/v1/submissions/group", agent)[1]
+    assert "manifest_id" not in group and group["partial"]["combined_so_far"] == 0
+    assert views["group"] == {**group, "created": views["group"]["created"], "manifest_id": mid}
+    assert "manifest_id" not in _req(url, "/v1/submissions/solo", agent)[1]
+    assert all("manifest_id" not in r for r in _req(url, "/v1/operator/submissions/all", op)[1]["submissions"])
+    store.q("UPDATE submissions SET status='done', result=? WHERE id='group-b'", (result,))
+    done = next(v for v in store.agent_submissions("attempt") if v["submission_id"] == "group")
+    assert done["manifest_id"] == mid and done["result"]["combined"] == 0
+
+
+def test_attempt_manifest_omitted_on_ambiguity(tmp_path):
+    store = hub_mod.HubStore(tmp_path / "hub_state")
+    manifest, _ = _bundle()
+    mid = store.add_submission("group", ["a", "b"], "attempt", manifest, family=True, final=False)
+    assert store.agent_submissions("attempt") == []
+    store.q("UPDATE submissions SET status='assigned' WHERE task='a'")
+    for status in ("uploading", "uploading_final", "registered", "unknown"):
+        store.q("UPDATE submissions SET status=? WHERE task='b'", (status,))
+        assert "manifest_id" not in store.agent_submissions("attempt")[0]
+    store.q("UPDATE submissions SET status='queued' WHERE task='b'")
+    for bad in ("a" * 64, "A" * 64, "a" * 63, "a" * 64 + "\n"):
+        store.q("UPDATE submissions SET manifest_id=? WHERE task='b'", (bad,))
+        assert "manifest_id" not in store.agent_submissions("attempt")[0]
+        if bad != "a" * 64:
+            store.q("UPDATE submissions SET manifest_id=?", (bad,))
+            assert "manifest_id" not in store.agent_submissions("attempt")[0]
+        store.q("UPDATE submissions SET manifest_id=?", (mid,))
+    assert store.agent_submissions("attempt")[0]["manifest_id"] == mid
+    store.q("UPDATE submissions SET task='a' WHERE id='group-b'")
+    assert "manifest_id" not in store.agent_submissions("attempt")[0]
+    store.q("UPDATE submissions SET task='b' WHERE id='group-b'")
+    store.add_submission("group", ["c"], "attempt", manifest, family=False, final=False)
+    store.q("UPDATE submissions SET status='queued' WHERE id='group'")
+    assert "manifest_id" not in store.agent_submissions("attempt")[0]
+
+
 def test_concurrent_polls_never_get_the_same_job(hub):
     store, url, *_ = hub
     _serve_tasks(store, "t")
@@ -284,6 +375,8 @@ def test_older_hub_db_moves_manifests_out_once(tmp_path):
                    one=True)[0] == 5
     assert store.manifest(store.q("SELECT manifest_id FROM submissions WHERE id='s'", one=True)[0]) == solo_m
     assert store.group_view("g")["status"] == "done"
+    assert [(v["submission_id"], v["manifest_id"]) for v in store.agent_submissions("a1")] == [
+        ("g", manifest_id(fam_m)), ("s", manifest_id(solo_m))]
     fid = store.request_final("g-ds2")
     assert store.q("SELECT manifest_id FROM submissions WHERE id=?", (fid,), one=True)[0] == manifest_id(fam_m)
     assert len(list(h.glob("hub.db.bak-*-manifests"))) == 1          # backed up before the move

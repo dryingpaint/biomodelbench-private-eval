@@ -459,3 +459,189 @@ def test_offsite_backup_uploads_a_checked_copy(tmp_path):
     assert not (tmp_path / "hub.db.offsite.tmp").exists()
     assert store.setting("last_offsite_backup")["url"] == url
     assert not list(tmp_path.glob("hub.db.bak-*"))          # local copies untouched
+
+
+def _second_node(store):
+    store.q("INSERT INTO nodes (id, secret_sha256, name, created, last_seen, accepting) "
+            "VALUES ('node_2', ?, 'n2', 0, NULL, 1)", (hub_mod._h("bmbn_2"),))
+    store.q("INSERT INTO node_tasks VALUES ('t', 'node_2', NULL)")
+
+
+def _queue(store, sid, agent="a1", split="validation", kind="agent"):
+    store.add_submission(sid, ["t"], agent, _bundle()[0], family=False, final=False)
+    store.q("UPDATE submissions SET status='queued', split=?, kind=? WHERE id=?", (split, kind, sid))
+
+
+def _take(url, secret, sid):
+    code, job = _req(url, "/v1/node/next", secret)
+    assert code == 200 and job["submission_id"] == sid
+    return tuple(job["used_elsewhere"][k] for k in ("today", "total", "finals"))
+
+
+def test_a_job_says_what_the_tasks_other_nodes_used(hub):
+    store, url, *_ = hub
+    _serve_tasks(store, "t")
+    _second_node(store)
+    one, two = NODE_SECRET, "bmbn_2"
+    for a in ("a1", "a2"):
+        store.add_agent(a)
+    _queue(store, "v1")
+    assert _take(url, one, "v1") == (0, 0, 0)
+    _queue(store, "v2")
+    assert _take(url, one, "v2") == (0, 0, 0)               # a node's own jobs are its own count
+    _queue(store, "v3")
+    assert _take(url, two, "v3") == (2, 2, 0)
+    _queue(store, "other", agent="a2")
+    assert _take(url, two, "other") == (0, 0, 0)            # caps are per agent
+    # The day is the one a node took the job on, not the one it was submitted on.
+    store.q("UPDATE submissions SET created=created-86400 WHERE id='v1'")
+    store.q("UPDATE submissions SET assigned=assigned-86400 WHERE id='v2'")
+    _queue(store, "v4")
+    assert _take(url, two, "v4") == (1, 2, 0)
+    # Handed back and taken by the other node: it counts there only.
+    assert _req(url, "/v1/node/hello", one, {"accepting": True, "held": ["v2"]})[0] == 200
+    assert _take(url, two, "v1") == (0, 1, 0)
+    # A refused validation job counts, as on its node; one its node says it didn't count doesn't.
+    _req(url, "/v1/node/results/v3", two, {"status": "error", "error": {"code": "quota_exceeded"}})
+    _req(url, "/v1/node/results/v4", two, {"status": "error", "error": {"code": "infra_error"}, "counted": False})
+    _queue(store, "v5")
+    assert _take(url, one, "v5") == (2, 2, 0)               # v1, v3
+    # A node that no longer serves the task counts for nothing, as before it had another.
+    store.q("DELETE FROM node_tasks WHERE node_id='node_2'")
+    _queue(store, "v6")
+    assert _take(url, one, "v6") == (0, 0, 0)
+
+
+def test_other_nodes_finals_are_counted_by_kind_unless_refused(hub):
+    store, url, *_ = hub
+    _serve_tasks(store, "t")
+    _second_node(store)
+    store.add_agent("a1")
+    results = {"f1": {"status": "ok"}, "f2": {"status": "error", "error": {"code": "predict_timeout"}},
+               "f3": {"status": "error", "error": {"code": "final_quota_exceeded"}},
+               "f4": {"status": "error", "error": {"code": "bundle_invalid"}}, "f5": None}
+    for sid, res in results.items():
+        _queue(store, sid, split="test")
+        _take(url, NODE_SECRET, sid)
+        if res:
+            _req(url, f"/v1/node/results/{sid}", NODE_SECRET, res)
+    _queue(store, "b1", split="test", kind="baseline")
+    assert _take(url, "bmbn_2", "b1") == (0, 0, 0)
+    _queue(store, "f6", split="test", agent="a2")
+    assert _take(url, "bmbn_2", "f6") == (0, 0, 3)          # f1, f2 and f5, still running
+    _queue(store, "b2", split="test", kind="baseline")
+    assert _take(url, NODE_SECRET, "b2") == (0, 0, 1)
+
+
+def test_two_nodes_claiming_at_once_never_both_see_the_last_slot_free(hub):
+    store, url, *_ = hub
+    _serve_tasks(store, "t")
+    _second_node(store)
+    store.add_agent("a1")
+    for i in range(20):
+        _queue(store, f"s{i:02d}")
+    seen = {NODE_SECRET: [], "bmbn_2": []}
+
+    def poll(secret):
+        while (r := _req(url, "/v1/node/next", secret))[0] == 200:
+            seen[secret].append(r[1]["used_elsewhere"]["total"])
+    threads = [threading.Thread(target=poll, args=(s,)) for s in seen]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    # Own jobs before this one + the other node's: each count from 0 to 19 exactly once.
+    assert sorted(i + n for got in seen.values() for i, n in enumerate(got)) == list(range(20))
+
+
+def _silent(store, node, seconds):
+    store.q("UPDATE nodes SET last_seen=? WHERE id=?", (time.time() - seconds, node))
+
+
+def _hello(url, secret, held=(), **kw):
+    assert _req(url, "/v1/node/hello", secret, {"accepting": True, "held": list(held), **kw})[0] == 200
+
+
+@pytest.fixture
+def stranded(hub):
+    """Two nodes serve t; node_1 took final f1 and went silent. The hub has been up for a day."""
+    store, url, _, handler = hub
+    _serve_tasks(store, "t")
+    _second_node(store)
+    store.add_agent("a1")
+    handler.started -= 86400
+    _queue(store, "f1", split="test")
+    _take(url, NODE_SECRET, "f1")
+    _silent(store, "node_1", hub_mod.DEAD_NODE_S + 60)
+    return store, url, handler
+
+
+def _row(store, sid):
+    return store.q("SELECT status, node_id, result FROM submissions WHERE id=?", (sid,), one=True)
+
+
+def test_a_dead_nodes_job_moves_and_its_late_result_is_ignored(stranded):
+    store, url, _ = stranded
+    assert _take(url, "bmbn_2", "f1") == (0, 0, 0)          # no longer counted on node_1
+    # node_1 returns, still holding it: it stays where it is, is handed to nobody, counts once.
+    _hello(url, NODE_SECRET, held=["f1"])
+    assert _row(store, "f1")[:2] == ("assigned", "node_2")
+    for secret in (NODE_SECRET, "bmbn_2"):
+        assert _req(url, "/v1/node/next", secret)[0] == 204
+    _req(url, "/v1/node/results/f1", "bmbn_2", {"status": "ok", "from": 2})
+    assert _req(url, "/v1/node/results/f1", NODE_SECRET, {"status": "ok", "from": 1})[0] == 200
+    status, node, result = _row(store, "f1")
+    assert (status, node, json.loads(result)["from"]) == ("done", "node_2", 2)
+    _queue(store, "f2", split="test")
+    assert _take(url, NODE_SECRET, "f2") == (0, 0, 1)
+
+
+def test_a_returned_nodes_result_stands_if_it_is_first(stranded):
+    store, url, _ = stranded
+    _take(url, "bmbn_2", "f1")
+    _req(url, "/v1/node/results/f1", NODE_SECRET, {"status": "ok", "from": 1})
+    _hello(url, "bmbn_2", held=["f1"])
+    _req(url, "/v1/node/results/f1", "bmbn_2", {"status": "ok", "from": 2})
+    _hello(url, "bmbn_2")
+    status, node, result = _row(store, "f1")
+    assert (status, node, json.loads(result)["from"]) == ("done", "node_1", 1)
+    assert _req(url, "/v1/node/next", "bmbn_2")[0] == 204
+
+
+@pytest.mark.parametrize("why", ["checked in", "hub just started", "blocked", "not accepting", "not asked for",
+                                 "sealed name", "sealed data"])
+def test_a_job_stays_with_its_node(stranded, why):
+    store, url, handler = stranded
+    path = "/v1/node/next"
+    if why == "checked in":
+        _silent(store, "node_1", hub_mod.DEAD_NODE_S - 60)
+    elif why == "hub just started":
+        handler.started = time.time()
+    elif why == "blocked":
+        _hello(url, "bmbn_2", blocked={"t": "not approved"})
+    elif why == "not accepting":
+        _hello(url, "bmbn_2", accepting=False)
+    elif why == "not asked for":
+        path += "?tasks=u"
+    else:
+        sealed = "name='sealed-x'" if why == "sealed name" else "confidential='{}'"
+        store.q(f"UPDATE nodes SET {sealed} WHERE id='node_1'")
+    assert _req(url, path, "bmbn_2")[0] == 204
+    assert _row(store, "f1")[:2] == ("assigned", "node_1")
+
+
+def test_a_one_node_tasks_job_waits_for_its_node(stranded):
+    store, url, _ = stranded
+    store.q("UPDATE node_tasks SET task='u' WHERE node_id='node_2'")
+    assert _req(url, "/v1/node/next", "bmbn_2")[0] == 204
+    assert _row(store, "f1")[:2] == ("assigned", "node_1")
+
+
+def test_a_dead_nodes_family_moves_together(stranded):
+    store, url, _ = stranded
+    for n in ("node_1", "node_2"):
+        store.q("INSERT INTO node_tasks VALUES ('u', ?, NULL)", (n,))
+    store.add_submission("fam", ["u"], "a1", _bundle()[0], family=True, final=False)
+    store.q("UPDATE submissions SET status='assigned', node_id='node_1', split='test' WHERE group_id='fam'")
+    code, job = _req(url, "/v1/node/next", "bmbn_2")
+    assert code == 200 and job["siblings"] == 1

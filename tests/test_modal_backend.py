@@ -874,6 +874,7 @@ def test_a_request_modal_refuses_fails_fast_uncounted_with_an_alert(modal_big_fi
     assert "modal_request_refused" in events and "job_refused_by_sandbox" in events
     assert "modal_infra_failure" not in events and "job_requeued_infra" not in events
     assert w.store.count_final("split_task") == 0             # the final isn't used up
+    assert r["counted"] is False                              # nor on the task's other nodes
     assert any("refused" in s for k, s in sent if k == "infra")
 
 

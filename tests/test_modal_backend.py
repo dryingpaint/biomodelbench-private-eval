@@ -1030,3 +1030,15 @@ def test_executable_files_stay_executable_from_modals_copy(modal_connected, tmp_
     assert [(f["path"], f.get("executable")) for f in sb._bundle_files(tmp_path)] == [("a.py", None), ("bin/tool", True)]
     sb.drop_manifest(tmp_path)
     assert not sb._manifests
+
+
+def test_a_command_reads_no_data_file_whose_hash_is_saved(two_tasks, monkeypatch):
+    """`approve` re-read every data file (147 GB and counting, 2026-12-26) to find what changed."""
+    cfg, *_ = two_tasks
+    _change_answers(cfg, "other")
+    monkeypatch.setattr(approval, "_hash_cache", {})           # a new process
+    read, opened = [], Path.open
+    monkeypatch.setattr(Path, "open", lambda self, *a, **k: (read.append(self.name), opened(self, *a, **k))[1])
+    assert modal_sync.unsynced(cfg) == ["other"]
+    modal_sync.sync(cfg, say=lambda *a: None)
+    assert [n for n in read if n.endswith(".parquet")] == ["answers.parquet"]     # the changed one

@@ -84,6 +84,7 @@ def _tree_hash(d: Path) -> str:
 
 def fingerprint_tasks(cfg: Config) -> dict:
     """Each task's contract, scorer and data hashes (also what a Modal node's MANIFEST records)."""
+    _load_hashes(cfg.state_dir)
     tasks = {}
     for tid, t in sorted(cfg.tasks.items()):
         tasks[tid] = {
@@ -101,7 +102,6 @@ def fingerprint_tasks(cfg: Config) -> dict:
 def fingerprint(cfg: Config, running: dict | None = None) -> dict:
     """`running`: the node-wide part (code, sandbox) of the process that asks, when that isn't
     what is on disk now (see blocks)."""
-    _load_hashes(cfg.state_dir)
     _seen.clear()
     if running is not None:
         out = {**running, "tasks": _task_parts(cfg)}

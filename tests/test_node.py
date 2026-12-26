@@ -2701,6 +2701,87 @@ def test_a_job_that_does_not_fit_evicts_cached_files_no_job_holds(connected, mon
     assert "cache_evicted_for_room" in events
 
 
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("pressure", [False, True])
+def test_cache_eviction_cannot_race_bundle_acquisition(cfg, retry, pressure):
+    """Pause eviction after the keep snapshot. A new job or batch retry must either
+    pin its cache hit through assembly or see the miss and download it again."""
+    import hashlib
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import Mock
+
+    cfg.cache_gb = cfg.min_free_gb = 0
+    w = Worker(cfg, api=Mock())
+    sha = hashlib.sha256(b"abc").hexdigest()
+    files = [{"path": "predict.py", "sha256": sha, "size": 3}]
+    w.cache.put(sha, 3, io.BytesIO(b"abc").read)
+    w.api.download.side_effect = lambda info, cache, s, n: cache.put(s, n, io.BytesIO(b"abc").read)
+    w._pending_files[sha] = 3                        # no disk poll since this download
+    if retry:
+        (w.queue_dir / "new.json").write_text(json.dumps({"files": files}))
+        w._staged_sids.add("new")
+
+    ready, resume = threading.Event(), threading.Event()
+    held, fetch, lock = w._held_files, w._fetch, w._evict_lock
+    caller = threading.current_thread()
+
+    def snapshot():
+        keep = held()
+        ready.set()
+        assert resume.wait(5)
+        return keep
+
+    class ObservedLock:
+        def __enter__(self):
+            if threading.current_thread() is caller:
+                resume.set()                         # acquisition waits behind eviction
+            return lock.__enter__()
+
+        def __exit__(self, *args):
+            return lock.__exit__(*args)
+
+    def fetch_then_assemble(*args):
+        n = fetch(*args)
+        resume.set()                                 # old code: unlocked cache hit
+        eviction.result(timeout=5)                   # eviction finishes before assembly
+        return n
+
+    w._held_files, w._evict_lock, w._fetch = snapshot, ObservedLock(), fetch_then_assemble
+    with ThreadPoolExecutor(1) as pool:
+        eviction = pool.submit(w._make_room, 1 << 60) if pressure else pool.submit(w._evict)
+        assert ready.wait(5)
+        if not retry:
+            assert w._take(dict(task=TASK, submission_id="new", submitter="b", manifest={"files": files}))
+            assert w._pending_files == {sha: 3}      # the miss was reserved before downloading
+        bundle = w._bundle([("new", TASK, "b")], {"files": files}, {sha: {}})
+        assert (bundle / "predict.py").read_bytes() == b"abc"
+        assert w.api.download.call_count == 1
+
+
+def test_making_room_for_a_job_spares_its_cache_hits(cfg, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    cfg.min_free_gb = 0
+    w = Worker(cfg, api=Mock())
+    hit = w.cache.path("a" * 64)
+    hit.write_bytes(b"abc")
+    files = [{"path": "predict.py", "sha256": hit.name, "size": 3},
+             {"path": "extra", "sha256": "b" * 64, "size": 2}]
+    job = dict(task=TASK, submission_id="new", submitter="b", manifest={"files": files})
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(free=3 - w.cache.total_bytes()))
+    assert w._take(job) is None                      # dropping our own hit would not help
+    assert hit.read_bytes() == b"abc" and not w._pending_files
+    spare = w.cache.path("c" * 64)
+    spare.write_bytes(b"xy")
+    os.utime(hit, (1, 1))                           # the hit would otherwise go first
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(free=5 - w.cache.total_bytes()))
+    assert w._take(job) is not None and not spare.exists()
+    cfg.cache_gb = 0
+    w._evict()                                      # admission won: its queue entry pins the hit
+    assert hit.read_bytes() == b"abc" and w._pending_files == {"b" * 64: 2}
+
+
 def test_node_below_min_free_asks_for_no_work(connected, monkeypatch):
     import collections
     cfg, store, url, agent = connected

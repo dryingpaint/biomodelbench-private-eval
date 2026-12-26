@@ -264,7 +264,9 @@ class Worker:
         # staged, whose model files the cache may evict (_bundle_staged).
         self._assembled: dict[Path, list[str]] = {}
         self._staged_sids: set[str] = set()
-        self._evict_lock = threading.Lock()
+        # Serialize eviction with publishing or reactivating a job. Acquire before
+        # _fetch_lock. Admission may itself evict to make room, hence the RLock.
+        self._evict_lock = threading.RLock()
         if hasattr(self.runner.sandbox, "on_staged"):
             self.runner.sandbox.on_staged = self._bundle_staged
         # Set by SIGTERM/SIGINT (run_forever): when draining began. A second signal forces exit.
@@ -584,14 +586,15 @@ class Worker:
         holds (running or waiting) until Modal has staged its bundle. Evicting only when no
         job ran never happened on a busy node: on 2026-10-30 its 100 GB cache had grown to
         176 GB and the disk to 99%."""
-        keep = self._held_files()
         with self._evict_lock:
-            self.cache.evict(self.cfg.cache_gb << 30, keep=keep)
+            self.cache.evict(self.cfg.cache_gb << 30, keep=self._held_files())
 
     def _held_files(self) -> set[str]:
         """The model files a job this node holds still needs: those of every queued job
         whose bundle Modal hasn't staged, and those still downloading."""
         with self._fetch_lock:
+            # Staging can finish before the next disk poll, especially on a full node.
+            self._refresh_pending_locked()
             staged = set(self._staged_sids)
         keep: set[str] = set()
         held: set[str] = set()
@@ -608,7 +611,7 @@ class Worker:
             keep |= set(self._pending_files)
         return keep
 
-    def _make_room(self, need: int) -> None:
+    def _make_room(self, need: int, keep: set[str] = frozenset()) -> None:
         """Evict cached model files no held job needs until `need` more bytes leave
         min_free_gb free. The cache was trimmed only when a job finished: on 2026-12-23 a
         75 GB bundle didn't fit beside a full 100 GB cache on an idle node, so no job
@@ -616,9 +619,9 @@ class Worker:
         short = (self.cfg.min_free_gb << 30) + need - self._free_bytes()
         if short <= 0:
             return
-        keep = self._held_files()
         with self._evict_lock:
-            freed = self.cache.evict(max(0, self.cache.total_bytes() - short), keep=keep)
+            protected = self._held_files() | keep
+            freed = self.cache.evict(max(0, self.cache.total_bytes() - short), keep=protected)
         if freed:
             audit.record(self.cfg.state_dir, "cache_evicted_for_room", freed_gb=round(freed / 2**30, 1),
                          need_gb=round(need / 2**30, 1))
@@ -790,24 +793,29 @@ class Worker:
             return None
         # A job whose model files don't fit isn't recorded: the next hello doesn't report it
         # held, so the hub hands it out again (uncounted) once this node, or another, has room.
-        with self._fetch_lock:
-            missing = {f["sha256"]: f["size"] for f in files
-                       if not self.cache.has(f["sha256"], f["size"]) and f["sha256"] not in self._pending_files}
-        if not self._room_on_disk(sum(missing.values())):
-            audit.record(self.cfg.state_dir, "job_deferred_disk", run_id=sid, task=task,
-                         need_gb=round(sum(missing.values()) / 2**30, 1))
-            self._deferred_need = sum(missing.values())
-            self._last_hello = 0.0
-            return None
-        self._deferred_need = 0
-        with self._fetch_lock:
-            self._pending_files.update(missing)
+        # No eviction can act on an old keep set between checking for cache hits and
+        # publishing this job's queue file. Downloads run outside both locks.
+        with self._evict_lock:
+            with self._fetch_lock:
+                missing = {f["sha256"]: f["size"] for f in files
+                           if f["sha256"] not in self._pending_files
+                           and not self.cache.has(f["sha256"], f["size"])}
+            # Making room for misses must not evict the hits we just counted.
+            if not self._room_on_disk(sum(missing.values()), keep={f["sha256"] for f in files}):
+                audit.record(self.cfg.state_dir, "job_deferred_disk", run_id=sid, task=task,
+                             need_gb=round(sum(missing.values()) / 2**30, 1))
+                self._deferred_need = sum(missing.values())
+                self._last_hello = 0.0
+                return None
+            self._deferred_need = 0
+            with self._fetch_lock:
+                self._pending_files.update(missing)
+            (self.queue_dir / f"{sid}.json").write_text(json.dumps(
+                {"files": files, "bundle_id": job.get("bundle_id"), "split": split, "kind": kind}))
         # Taking a job is cheap: record it (so the next hello reports it held); its thread
         # (_start) downloads what this machine hasn't cached and then runs it. A
         # multi-GB download here used to stall the whole node: no new jobs, no results
         # posted, no check-ins.
-        (self.queue_dir / f"{sid}.json").write_text(json.dumps(
-            {"files": files, "bundle_id": job.get("bundle_id"), "split": split, "kind": kind}))
         self.store.add(sid, task, submitter, lim.release_after_s, split, kind)
         audit.record(self.cfg.state_dir, "job_received", run_id=sid, task=task, split=split, kind=kind,
                      submitter=submitter, bundle_id=job.get("bundle_id"),
@@ -815,14 +823,19 @@ class Worker:
         self.store.start(sid)
         return float(lim.cpus), mem_bytes(lim.memory), int(lim.gpus)
 
+    def _refresh_pending_locked(self) -> None:
+        """Retire completed downloads from the disk reservation under _fetch_lock."""
+        self._pending_files = {s: n for s, n in self._pending_files.items() if not self.cache.has(s, n)}
+
     def _free_bytes(self) -> int:
         """Free disk at the cache, less what taken jobs still have to download."""
         with self._fetch_lock:
-            self._pending_files = {s: n for s, n in self._pending_files.items() if not self.cache.has(s, n)}
+            self._refresh_pending_locked()
             pending = sum(self._pending_files.values())
         return shutil.disk_usage(self.cfg.blob_dir).free - pending
 
-    def _room_on_disk(self, need: int = 0, report: bool = False) -> bool:
+    def _room_on_disk(self, need: int = 0, report: bool = False,
+                      keep: set[str] = frozenset()) -> bool:
         """Whether `need` more bytes of model files leave min_free_gb free. The node used to
         take jobs whatever the disk held: on 2026-11-03 a Modal node holding 156 jobs (10
         bundles, waiting for GPUs) filled the shared 484 GB disk, a half-written audit log
@@ -833,7 +846,7 @@ class Worker:
         or a disk hovering at it alerted at every other step (2026-11-04)."""
         floor = self.cfg.min_free_gb << 30
         if self._free_bytes() - need < floor:
-            self._make_room(need)
+            self._make_room(need, keep)
         free = self._free_bytes()
         ok = free - need >= floor
         if report:
@@ -928,7 +941,8 @@ class Worker:
         """The model's files for held jobs (sid, task, submitter) of one bundle, downloaded
         if need be and assembled; None when the jobs were handed back (a download failed)
         or refused (a file failed its hash) instead."""
-        with self._fetch_lock:              # needed on disk again (e.g. run alone after a batch)
+        # Publish the renewed need (e.g. after a batch) before checking the cache.
+        with self._evict_lock, self._fetch_lock:
             self._staged_sids.difference_update(sid for sid, *_ in members)
         t0 = time.time()
         try:

@@ -84,6 +84,7 @@ def _tree_hash(d: Path) -> str:
 
 def fingerprint_tasks(cfg: Config) -> dict:
     """Each task's contract, scorer and data hashes (also what a Modal node's MANIFEST records)."""
+    _load_hashes(cfg.state_dir)
     tasks = {}
     for tid, t in sorted(cfg.tasks.items()):
         tasks[tid] = {
@@ -98,18 +99,17 @@ def fingerprint_tasks(cfg: Config) -> dict:
     return tasks
 
 
-def fingerprint(cfg: Config) -> dict:
-    _load_hashes(cfg.state_dir)
+def fingerprint(cfg: Config, running: dict | None = None) -> dict:
+    """`running`: the node-wide part (code, sandbox) of the process that asks, when that isn't
+    what is on disk now (see blocks)."""
     _seen.clear()
+    if running is not None:
+        out = {**running, "tasks": _task_parts(cfg)}
+        _save_hashes(cfg.state_dir)
+        return out
     sb = {"backend": cfg.backend, "image_id": sandbox.make(cfg).image_id(), "runtime": cfg.runtime}
-    tasks = fingerprint_tasks(cfg)
     if cfg.backend == "modal":
-        # Where the data lives, and exactly what was uploaded there for each task.
-        from .modal_sync import local_manifest, task_digest
         sb["modal"] = {"environment": cfg.modal.environment, "app": cfg.modal.app}
-        manifest = local_manifest(cfg)
-        for tid in tasks:
-            tasks[tid]["uploaded"] = task_digest(manifest, tid)
     if cfg.batch_families:
         # A batched model sees several tasks' inputs at once: turning it on is approved like
         # any other change to what a model sees. Absent when off, so existing locks still match.
@@ -117,10 +117,21 @@ def fingerprint(cfg: Config) -> dict:
     out = {
         "node_code": _dir_hash(PKG, "*.py"),
         "sandbox": sb,
-        "tasks": tasks,
+        "tasks": _task_parts(cfg),
     }
     _save_hashes(cfg.state_dir)
     return out
+
+
+def _task_parts(cfg: Config) -> dict:
+    tasks = fingerprint_tasks(cfg)
+    if cfg.backend == "modal":
+        # And exactly what was uploaded to Modal for each task.
+        from .modal_sync import local_manifest, task_digest
+        manifest = local_manifest(cfg)
+        for tid in tasks:
+            tasks[tid]["uploaded"] = task_digest(manifest, tid)
+    return tasks
 
 
 def lock_path(cfg: Config) -> Path:
@@ -133,15 +144,19 @@ def diff(cfg: Config) -> list[str]:
     return everywhere + [d for t in sorted(tasks) for d in tasks[t]]
 
 
-def blocks(cfg: Config) -> tuple[list[str], dict[str, list[str]]]:
+def blocks(cfg: Config, running: dict | None = None) -> tuple[list[str], dict[str, list[str]]]:
     """The same differences, split into those that concern every task (code, sandbox) and
     those in one task's own contract, scorer or data. One task's changed data used to stop
-    all 152 tasks of a node (33 minutes on 2026-12-26)."""
+    all 152 tasks of a node (33 minutes on 2026-12-26).
+
+    A Modal worker passes the code and sandbox it started with (`running`): those, not files
+    since updated on disk, are what it runs, so an update being prepared doesn't stop it.
+    Once the update is approved it no longer matches, and its replacement takes over."""
     p = lock_path(cfg)
     if not p.exists():
         return ["no approved.lock.json (run `bmb-eval approve`)"], {}
     approved = json.loads(p.read_text())
-    live = fingerprint(cfg)
+    live = fingerprint(cfg, running)
 
     def walk(a, b, prefix="") -> list[str]:
         out = []

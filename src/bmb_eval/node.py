@@ -25,7 +25,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import alerts, approval, audit
+from . import alerts, approval, audit, handoff
 from .blobs import BlobCache, check_manifest
 from .config import Config
 from .errors import EvalError
@@ -240,6 +240,11 @@ class Worker:
         self._last_lost = 0.0
         self._started: dict[str, float] = {}      # held job -> when this node took it
         self._live_written = 0.0
+        # The approved code and image a Modal worker started with, and goes on running (_gates).
+        self._running_as: dict | None = None
+        self._instance: handoff.Instance | None = None    # a Modal worker's, in run_forever
+        self._announced = False                           # it has said it takes work
+        self._others_checked = 0.0
         self._hello_rejected: str | None = None
         self._stale_alerted = False
         self.status: dict | None = None   # set by the sealed node: reported to the hub
@@ -312,22 +317,27 @@ class Worker:
 
     def _gates(self) -> tuple[str | None, dict[str, str]]:
         """(why the whole node must not run anything, or None; task -> why it must not run)."""
-        if stale := stale_image_message(self.cfg):
+        if self._running_as is None and (stale := stale_image_message(self.cfg)):
             if not self._stale_alerted:
                 audit.record(self.cfg.state_dir, "sandbox_stale")
                 alerts.send(self.cfg, "infra", stale)
                 self._stale_alerted = True
             return stale, {}
         self._stale_alerted = False
-        everywhere, tasks = approval.blocks(self.cfg)
+        everywhere, tasks = approval.blocks(self.cfg, self._running_as)
+        if self._running_as is None and not everywhere and self.cfg.backend == "modal":
+            self._running_as = {k: v for k, v in approval.fingerprint(self.cfg).items() if k != "tasks"}
+            self.runner.sandbox.pin_image()
         seen = tuple(p.stat().st_mtime_ns if p.exists() else 0
                      for p in (approval.lock_path(self.cfg), self.cfg.path))
         # A new approval may cover a changed contract, which this process read at start.
         if seen != self._config_seen and (everywhere or tasks or self._config_seen is not None):
             if self._reload_approved_tasks():
-                everywhere, tasks = approval.blocks(self.cfg)
+                everywhere, tasks = approval.blocks(self.cfg, self._running_as)
         self._config_seen = seen
         if everywhere:
+            if self._running_as is not None and not approval.blocks(self.cfg)[0]:
+                return "an approved update waits for its worker (systemctl --user reload)", {}
             return "settings changed and not approved (bmb-eval approve)", {}
         blocked = {t: "its settings or data changed and are not approved (bmb-eval approve)"
                    for t in tasks if t in self.cfg.tasks}
@@ -370,7 +380,7 @@ class Worker:
         except (Exception, SystemExit):      # e.g. a command is writing it
             return False
         others = lambda c: {k: v for k, v in c.raw.items() if k != "tasks"}
-        if approval.blocks(fresh)[0] or others(fresh) != others(self.cfg):
+        if approval.blocks(fresh, self._running_as)[0] or others(fresh) != others(self.cfg):
             return False
         self.cfg = self.runner.cfg = fresh
         if getattr(self.runner.sandbox, "cfg", None) is not None:
@@ -470,8 +480,19 @@ class Worker:
         accepting = self.accepting()
         if (self._accepting[1], self._blocked) != was:
             self._last_hello = 0.0        # the hub hands out jobs by it: tell it now
-        self._write_live(accepting)
-        if time.time() - self._last_hello > HELLO_S:
+        # During a reload one worker speaks for the node: the old one until the new one takes
+        # work, then the new one. The other's check-in would say the node takes none. Each
+        # reports the jobs of both (one store) as held.
+        quiet = (not accepting and not (self._draining is None and paused_path(self.cfg).exists())
+                 and self._others_take_work())
+        if not quiet:
+            self._write_live(accepting)
+        if self._instance is not None and time.time() - self._others_checked > HELLO_S:
+            # A worker that was finishing its evaluations and died: run them here.
+            self._others_checked = time.time()
+            if self._draining is None:
+                self.store.requeue_running(set(handoff.live(self.cfg.state_dir)))
+        if not quiet and time.time() - self._last_hello > HELLO_S:
             # Held = anything not yet delivered, including finished results the
             # hub hasn't received; otherwise the hub would re-queue them.
             held = sorted({p.stem for p in self.queue_dir.glob("*.json")} | set(self.store.unposted()))
@@ -482,6 +503,9 @@ class Worker:
                                        accepting, held, self.status, self.why_not(), self._blocked)
                 checkin_path(self.cfg).write_text(str(time.time()))
                 self._note_updates(reply.get("versions") or {})
+                if (accepting or paused_path(self.cfg).exists()) and self._instance and not self._announced:
+                    self._instance.ready()
+                    self._announced = True
                 if self._hello_rejected:
                     audit.record(self.cfg.state_dir, "hello_accepted")
                     self._hello_rejected = None
@@ -515,7 +539,7 @@ class Worker:
         if self._draining is not None or not self._room_for_any():
             return did
         # Finish anything interrupted by a restart before taking new work.
-        local = self.store.next_queued()
+        local = self.store.next_queued(self._owner())
         if local:
             # No download links: a file evicted since is fetched by handing the job back.
             self._dispatch(*local, self._need(local[0], local[1]), {})
@@ -743,19 +767,33 @@ class Worker:
             audit.record(self.cfg.state_dir, "job_lost", run_id=sid)
         return len(lost)
 
+    def _owner(self) -> str | None:
+        return self._instance.id if self._instance else None
+
+    def _other_workers(self) -> set[str]:
+        """This node's other running workers (during a reload)."""
+        return set(handoff.live(self.cfg.state_dir)) - {self._owner()} if self._instance else set()
+
+    def _others_take_work(self) -> bool:
+        return self._instance is not None and any(
+            w.get("ready") for i, w in handoff.live(self.cfg.state_dir).items() if i != self._instance.id)
+
     def run_forever(self) -> bool:
+        if self.cfg.backend == "modal":
+            self._instance = handoff.Instance(self.cfg.state_dir, self.runner.sandbox.instance)
+        others = self._other_workers()
         if self.cfg.backend == "modal":
             # Sandboxes and job volumes of a previous run of this node are orphans now.
             from .modal_backend import cleanup_jobs
             try:
-                killed = self.runner.sandbox.kill_all()
-                volumes = cleanup_jobs(self.cfg)
+                killed = self.runner.sandbox.kill_all(others)
+                volumes = cleanup_jobs(self.cfg, live=others)
                 audit.record(self.cfg.state_dir, "modal_cleanup", sandboxes=killed, volumes=volumes)
             except Exception as e:
                 audit.record(self.cfg.state_dir, "modal_cleanup_failed", error=type(e).__name__)
             threading.Thread(target=self._learn_blobs, daemon=True, name="learn-blobs").start()
         self.drop_lost_jobs()
-        n = self.store.requeue_running()
+        n = self.store.requeue_running(others)
         audit.record(self.cfg.state_dir, "node_start", requeued=n)
         print(f"bmb-eval node running; connected to {self.api.url}. Ctrl-C to stop "
               "(after running evaluations finish; twice to stop at once).", flush=True)
@@ -765,6 +803,8 @@ class Worker:
         finally:
             for s, h in prev.items():
                 signal.signal(s, h)
+            if self._instance is not None:
+                self._instance.close()
 
     def _learn_blobs(self) -> None:
         try:
@@ -778,6 +818,8 @@ class Worker:
         first. A second signal stops it at once, as before."""
         if self._draining is None:
             self._draining = time.time()
+            if self._instance is not None:
+                self._instance.ready(False)
             self._last_hello = 0.0        # tell the hub now that this node takes no more work
             print(f"stopping: no new work; waiting for {len(self._jobs)} running evaluation(s), "
                   f"at most {self.cfg.drain_timeout_s} s. Signal again to stop at once.", flush=True)
@@ -818,7 +860,7 @@ class Worker:
         deadline = time.time() + max_s
         if not self._jobs:
             # Only jobs no thread is running: requeuing one in flight would run it twice.
-            self.store.requeue_running()
+            self.store.requeue_running(self._other_workers())
         while time.time() < deadline:
             if not self.step() and not self.store.released_unposted() and not self._jobs:
                 break
@@ -896,7 +938,7 @@ class Worker:
         audit.record(self.cfg.state_dir, "job_received", run_id=sid, task=task, split=split, kind=kind,
                      submitter=submitter, bundle_id=job.get("bundle_id"),
                      bytes=sum(f["size"] for f in files))
-        self.store.start(sid)
+        self.store.start(sid, self._owner())
         self._started[sid] = time.time()
         return float(lim.cpus), mem_bytes(lim.memory), int(lim.gpus)
 

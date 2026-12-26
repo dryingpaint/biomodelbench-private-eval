@@ -94,7 +94,8 @@ def test_connect_syncs_and_an_agent_gets_scores(modal_connected):
     # Every stage ran without network, with this node's tags; the bundle's volume stays
     # for its next job (until BUNDLE_IDLE_S).
     assert fm.created and all(r["block_network"] for r in fm.created)
-    assert all(r["tags"] == {"bmb-eval": "1", "node": cfg.hub["node_id"]} for r in fm.created)
+    assert all(r["tags"] == {"bmb-eval": "1", "node": cfg.hub["node_id"],
+                             "instance": w.runner.sandbox.instance} for r in fm.created)
     assert len(_bundle_volumes(fm)) == 1
 
 
@@ -374,14 +375,13 @@ def test_idle_bundle_volumes_are_deleted(modal_connected, monkeypatch):
     assert _bundle_volumes(fm) == [] and not sb._staged      # idle: deleted
     c = sb._hold_bundle(EXAMPLE_BUNDLE, "c")                 # staged afresh, under a new name
     assert c[1].volume != a[1].volume and _bundle_volumes(fm) == [c[1].volume]
-    # At node start, every bundle volume (and a pre-sharing job volume) is an orphan.
-    for name in (("job", "0" * 20), ("bun", "val")):            # a pre-sharing job volume; task "bun"'s
-        fm.Volume.from_name(modal_backend.vol_name(cfg.modal.volume_prefix, *name),
-                            environment_name="bmb-eval", create_if_missing=True)
-    orphans = {c[1].volume, modal_backend.vol_name(cfg.modal.volume_prefix, "job", "0" * 20)}
-    others = sorted(p.name for p in (fm.root / "volumes" / "bmb-eval").iterdir() if p.name not in orphans)
+    # At node start, every bundle volume no running worker made is an orphan.
+    fm.Volume.from_name(modal_backend.vol_name(cfg.modal.volume_prefix, "bun", "val"),       # task "bun"'s
+                        environment_name="bmb-eval", create_if_missing=True)
+    others = sorted(p.name for p in (fm.root / "volumes" / "bmb-eval").iterdir() if p.name != c[1].volume)
     assert modal_backend.vol_name(cfg.modal.volume_prefix, "bun", "val") in others
-    assert modal_backend.cleanup_jobs(cfg) == 2
+    assert modal_backend.cleanup_jobs(cfg, live={sb.instance}) == 0
+    assert modal_backend.cleanup_jobs(cfg) == 1
     assert sorted(p.name for p in (fm.root / "volumes" / "bmb-eval").iterdir()) == others
 
 
@@ -486,8 +486,10 @@ def test_kill_all_by_tag(modal_connected):
     sb = Runner(cfg).sandbox
     mine = [fm.Sandbox.create("sleep", "9", tags=sb.tags()) for _ in range(2)]
     other = fm.Sandbox.create("sleep", "9", tags={"bmb-eval": "1", "node": "someone-else"})
-    assert sb.kill_all() == 2
-    assert all(s.poll() is not None for s in mine) and other.poll() is None
+    peers = fm.Sandbox.create("sleep", "9", tags={**sb.tags(), "instance": "abc123"})
+    assert sb.kill_all(live={"abc123"}) == 2
+    assert all(s.poll() is not None for s in mine) and other.poll() is None and peers.poll() is None
+    assert sb.kill_all() == 1
 
 
 def store_view(store):
@@ -1028,3 +1030,15 @@ def test_executable_files_stay_executable_from_modals_copy(modal_connected, tmp_
     assert [(f["path"], f.get("executable")) for f in sb._bundle_files(tmp_path)] == [("a.py", None), ("bin/tool", True)]
     sb.drop_manifest(tmp_path)
     assert not sb._manifests
+
+
+def test_a_command_reads_no_data_file_whose_hash_is_saved(two_tasks, monkeypatch):
+    """`approve` re-read every data file (147 GB and counting, 2026-12-26) to find what changed."""
+    cfg, *_ = two_tasks
+    _change_answers(cfg, "other")
+    monkeypatch.setattr(approval, "_hash_cache", {})           # a new process
+    read, opened = [], Path.open
+    monkeypatch.setattr(Path, "open", lambda self, *a, **k: (read.append(self.name), opened(self, *a, **k))[1])
+    assert modal_sync.unsynced(cfg) == ["other"]
+    modal_sync.sync(cfg, say=lambda *a: None)
+    assert [n for n in read if n.endswith(".parquet")] == ["answers.parquet"]     # the changed one

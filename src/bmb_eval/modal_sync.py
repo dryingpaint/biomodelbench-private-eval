@@ -196,6 +196,7 @@ def sync(cfg, modal_mod=None, say=print, relist: bool = False) -> dict:
     from concurrent.futures import ThreadPoolExecutor
     m = modal_mod or modal_backend.import_modal(cfg.modal)
     env = cfg.modal.environment
+    approval._load_hashes(cfg.state_dir)
     vols, entries, shared = plan(cfg)
     manifest = build_manifest(cfg, vols, entries)
     links = {e["volume"]: e["links"] for e in entries if e.get("links") is not None}

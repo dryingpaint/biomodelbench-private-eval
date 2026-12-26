@@ -6,6 +6,8 @@ edits or deletions.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import threading
@@ -57,9 +59,18 @@ def _last_hash(path: Path) -> tuple[str, int]:
     return _last_hash(path)[0], len(last)
 
 
+@contextlib.contextmanager
+def _only_writer(state_dir: Path):
+    """One entry at a time, across this node's processes too (two workers during a reload, or
+    a command beside the service): two entries after one `prev` would break the chain."""
+    with _lock, (state_dir / "audit.lock").open("a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
 def record(state_dir: Path, event: str, **fields) -> dict:
     path = state_dir / "audit.jsonl"
-    with _lock:
+    with _only_writer(state_dir):
         prev, dropped = _last_hash(path)
         if dropped:
             body = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

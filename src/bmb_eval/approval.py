@@ -4,7 +4,8 @@
 can leave the node: the node code, each task's contract and scorer, the
 sandbox image and backend settings, and the private data files. While
 the live fingerprint differs from approved.lock.json, the node refuses
-to run submissions and alerts the operator.
+to run submissions and alerts the operator: a difference in one task's own
+files stops that task, any other difference stops them all (blocks()).
 """
 from __future__ import annotations
 
@@ -101,11 +102,14 @@ def fingerprint(cfg: Config) -> dict:
     _load_hashes(cfg.state_dir)
     _seen.clear()
     sb = {"backend": cfg.backend, "image_id": sandbox.make(cfg).image_id(), "runtime": cfg.runtime}
+    tasks = fingerprint_tasks(cfg)
     if cfg.backend == "modal":
-        # Where the data lives, and exactly what was uploaded there (modal_sync's manifest).
-        from .modal_sync import local_manifest_hash
-        sb["modal"] = {"environment": cfg.modal.environment, "app": cfg.modal.app,
-                       "manifest": local_manifest_hash(cfg)}
+        # Where the data lives, and exactly what was uploaded there for each task.
+        from .modal_sync import local_manifest, task_digest
+        sb["modal"] = {"environment": cfg.modal.environment, "app": cfg.modal.app}
+        manifest = local_manifest(cfg)
+        for tid in tasks:
+            tasks[tid]["uploaded"] = task_digest(manifest, tid)
     if cfg.batch_families:
         # A batched model sees several tasks' inputs at once: turning it on is approved like
         # any other change to what a model sees. Absent when off, so existing locks still match.
@@ -113,7 +117,7 @@ def fingerprint(cfg: Config) -> dict:
     out = {
         "node_code": _dir_hash(PKG, "*.py"),
         "sandbox": sb,
-        "tasks": fingerprint_tasks(cfg),
+        "tasks": tasks,
     }
     _save_hashes(cfg.state_dir)
     return out
@@ -125,22 +129,33 @@ def lock_path(cfg: Config) -> Path:
 
 def diff(cfg: Config) -> list[str]:
     """Return human-readable differences between live config and the lock."""
+    everywhere, tasks = blocks(cfg)
+    return everywhere + [d for t in sorted(tasks) for d in tasks[t]]
+
+
+def blocks(cfg: Config) -> tuple[list[str], dict[str, list[str]]]:
+    """The same differences, split into those that concern every task (code, sandbox) and
+    those in one task's own contract, scorer or data. One task's changed data used to stop
+    all 152 tasks of a node (33 minutes on 2026-12-26)."""
     p = lock_path(cfg)
     if not p.exists():
-        return ["no approved.lock.json (run `bmb-eval approve`)"]
+        return ["no approved.lock.json (run `bmb-eval approve`)"], {}
     approved = json.loads(p.read_text())
     live = fingerprint(cfg)
-    out = []
 
-    def walk(a, b, prefix=""):
+    def walk(a, b, prefix="") -> list[str]:
+        out = []
         for k in sorted(set(a) | set(b)):
             av, bv = a.get(k), b.get(k)
             if isinstance(av, dict) and isinstance(bv, dict):
-                walk(av, bv, f"{prefix}{k}.")
+                out += walk(av, bv, f"{prefix}{k}.")
             elif av != bv:
                 out.append(f"{prefix}{k}: approved={_short(av)} live={_short(bv)}")
-    walk(approved, live)
-    return out
+        return out
+    was, now = approved.pop("tasks", {}), live.pop("tasks")
+    tasks = {t: d for t in sorted(set(was) | set(now))
+             if (d := walk({t: was.get(t)}, {t: now.get(t)}, "tasks."))}
+    return walk(approved, live), tasks
 
 
 def approve(cfg: Config) -> dict:
@@ -150,4 +165,6 @@ def approve(cfg: Config) -> dict:
 
 
 def _short(v):
+    if isinstance(v, dict):
+        return "(a task)"
     return v[:12] if isinstance(v, str) and len(v) == 64 else v

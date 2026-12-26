@@ -45,7 +45,7 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import audit
 from .contract import Limits
@@ -284,6 +284,7 @@ class ModalSandbox:
         self._image = None
         self._lock = threading.Lock()
         self._blobs_known: dict[str, int] = {}     # sha -> size, on the shared blobs volume
+        self._manifests: dict[Path, list[dict]] = {}   # bundle folder -> its files (use_manifest)
         self._staged: dict[str, _Staged] = {}      # bundle digest -> its staged volume
         self._staged_lock = threading.Lock()
         self._sweep_timer: threading.Timer | None = None
@@ -594,24 +595,43 @@ class ModalSandbox:
 
     # -------------------------------------------------------------- bundles
 
+    def learn_blobs(self) -> None:
+        """Which model files the blob volume holds already (at node start)."""
+        vol = self.volume(vol_name(self.s.volume_prefix, "blobs"), create=True)
+        self._blobs_known.update({e.path.strip("/"): e.size for e in vol.listdir("/")})
+
+    def has_blob(self, sha: str, size: int) -> bool:
+        """Whether Modal holds this model file, so this machine needn't download it. Every
+        file there was hash-checked on this machine before it was uploaded."""
+        return self._blobs_known.get(sha) == size
+
+    def use_manifest(self, bundle: Path, files: list[dict], cache) -> None:
+        """Run the bundle named by this folder from its (checked) manifest: files Modal has
+        are used there, the others uploaded from `cache`. Nothing need be in the folder."""
+        entries = []
+        for f in files:
+            e = {"path": PurePosixPath(f["path"]).as_posix(), "sha256": f["sha256"], "size": f["size"],
+                 "local": str(cache.path(f["sha256"]))}
+            if f.get("executable"):
+                e["executable"] = True
+            entries.append(e)
+        self._manifests[bundle.resolve()] = sorted(entries, key=lambda e: e["path"])
+
+    def drop_manifest(self, bundle: Path) -> None:
+        self._manifests.pop(bundle.resolve(), None)
+
     def _bundle_files(self, bundle: Path) -> list[dict]:
-        """The bundle's files with their sha256: files hard-linked from the node's
-        model-file cache are named by it; anything else is hashed."""
-        from .blobs import SHA_RE, file_sha256
-        by_inode = {}
-        blob_dir = self.cfg.blob_dir
-        if blob_dir.is_dir():
-            for b in blob_dir.iterdir():
-                if SHA_RE.match(b.name):
-                    st = b.stat()
-                    by_inode[(st.st_dev, st.st_ino)] = b.name
+        """The bundle's files with their sha256: from its manifest (use_manifest), or, for a
+        folder without one (self-test, `bmb-eval eval`), by hashing what is in it."""
+        if (files := self._manifests.get(bundle.resolve())) is not None:
+            return files
+        from .blobs import file_sha256
         files = []
         for f in sorted(bundle.rglob("*")):
             if f.is_symlink() or not f.is_file():
                 continue
             st = f.stat()
-            sha = by_inode.get((st.st_dev, st.st_ino)) or file_sha256(f)
-            e = {"path": f.relative_to(bundle).as_posix(), "sha256": sha, "size": st.st_size, "local": str(f)}
+            e = {"path": f.relative_to(bundle).as_posix(), "sha256": file_sha256(f), "size": st.st_size, "local": str(f)}
             if st.st_mode & 0o111:
                 e["executable"] = True
             files.append(e)
@@ -629,6 +649,13 @@ class ModalSandbox:
             known.update(have)
         todo = {f["sha256"]: f for f in files
                 if (only and f["sha256"] in only) or (not only and have.get(f["sha256"]) != f["size"])}
+        # Not downloaded because Modal had them, and gone from there since: this try fails, and
+        # the job, handed back to the hub, comes again with links to download them.
+        gone = [sha for sha, f in todo.items() if not Path(f["local"]).is_file()]
+        for sha in gone:
+            known.pop(sha, None)
+        if gone:
+            raise _Infra(f"{len(gone)} model file(s) are no longer on Modal and not on this machine")
         if todo:
             with vol.batch_upload(force=True) as up:
                 for sha, f in todo.items():
@@ -711,7 +738,7 @@ class ModalSandbox:
                 "sleep", "7200", app=self.app(), image=self.image(),
                 volumes={"/blobs": self.volume(vol_name(self.s.volume_prefix, "blobs")).read_only(),
                          "/out": self.volume(vol)},
-                cpu=(2.0, 4.0), memory=(4096, 8192), timeout=7200, block_network=True, tags=self.tags())
+                cpu=(4.0, 8.0), memory=(4096, 8192), timeout=7200, block_network=True, tags=self.tags())
             try:
                 root = getattr(sb, "fake_root", "")
                 sb.filesystem.make_directory(root + RUN)

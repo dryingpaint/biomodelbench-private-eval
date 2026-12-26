@@ -901,11 +901,9 @@ def cmd_run(args) -> None:
 # ------------------------------------------------------------- day to day
 
 def cmd_status(args) -> None:
-    from .node import paused_path
     from .store import Store
     cfg = _cfg(args)
     ok, n, msg = audit.verify(cfg.state_dir)
-    drift = approval.diff(cfg)
     running = subprocess.run(["systemctl", "--user", "is-active", cfg.service_name],
                              capture_output=True, text=True).stdout.strip() if shutil.which("systemctl") else "?"
     from . import release
@@ -916,7 +914,8 @@ def cmd_status(args) -> None:
     for task, version in pending_updates(cfg).items():
         print(f"update      task {task} has a new version ({version}) from BioModelBench: "
               "run `bmb-eval update` to review it")
-    print(f"accepting   {'NO: stopped (bmb-eval resume)' if paused_path(cfg).exists() else 'NO: settings changed (bmb-eval approve)' if drift else 'yes'}")
+    for line in _accepting_lines(cfg):
+        print(f"accepting   {line}")
     print(f"sandbox     {cfg.backend}{' + gVisor' if cfg.runtime else ''}"
           + (f" (environment {cfg.modal.environment}, up to {cfg.modal.max_gpus} {cfg.modal.gpu}s)"
              if cfg.backend == "modal" else ""))
@@ -930,6 +929,31 @@ def cmd_status(args) -> None:
         print("recent      (all of it: bmb-eval logs)")
         for e in recent:
             print("  " + format_event(e))
+
+
+def _live(cfg) -> dict | None:
+    """What the running node last said about itself; None when it hasn't for a minute."""
+    from .node import live_path
+    try:
+        live = json.loads(live_path(cfg).read_text())
+        return live if time.time() - live["ts"] < 60 else None
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def _accepting_lines(cfg) -> list[str]:
+    live = _live(cfg)
+    if live is None:
+        return ["UNKNOWN: the node hasn't reported for over a minute (is the service running? bmb-eval logs)"]
+    if live["why"]:
+        return [f"NO: {live['why']}"]
+    blocked, now = live["blocked"], time.time()
+    if live["paused_until"] > now:
+        return [f"NO: Modal keeps failing; trying again in {(live['paused_until'] - now) / 60:.0f} min"]
+    out = [("yes" if live["accepting"] else "NO") + (f", except {len(blocked)} task(s):" if blocked else "")]
+    out += [f"  {t}: {why}" for t, why in sorted(blocked.items())]
+    return out + [f"  {t}: paused {(u - now) / 60:.0f} min after Modal lost its evaluation"
+                  for t, u in sorted(live["tasks_paused"].items()) if u > now]
 
 
 STATUS_EVENTS = 8
@@ -1017,11 +1041,35 @@ def cmd_resume(args) -> None:
 
 def cmd_approve(args) -> None:
     cfg = _cfg(args)
+    if cfg.backend == "modal":
+        # What is approved is the data as uploaded. Approving a changed file that wasn't
+        # uploaded left the node refusing all work for 33 minutes (2026-12-26).
+        from .modal_sync import sync, unsynced
+        if tasks := unsynced(cfg):
+            print(f"  uploading the changed data of {', '.join(tasks)} to Modal")
+            sync(cfg)
     for d in approval.diff(cfg):
         print("  changed:", d)
     fp = approval.approve(cfg)
     audit.record(cfg.state_dir, "approved", fingerprint=fp)
-    print("Approved. The node will accept evaluations with these settings.")
+    print("Approved.")
+    if _live(cfg) is None:
+        print("The node isn't running; it will use these settings when it starts.")
+        return
+    lock, deadline = approval.lock_path(cfg).stat().st_mtime_ns, time.monotonic() + APPROVE_WAIT_S
+    while time.monotonic() < deadline:
+        live = _live(cfg)
+        if live and (live["config_seen"] or [0])[0] == lock:
+            break
+        time.sleep(1)
+    else:
+        print("The running node hasn't taken this up yet; check with `bmb-eval status`.")
+        return
+    for line in _accepting_lines(cfg):
+        print(f"accepting   {line}")
+
+
+APPROVE_WAIT_S = 90        # the running node looks at its approval every 30 s
 
 
 # ------------------------------------------------------------ troubleshoot
@@ -1038,7 +1086,7 @@ def cmd_check(args) -> None:
         else:
             from .modal_sync import ModalCheckError
             try:
-                errors += [f"Modal: {p}" for p in verify(cfg) + drift(cfg)]
+                errors += [f"Modal: {t}: {p}" for t, p in {**verify(cfg), **drift(cfg)}.items()]
             except ModalCheckError as e:
                 warnings.append(f"Modal: couldn't check the volumes ({e})")
     elif (r := engine_query([cfg.backend, "info"])) is None or r.returncode != 0:
@@ -1107,17 +1155,17 @@ def cmd_modal_sync(args) -> None:
     if cfg.backend != "modal":
         raise SystemExit("this node's sandbox.backend isn't modal")
     if not args.verify:
-        sync(cfg)
+        sync(cfg, relist=True)
         print("Synced. Run `bmb-eval approve` to accept the uploaded data.")
     from .modal_sync import ModalCheckError
     try:
-        problems = verify(cfg) + drift(cfg)
+        problems = {**verify(cfg), **drift(cfg)}
     except ModalCheckError as e:
         print(f"Couldn't check every volume (Modal didn't answer: {e}). Nothing found differs; "
               "run it again later. Volumes checked so far aren't listed again for an hour.")
         sys.exit(2)
-    for p in problems:
-        print("  ", p)
+    for t, p in problems.items():
+        print(f"   {t}: {p}")
     if args.verify and problems:
         sys.exit(1)
     if args.verify:

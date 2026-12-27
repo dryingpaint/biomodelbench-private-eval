@@ -8,10 +8,14 @@ set -eu
 HUB="${BMB_HUB:-__BMB_HUB__}"
 DIR="${BMB_DIR:-$HOME/bmb-confidential}"
 extras=seal
+atlas_refresh=
 for arg do
   case "$arg" in
     --require-streaming) extras=seal,stream ;;
     --atlas-mapping|--atlas-mapping=*)
+      # The local app path and package version can be unchanged on re-approval.
+      # Refresh the reviewed adapter list without replacing provider state.
+      atlas_refresh=--reinstall-package=bmb-eval
       # One resumable object, with no temporary composite components or macOS SDK worker pool.
       export CLOUDSDK_STORAGE_PROCESS_COUNT=1 CLOUDSDK_STORAGE_THREAD_COUNT=1
       export CLOUDSDK_STORAGE_PARALLEL_COMPOSITE_UPLOAD_ENABLED=False
@@ -72,7 +76,7 @@ if [ ! -x "$DIR/.venv/bin/python" ] && ! "$DIR/bin/uv" venv -q --python 3.12 "$D
   echo "Couldn't install Python 3.12 (downloaded through $HUB)." >&2
   exit 1
 fi
-if ! VIRTUAL_ENV="$DIR/.venv" "$DIR/bin/uv" pip install -q "$DIR/app[$extras]"; then
+if ! VIRTUAL_ENV="$DIR/.venv" "$DIR/bin/uv" pip install -q ${atlas_refresh:+"$atlas_refresh"} "$DIR/app[$extras]"; then
   echo "Couldn't download Python packages from ${UV_DEFAULT_INDEX:-PyPI (pypi.org, files.pythonhosted.org)}." >&2
   echo "If your network uses a PyPI mirror, run: export PIP_INDEX_URL=<its URL>, then the same command again." >&2
   exit 1

@@ -295,9 +295,10 @@ def approved_image(store, pointers, node_id):
                 or not enable_shared.matches(node_id, pointers, current)
                 or store.q("SELECT node_id,task FROM node_tasks WHERE node_id=? OR task=?",
                            (node_id, enable_shared.TASK)) != [(node_id, enable_shared.TASK)]
-                or store.q("SELECT version FROM enrollments WHERE task=? AND used_by=? AND extra=0",
-                           (enable_shared.TASK,node_id)) != [(6,)]):
-            raise ValueError("Shared dispatch requires the original Enable v6 binding and release.")
+                or not enable_shared.reviewed_enrollment(store.q(
+                    "SELECT version,files FROM enrollments WHERE task=? AND used_by=? AND extra=0",
+                    (enable_shared.TASK, node_id)))):
+            raise ValueError("Shared dispatch requires the original Enable binding and a reviewed release.")
         if enable_shared.other_work(store):
             raise ValueError("Other scoring work is waiting or running; defer Enable launch.")
         return current

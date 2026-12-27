@@ -1,3 +1,4 @@
+import hashlib
 import json
 
 import pytest
@@ -83,6 +84,36 @@ def test_rejects_drift_on_activation_and_dispatch(store,drift):
         e.set_mode(store,"activate")
     with pytest.raises(ValueError):
         vm.approved_image(store,ptr,e.NODE)
+
+
+def test_reviewed_limits_preserve_the_approved_worker(store, monkeypatch):
+    e.set_mode(store, "activate")
+    files = {"score.py": "same", "contract.yaml": "reviewed"}
+    canonical = json.dumps(files, sort_keys=True, separators=(",", ":"))
+    monkeypatch.setattr(e, "V7_PACKAGE_SHA256", hashlib.sha256(canonical.encode()).hexdigest())
+    old = store.q("SELECT contract FROM node_tasks WHERE task=?", (e.TASK,))
+    store.q("UPDATE enrollments SET version=7,files=?", (json.dumps(files),))
+    assert e.set_mode(store, "check") == "shared scoring enabled"
+    assert vm.approved_image(store, e.POINTERS, e.NODE) == e.ACTIVE
+    assert store.q("SELECT contract FROM node_tasks WHERE task=?", (e.TASK,)) == old
+    for version, changed in [(7, "invalid"), (7, json.dumps({**files, "score.py": "new"})),
+                             (8, json.dumps(files))]:
+        store.q("UPDATE enrollments SET version=?,files=?", (version, changed))
+        with pytest.raises(ValueError):
+            e.set_mode(store, "activate")
+        with pytest.raises(ValueError):
+            vm.approved_image(store, e.POINTERS, e.NODE)
+
+
+def test_existing_enable_upload_preserves_reported_limits_until_worker_hello(store):
+    approved = json.dumps({"version": 6, "limits": {"submissions_total": 5}})
+    store.q("UPDATE node_tasks SET contract=? WHERE task=?", (approved, e.TASK))
+    store.q("UPDATE enrollments SET version=7 WHERE task=?", (e.TASK,))
+    with pytest.raises(KeyError):
+        store.activate("fixture", None, "not the provider", isolated=True)
+    response = store.activate("fixture", e.NODE, "existing", isolated=True)
+    assert response == {"task": e.TASK, "node_id": e.NODE}
+    assert store.q("SELECT contract FROM node_tasks WHERE task=?", (e.TASK,)) == [(approved,)]
 
 
 def test_competing_job_delays_launch(store):

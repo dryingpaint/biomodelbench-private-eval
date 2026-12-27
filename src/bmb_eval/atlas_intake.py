@@ -13,8 +13,8 @@ APPROVED = {
      "112a96b8a8751a51268a3bde9ae5ee8b40520e66f674c80b16f7c18d52029c24"),
     ("a8919e910e61c02625086420be58054c87b6b9ee08de751e8c2dd8acd64210f3",
      "112a96b8a8751a51268a3bde9ae5ee8b40520e66f674c80b16f7c18d52029c24"),
-    # Enable v7: only the revision and validation / agent-final limits changed.
-    ("d38553d439ab41620d945e621fd42f832937a272a6b3c8a2378a0e754fbefc97",
+    # Enable v7: 30 validations per run, 20 agent finals and 5 baseline finals.
+    ("51fea4c242b471617d3bf4f7e731fed74d151b095ae5b6b957226f1fc7543509",
      "112a96b8a8751a51268a3bde9ae5ee8b40520e66f674c80b16f7c18d52029c24"),
 }
 

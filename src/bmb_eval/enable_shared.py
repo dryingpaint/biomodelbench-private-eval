@@ -22,7 +22,7 @@ RELEASE = {"pilot_task": TASK, "bundle_format": 3, "digest": DIGEST,
            "hardware": "NVIDIA H100", "gpu_preview": True}
 INTAKE = dict(RELEASE, upload_only=True, pilot_project=None)
 ACTIVE = dict(RELEASE, shared_enable_v6=True, pilot_project=PROJECT)
-V7_PACKAGE_SHA256 = "5749518162ab8558fdf8496c6ef46ba85e31df118a741f79bab19bff1ce24be9"
+V7_PACKAGE_SHA256 = "daea50597cb964184d67bcb9dc2063b859ea5ca3e3df5cbf6fa7d7b6231f6b86"
 
 
 def reviewed_enrollment(rows):

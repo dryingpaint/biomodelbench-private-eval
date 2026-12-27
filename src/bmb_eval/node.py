@@ -459,7 +459,8 @@ class Worker:
         def run() -> None:
             try:
                 # Volumes listed in the last half hour (a check cut short) aren't listed again.
-                self._verify_drift = modal_sync.verify(cfg, max_age_s=MODAL_VERIFY_S / 2)
+                self._verify_drift = modal_sync.verify(cfg, max_age_s=MODAL_VERIFY_S / 2,
+                                                       stop=lambda: self._draining is not None)
                 if self._verify_drift:
                     self._accepting = (0.0, False)   # take none of their jobs from the next step on
             except modal_sync.ModalCheckError as e:

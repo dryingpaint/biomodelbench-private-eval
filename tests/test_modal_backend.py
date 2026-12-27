@@ -727,6 +727,29 @@ def test_volume_check_runs_in_the_background_and_its_failures_stop_nothing(modal
     assert w.accepting() and _events(cfg, "modal_verify_failed") and not _events(cfg, "tasks_blocked")
 
 
+def test_a_stopping_node_abandons_its_volume_check(modal_connected, monkeypatch):
+    """An idle node took 164 s to stop because the check of its 610 volumes ran on: offline
+    all that time, on every restart that isn't a reload (2026-12-27)."""
+    cfg, *_ = modal_connected
+    monkeypatch.setattr(modal_sync, "LIST_CONCURRENCY", 1)
+    monkeypatch.setattr(modal_sync, "LIST_BACKOFF_S", 30.0)
+    (modal_backend.modal_dir(cfg) / "verified.json").unlink(missing_ok=True)
+    listing = threading.Event()
+    calls = []
+
+    def limited(self, path, recursive=False):
+        calls.append(path)
+        listing.set()
+        raise fake_modal.ResourceExhaustedError("rate limited")
+    monkeypatch.setattr(fake_modal.FakeVolume, "listdir", limited)
+    w = Worker(cfg)
+    assert w.accepting() and listing.wait(10)              # now backing off for 15 s or more
+    w._on_signal(None, None)
+    w._verify_thread.join(5)
+    assert not w._verify_thread.is_alive() and len(calls) == 1
+    assert not w._verify_drift                             # not knowing is not drift
+
+
 def test_no_check_yet_means_no_work_but_no_drift(modal_connected):
     cfg, *_, fm = modal_connected
     fm.rate_limit = 10 ** 6

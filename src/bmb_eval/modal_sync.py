@@ -52,15 +52,18 @@ def _not_found(e: BaseException) -> bool:
     return type(e).__name__ in ("NotFoundError",)
 
 
-def call_with_retry(fn, what: str, tries: int | None = None):
+def call_with_retry(fn, what: str, tries: int | None = None, stop=lambda: False):
     """fn() with exponential back-off and jitter on Modal's transient errors (rate limits,
     service errors, timeouts). A missing object is returned as the error itself
-    (NotFoundError: real drift, not a transient). Raises ModalCheckError when tries run out."""
+    (NotFoundError: real drift, not a transient). Raises ModalCheckError when tries run out,
+    or without trying again once stop() is true."""
     import random
     import time
     tries = tries or LIST_TRIES
     last = None
     for attempt in range(tries):
+        if stop():
+            raise ModalCheckError(f"{what}: the node is stopping")
         try:
             return fn()
         except Exception as e:
@@ -69,13 +72,15 @@ def call_with_retry(fn, what: str, tries: int | None = None):
             last = e
             if attempt + 1 < tries:
                 delay = min(LIST_BACKOFF_MAX_S, LIST_BACKOFF_S * 2 ** attempt)
-                time.sleep(delay * (0.5 + random.random() / 2))
+                until = time.time() + delay * (0.5 + random.random() / 2)
+                while not stop() and (left := until - time.time()) > 0:
+                    time.sleep(min(left, 0.5))
     raise ModalCheckError(f"{what}: {type(last).__name__}: {str(last)[:160]}") from last
 
 
-def _listing(vol, name: str) -> dict[str, int]:
+def _listing(vol, name: str, stop=lambda: False) -> dict[str, int]:
     return call_with_retry(lambda: {e.path.strip("/"): e.size for e in vol.listdir("/", recursive=True)
-                                    if _is_file(e)}, f"listing {name}")
+                                    if _is_file(e)}, f"listing {name}", stop=stop)
 
 
 def _is_file(entry) -> bool:
@@ -310,15 +315,17 @@ def _verify_cache_path(cfg) -> Path:
     return modal_dir(cfg) / "verified.json"
 
 
-def verify(cfg, modal_mod=None, max_age_s: float | None = None) -> dict[str, str]:
+def verify(cfg, modal_mod=None, max_age_s: float | None = None, stop=lambda: False) -> dict[str, str]:
     """Each volume's files (paths and sizes) against the local manifest: catches a
     volume changed on Modal behind the manifest's back. The problems by task (ALL: every
     task), {} when every volume matches.
 
     Volumes are listed a few at a time, each call retried with back-off. A volume that
     matched within max_age_s (with these same files) isn't listed again, so a check cut
-    short by rate limits resumes where it stopped. Raises ModalCheckError when some
-    volume couldn't be listed and no listing showed a difference (real drift wins)."""
+    short by rate limits, or by stop() turning true, resumes where it stopped. (Python
+    waits for these threads before it exits: without stop, an idle node that had just
+    started checking 610 volumes took 164 s to stop, 2026-12-27.) Raises ModalCheckError
+    when some volume couldn't be listed and no listing showed a difference (real drift wins)."""
     import time
     from concurrent.futures import ThreadPoolExecutor
     m = modal_mod or modal_backend.import_modal(cfg.modal)
@@ -342,7 +349,7 @@ def verify(cfg, modal_mod=None, max_age_s: float | None = None) -> dict[str, str
     def check(item):
         name, files = item
         try:
-            have = _listing(m.Volume.from_name(name, environment_name=cfg.modal.environment), name)
+            have = _listing(m.Volume.from_name(name, environment_name=cfg.modal.environment), name, stop)
         except ModalCheckError as e:
             return name, None, str(e)
         except Exception as e:

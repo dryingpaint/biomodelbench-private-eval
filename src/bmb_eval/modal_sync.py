@@ -73,8 +73,7 @@ def call_with_retry(fn, what: str, tries: int | None = None):
     raise ModalCheckError(f"{what}: {type(last).__name__}: {str(last)[:160]}") from last
 
 
-def _listing(m, cfg, name: str) -> dict[str, int]:
-    vol = m.Volume.from_name(name, environment_name=cfg.modal.environment)
+def _listing(vol, name: str) -> dict[str, int]:
     return call_with_retry(lambda: {e.path.strip("/"): e.size for e in vol.listdir("/", recursive=True)
                                     if _is_file(e)}, f"listing {name}")
 
@@ -215,7 +214,7 @@ def sync(cfg, modal_mod=None, say=print, relist: bool = False) -> dict:
         vol = m.Volume.from_name(name, environment_name=env, create_if_missing=True)
         # A listing that fails (rate limit) must not look like an empty volume: that would
         # re-upload everything. Retried, then the sync stops with the error.
-        have = _listing(m, cfg, name)
+        have = _listing(vol, name)         # (through the handle that creates a new volume)
         # The size check catches most changes; a recorded hash catches same-size edits.
         send = {rel: f for rel, f in files.items()
                 if have.get(rel) != want[rel][0] or was.get(rel) != want[rel][1]}
@@ -343,7 +342,7 @@ def verify(cfg, modal_mod=None, max_age_s: float | None = None) -> dict[str, str
     def check(item):
         name, files = item
         try:
-            have = _listing(m, cfg, name)
+            have = _listing(m.Volume.from_name(name, environment_name=cfg.modal.environment), name)
         except ModalCheckError as e:
             return name, None, str(e)
         except Exception as e:

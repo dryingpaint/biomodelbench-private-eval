@@ -1042,6 +1042,10 @@ class Worker:
                 pending.wait()
                 continue
             try:
+                # A sibling may have published the verified blob and retired its event
+                # between our cache miss and claiming this download.
+                if self.cache.has(sha, size):
+                    return fetched
                 if sha not in downloads:
                     # A job resumed after a restart has no links (signed, short-lived).
                     raise HubError(f"no download link for {sha[:12]}")

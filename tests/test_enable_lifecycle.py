@@ -334,6 +334,25 @@ def test_missing_shared_settings_cannot_fall_back_to_generic_dispatch(cloud):
     assert not cloud.calls
 
 
+@pytest.mark.parametrize("conflict", [{"targetLink": "unrelated"}, {"name": "wrong"}])
+def test_intermediate_only_conflict_blocks_fallback(monkeypatch, cloud, conflict):
+    base = f"{vm.API}/projects/{e.PROJECT}/zones/{FIRST}"
+    poll = base + "/operations/delete-1"
+    original = vm._call
+    stages = iter([{**DELETE, "status": "RUNNING", **conflict}, DELETE])
+
+    def call(method, path, body=None):
+        if path == poll:
+            return next(stages)
+        result = original(method, path, body)
+        return {**DELETE, "status": "PENDING", "selfLink": poll} if method == "DELETE" else result
+
+    monkeypatch.setattr(vm, "_call", call)
+    monkeypatch.setattr(vm.time, "sleep", lambda seconds: None)
+    assert "error" in launch(dict(TARGET), 1)
+    assert [c for c in cloud.calls if c[0] != "GET"] == [("DELETE", FIRST)]
+
+
 def test_waiting_preserves_retry_position(cloud):
     cloud.instance = {**TERMINAL, "status": "RUNNING"}
     assert launch(dict(TARGET), 2)["place"] == 2

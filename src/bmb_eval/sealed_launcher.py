@@ -184,23 +184,29 @@ def _enable_wait(initial, zone):
     op = initial
     prefix = f"{API}/projects/{enable_shared.PROJECT}/zones/{zone}/operations/"
     alternate = prefix.replace("https://compute.googleapis.com/", "https://www.googleapis.com/")
+    zones = (prefix.removesuffix("/operations/"), alternate.removesuffix("/operations/"))
+    resources = tuple(f"{base}/instances/{instance_name(enable_shared.NODE)}" for base in zones)
     link = initial.get("selfLink")
+    if link is not None:
+        if not isinstance(link, str) or not link.startswith((prefix, alternate)):
+            return None
+        name = link[len(prefix):] if link.startswith(prefix) else link[len(alternate):]
+        if not name.isascii() or not name.replace("-", "").replace("_", "").isalnum():
+            return None
     identity = {}
     while isinstance(op, dict):
         for key in ("selfLink", "id", "name", "operationType", "targetId", "targetLink", "zone"):
             if key in op and identity.setdefault(key, op[key]) != op[key]:
                 return None
-        if "zone" in op and op["zone"] not in (prefix.removesuffix("/operations/"),
-                                               alternate.removesuffix("/operations/")):
+        if (("zone" in op and op["zone"] not in zones)
+                or ("targetLink" in op and op["targetLink"] not in resources)
+                or (link is not None and op.get("name", name) != name)):
             return None
         if op.get("status") == "DONE":
             return op
         if (op.get("status") not in ("PENDING", "RUNNING") or time.time() >= deadline
                 or any(k in op for k in ("error", "httpErrorStatusCode", "httpErrorMessage"))
-                or not isinstance(link, str) or not link.startswith((prefix, alternate))):
-            return None
-        name = link[len(prefix):] if link.startswith(prefix) else link[len(alternate):]
-        if not name.isascii() or not name.replace("-", "").replace("_", "").isalnum():
+                or link is None):
             return None
         time.sleep(5)
         op = _call("GET", link)

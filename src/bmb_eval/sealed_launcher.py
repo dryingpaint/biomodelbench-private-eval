@@ -146,6 +146,34 @@ def instance_body(name: str, zone: str, model: str, project: str, conf: dict, po
     }
 
 
+def _enable_probe(url: str, *, rejected: dict | None = None) -> dict | None:
+    """Verify a shared Enable instance, or its absence, without blocking other launches."""
+    try:
+        instance = _call("GET", url)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(instance, dict):
+        return None
+    if "error" in instance:
+        error = instance["error"]
+        if (len(instance) == 1 and isinstance(error, dict)
+                and type(error.get("code")) is int and error["code"] == 404):
+            return instance
+        return None
+    labels = instance.get("labels")
+    ident = instance.get("id")
+    if (not isinstance(labels, dict) or labels.get("bmb-role") != "sealed-node"
+            or labels.get("bmb-pilot-node") != enable_shared.NODE
+            or not isinstance(ident, str) or not ident.isascii() or not ident.isdecimal()):
+        return None
+    if rejected is not None:
+        if rejected.get("targetId") != ident or instance.get("status") not in ("TERMINATED", "STOPPED"):
+            return None
+    elif instance.get("status") not in (*LIVE, "TERMINATED", "STOPPED"):
+        return None
+    return instance
+
+
 def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
            start_at: int = 0, network: str | None = None) -> dict:
     """(Re)create a sealed node's VM wherever there's capacity, trying PLACES from
@@ -155,6 +183,7 @@ def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
     hub's own project; VMs in another project (a dedicated pilot) keep that project's own."""
     if conf.get("upload_only"):
         return {"error": "Upload only: evaluation compute is disabled."}
+    shared = False
     if conf.get("pilot_task"):
         assigned = conf.get("pilot_project")
         host = _project()
@@ -169,7 +198,12 @@ def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
     name = instance_name(node_id)
     errors = []
     for zone in dict.fromkeys(z for z, _ in PLACES):
-        inst = _call("GET", f"{API}/projects/{project}/zones/{zone}/instances/{name}")
+        url = f"{API}/projects/{project}/zones/{zone}/instances/{name}"
+        inst = _enable_probe(url) if shared else _call("GET", url)
+        if shared and inst is None:
+            # Preserve the cursor across cooldowns while a prior insert stops.
+            return {"error": "Enable VM has not stopped or its state is unconfirmed.",
+                    "place": (start_at - 1) % len(PLACES)}
         if conf.get("pilot_task") and inst.get("error", {}).get("code") != 404:
             if (inst.get("labels", {}).get("bmb-pilot-node") != node_id or
                     inst.get("status") not in (*LIVE, "TERMINATED", "STOPPED", "SUSPENDED")):
@@ -186,16 +220,35 @@ def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
                    instance_body(name, zone, model, project, conf, {**pointers, "BMB_NODE_ID": node_id},
                                  network))
         op = _wait(op)
+        if shared and (not isinstance(op, dict) or op.get("status") != "DONE"
+                       or ("error" in op and not op["error"])):
+            return {"error": "Enable insert result unconfirmed; check VM before retry.", "place": last}
         err = op.get("error")
         if not err:
             return {"zone": zone, "model": model, "name": name, "place": PLACES.index((zone, model))}
-        msg = json.dumps(err)[:300]
+        # Some rejected inserts briefly leave a STOPPING VM. Keep the original
+        # error and cursor instead of restarting every retry in the same region.
+        if shared:
+            codes = err.get("errors") if isinstance(err, dict) else None
+            retryable = ("QUOTA_EXCEEDED", "STOCKOUT", "ZONE_RESOURCE_POOL_EXHAUSTED",
+                         "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS")
+            if not (op.get("operationType") == "insert" and isinstance(codes, list) and codes
+                    and all(isinstance(e, dict) and e.get("code") in retryable for e in codes)):
+                return {"error": "Enable insert failed with a non-capacity or unknown error.", "place": last}
+            msg = codes[0]["code"]
+        else:
+            msg = json.dumps(err)[:300]
         errors.append(f"{zone}/{model}: {msg}")
         # A failed create can leave a stopped instance that still holds GPU quota:
         # remove it before trying the next place.
         instance_url = f"{API}/projects/{project}/zones/{zone}/instances/{name}"
         if conf.get("pilot_task"):
-            existing = _call("GET", instance_url)
+            if shared:
+                existing = _enable_probe(instance_url, rejected=op)
+                if existing is None:
+                    return {"error": errors + ["Enable cleanup unconfirmed."], "place": last}
+            else:
+                existing = _call("GET", instance_url)
             if existing.get("error", {}).get("code") != 404:
                 if (existing.get("labels", {}).get("bmb-pilot-node") != node_id
                         or existing.get("status") not in ("TERMINATED","STOPPED","SUSPENDED")):

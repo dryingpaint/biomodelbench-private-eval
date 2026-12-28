@@ -47,7 +47,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import enable_shared, release
+from . import enable_shared, finish_reuse, release
 from .blobs import BlobCache, check_manifest, manifest_id
 from .contract import Contract
 from .errors import ERRORS, EvalError
@@ -181,6 +181,10 @@ class GCSBlobs:
 
     def _name(self, agent: str, sha: str) -> str:
         return f"blobs/{_h(agent)[:16]}/{sha}"
+
+    def seed(self, source: str, target: str, files: dict[str, int]) -> int:
+        from .finish_copy import copy_files
+        return copy_files(self.bucket, self._name(source, ""), self._name(target, ""), files)
 
     def _signing_creds(self):
         """Compute Engine credentials sign through the IAM API. Left to google-cloud-storage,
@@ -1555,6 +1559,15 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 body = None
             if not store.is_operator(self._bearer()):
                 return self._err(401, "unauthorized", "Missing or invalid token.")
+            if method == "POST" and p == "/v1/operator/finish-reuse":
+                try:
+                    copied = finish_reuse.stage(store, blobs, body, max_bundle)
+                except (ValueError, EvalError, TypeError, KeyError, IndexError):
+                    return self._err(409, "reuse_refused", "Not a fresh matching finish route.")
+                except Exception:
+                    # Do not expose signed URLs or object names in a storage failure.
+                    return self._err(503, "reuse_unavailable", "Could not verify model file staging.")
+                return self._send(200, {"copied": copied})
             if method == "POST" and p == "/v1/operator/agent-tokens":
                 # Always a budget, and an existing name (a live attempt's token) is only
                 # replaced on request: a leaked or buggy caller can't mint unlimited tokens

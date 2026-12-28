@@ -888,7 +888,11 @@ class HubStore:
         # A node that already serves the task may re-run its code (`bmb-eval update`).
         if owners and node_id not in owners and not extra:
             raise KeyError("task is already served by another node")
-        self.q("INSERT OR REPLACE INTO node_tasks VALUES (?,?,NULL)", (task, node_id))
+        # Enable re-approval precedes a large encrypted upload. Keep advertising
+        # the last sealed worker's contract until its successor reports the new one.
+        if not (isolated and task == enable_shared.TASK and node_id == enable_shared.NODE
+                and e[2] == node_id and node_id in owners):
+            self.q("INSERT OR REPLACE INTO node_tasks VALUES (?,?,NULL)", (task, node_id))
         if isolated:
             self.set_setting("sealed_isolation:"+node_id,{"task":task,"namespace":_h("bmb-stream:"+code)[:16]})
         # Each activation (a provider re-running their command) restarts the stall clock

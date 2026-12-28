@@ -1,4 +1,5 @@
-"""Opt-in compute routing for the existing Enable v6 enrollment. No cloud IAM or storage writes."""
+"""Opt-in compute routing for the existing Enable enrollment. No cloud IAM or storage writes."""
+import hashlib
 import json
 
 TASK = "he_cell_protein_v1"
@@ -21,6 +22,23 @@ RELEASE = {"pilot_task": TASK, "bundle_format": 3, "digest": DIGEST,
            "hardware": "NVIDIA H100", "gpu_preview": True}
 INTAKE = dict(RELEASE, upload_only=True, pilot_project=None)
 ACTIVE = dict(RELEASE, shared_enable_v6=True, pilot_project=PROJECT)
+V7_PACKAGE_SHA256 = "daea50597cb964184d67bcb9dc2063b859ea5ca3e3df5cbf6fa7d7b6231f6b86"
+
+
+def reviewed_enrollment(rows):
+    """The offer can be v7 while the sealed worker still serves the approved v6."""
+    if len(rows) != 1:
+        return False
+    version, files = rows[0]
+    if version == 6:
+        return True
+    if version != 7:
+        return False
+    try:
+        canonical = json.dumps(json.loads(files), sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return False
+    return hashlib.sha256(canonical.encode()).hexdigest() == V7_PACKAGE_SHA256
 
 
 def matches(node, pointers, conf):
@@ -42,12 +60,12 @@ def set_mode(store, mode):
             return "upload only"
         bindings = db.execute("SELECT node_id,task FROM node_tasks WHERE node_id=? OR task=?", (NODE,TASK)).fetchall()
         ptr = db.execute("SELECT confidential FROM nodes WHERE id=?", (NODE,)).fetchone()
-        versions = db.execute("SELECT version FROM enrollments WHERE task=? AND used_by=? AND extra=0",
+        versions = db.execute("SELECT version,files FROM enrollments WHERE task=? AND used_by=? AND extra=0",
                               (TASK,NODE)).fetchall()
         if not (current in (INTAKE, ACTIVE) and setting(HISTORY) == INTAKE
                 and setting("sealed_isolation:" + NODE) == ISOLATION and bindings == [(NODE,TASK)]
-                and versions == [(6,)] and ptr and ptr[0] and json.loads(ptr[0]) == POINTERS):
-            raise ValueError("Enable v6 binding, release or provider metadata changed; nothing updated")
+                and reviewed_enrollment(versions) and ptr and ptr[0] and json.loads(ptr[0]) == POINTERS):
+            raise ValueError("Enable binding, release or provider metadata changed; nothing updated")
         if mode != "check":
             current = ACTIVE if mode == "activate" else INTAKE
             db.execute("UPDATE settings SET value=? WHERE key=?", (json.dumps(current), SETTING))

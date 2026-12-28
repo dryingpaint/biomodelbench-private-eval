@@ -363,6 +363,159 @@ def test_jobs_arriving_together_wait_for_one_staging(modal_connected, monkeypatc
     assert held[0][1].users == 0 and _bundle_volumes(fm) == [calls[0]]   # idle, not yet deleted
 
 
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_distinct_bundles_share_only_the_blob_upload(modal_connected, tmp_path, monkeypatch, fail_first):
+    """Both jobs see the blob missing. The heads upload concurrently, the base only
+    once (unless its batch fails), and the stager still makes two isolated volumes."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    cfg, *_, fm = modal_connected
+    sb = Runner(cfg).sandbox
+    bundles = [tmp_path / "a", tmp_path / "b"]
+    for bundle in bundles:
+        bundle.mkdir()
+        (bundle / "base").write_bytes(b"weights")
+        (bundle / "head").write_text(bundle.name)
+    real = fake_modal.FakeVolume.batch_upload
+    both = threading.Barrier(2, timeout=5)
+    batches = []
+
+    @contextmanager
+    def upload(vol, force):
+        # Delay the actual copy until both jobs are committing their batches. A global
+        # lock around I/O, or waiting while holding a private head, would time out.
+        writes = []
+        yield SimpleNamespace(put_file=lambda src, dst: writes.append((src, dst)))
+        names = sorted(Path(src).name for src, _ in writes)
+        batches.append(names)
+        if len(batches) <= 2:
+            both.wait()
+            if fail_first and "base" in names:
+                raise fake_modal.Error("failed commit")
+        with real(vol, force=force) as up:
+            for src, dst in writes:
+                up.put_file(src, dst)
+
+    monkeypatch.setattr(fake_modal.FakeVolume, "batch_upload", upload)
+    held, errors = {}, {}
+
+    def run(bundle):
+        try:
+            held[bundle] = sb._hold_bundle(bundle, bundle.name)
+        except Exception as e:
+            errors[bundle] = e
+
+    threads = [threading.Thread(target=run, args=(b,), daemon=True) for b in bundles]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+        assert not t.is_alive()
+    assert not sb._uploading
+    assert sorted(batches[:2]) == [["base", "head"], ["head"]]
+    if fail_first:
+        assert len(errors) == len(held) == 1 and batches[2:] == [["base"]]
+        failed, error = errors.popitem()
+        assert isinstance(error, fake_modal.Error) and str(error) == "failed commit"
+        run(failed)
+        assert batches[3:] == [["head"]]
+    assert not errors and len(held) == 2
+    assert len(_bundle_volumes(fm)) == len(_stage_records(fm, "stage")) == 2
+    assert sum(e["files"] for e in _events(cfg, "modal_blobs_uploaded")) == 3
+    for bundle, h in held.items():
+        staged = fm.volume_dir("bmb-eval", h[1].volume)
+        assert (staged / "base").read_bytes() == b"weights"
+        assert (staged / "head").read_text() == bundle.name
+        sb._release_bundle(*h)
+
+
+def test_blob_wait_timeout_does_not_steal_a_live_batch(modal_connected, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    cfg, *_ = modal_connected
+    sb = Runner(cfg).sandbox
+    files = sb._bundle_files(EXAMPLE_BUNDLE)
+    sha = files[0]["sha256"]
+    started, release = threading.Event(), threading.Event()
+    real = sb._put_blobs
+
+    def slow(todo):
+        started.set()
+        assert release.wait(5)
+        real(todo)
+
+    monkeypatch.setattr(sb, "_put_blobs", slow)
+    monkeypatch.setattr(modal_backend, "BLOB_WAIT_S", 0)
+    with ThreadPoolExecutor(1) as pool:
+        owner = pool.submit(sb._upload_blobs, files)
+        try:
+            assert started.wait(5)
+            pending = sb._uploading[sha]
+            with pytest.raises(modal_backend._Infra, match="did not finish"):
+                sb._upload_blobs(files, only={sha})
+            assert sb._uploading[sha] is pending and not pending.is_set()
+        finally:
+            release.set()
+        owner.result(5)
+    assert not sb._uploading and sb.has_blob(sha, files[0]["size"])
+    assert len(_events(cfg, "modal_blobs_uploaded")) == 1
+
+
+def test_stager_repairs_only_the_missing_blob_despite_a_warm_cache(modal_connected, tmp_path):
+    cfg, *_, fm = modal_connected
+    sb = Runner(cfg).sandbox
+    bundle = _bundle_copy(tmp_path, "repair", "new head")
+    files = sb._bundle_files(bundle)
+    sb._upload_blobs(files)
+    blobs = fm.volume_dir("bmb-eval", modal_backend.vol_name(cfg.modal.volume_prefix, "blobs"))
+    head = next(f for f in files if f["path"] == "extra.txt")
+    (blobs / head["sha256"]).unlink()
+    held = sb._hold_bundle(bundle, "repair")
+    assert len(_stage_records(fm, "stage")) == 2
+    assert [e["files"] for e in _events(cfg, "modal_blobs_uploaded")] == [len(files), 1]
+    assert (fm.volume_dir("bmb-eval", held[1].volume) / "extra.txt").read_text() == "new head"
+    sb._release_bundle(*held)
+
+
+def test_delayed_listing_cannot_restore_a_failed_repair(modal_connected, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    cfg, *_, fm = modal_connected
+    sb = Runner(cfg).sandbox
+    bundle = _bundle_copy(tmp_path, "repair", "new head")
+    files = sb._bundle_files(bundle)
+    sb._upload_blobs(files)
+    head = next(f for f in files if f["path"] == "extra.txt")
+    sha = head["sha256"]
+    listed, release = threading.Event(), threading.Event()
+    real = fake_modal.FakeVolume.listdir
+
+    def delayed(vol, path):
+        snapshot = real(vol, path)
+        listed.set()
+        assert release.wait(5)
+        return snapshot
+
+    monkeypatch.setattr(fake_modal.FakeVolume, "listdir", delayed)
+    with ThreadPoolExecutor(1) as pool:
+        listing = pool.submit(sb.learn_blobs)  # background inventory at node start
+        try:
+            assert listed.wait(5)
+            blobs = fm.volume_dir("bmb-eval", modal_backend.vol_name(cfg.modal.volume_prefix, "blobs"))
+            (blobs / sha).unlink()
+            (bundle / "extra.txt").unlink()
+            with pytest.raises(modal_backend._Infra, match="no longer on Modal"):
+                sb._upload_blobs(files, only={sha})
+        finally:
+            release.set()
+        listing.result(5)
+    assert not sb.has_blob(sha, head["size"]) and not sb._uploading and not sb._blob_listings
+    (bundle / "extra.txt").write_text("new head")
+    sb._upload_blobs(files, only={sha})
+    assert sb.has_blob(sha, head["size"]) and (blobs / sha).read_text() == "new head"
+
+
 def test_idle_bundle_volumes_are_deleted(modal_connected, monkeypatch):
     cfg, *_, fm = modal_connected
     sb = Runner(cfg).sandbox

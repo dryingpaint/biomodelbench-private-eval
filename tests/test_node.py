@@ -1898,6 +1898,45 @@ def test_jobs_sharing_a_model_file_download_it_once(connected, tmp_path, monkeyp
     assert not [p for p in cfg.blob_dir.iterdir() if p.name.startswith(".incoming-")]
 
 
+@pytest.mark.parametrize("resumed", [False, True])
+def test_delayed_cache_miss_reuses_a_completed_download(cfg, monkeypatch, resumed):
+    """One job sees a miss, then another publishes the blob and retires its event
+    before the first can claim it. Even a resumed job without links can use it."""
+    import hashlib
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import Mock
+
+    w = Worker(cfg, api=Mock())
+    data = b"verified model weights"
+    sha = hashlib.sha256(data).hexdigest()
+    f = {"sha256": sha, "size": len(data)}
+    links = {sha: {}}
+    w.api.download.side_effect = lambda info, cache, s, n: cache.put(s, n, io.BytesIO(data).read)
+    missed, resume = threading.Event(), threading.Event()
+    has = w.cache.has
+
+    def delayed_miss(s, n):
+        hit = has(s, n)
+        if not hit and not missed.is_set():
+            missed.set()
+            assert resume.wait(5)
+        return hit
+
+    monkeypatch.setattr(w.cache, "has", delayed_miss)
+    with ThreadPoolExecutor(1) as pool:
+        delayed = pool.submit(w._fetch_one, f, {} if resumed else links)
+        try:
+            assert missed.wait(5)
+            assert w._fetch_one(f, links) == len(data)
+            assert not w._fetching
+        finally:
+            resume.set()
+        assert delayed.result(timeout=5) == 0
+    assert w.api.download.call_count == 1
+    assert w.cache.path(sha).read_bytes() == data
+    assert not w._fetching
+
+
 def test_failed_download_hands_the_job_back_uncounted(connected, monkeypatch):
     cfg, store, url, agent = connected
     w = Worker(cfg)

@@ -78,6 +78,7 @@ CAPACITY_POLL_S = (15, 30, 60, 120)
 # 117 concurrent jobs list volumes until Modal refused ("VolumeListFiles rate limit
 # exceeded", 2026-10-31).
 BUNDLE_IDLE_S = 30 * 60
+BLOB_WAIT_S = 2 * 3600           # wait for another job's upload; never take over a live batch
 VISIBLE_POLL_S = (1, 2, 4, 8)    # between listings of a newly staged volume, jittered
 # The longest a bundle's copy into its volume may take. Staging took at most 9.5 min (a
 # 148 GB bundle) in 975 runs; a copy whose exit status Modal's client lost stalled the job
@@ -284,6 +285,9 @@ class ModalSandbox:
         self._image = None
         self._lock = threading.Lock()
         self._blobs_known: dict[str, int] = {}     # sha -> size, on the shared blobs volume
+        self._uploading: dict[str, threading.Event] = {}   # sha -> its batch's completion
+        self._blob_listings: dict[object, set[str]] = {}   # uploads overlapping each listing
+        self._blobs_lock = threading.Lock()
         self._manifests: dict[Path, list[dict]] = {}   # bundle folder -> its files (use_manifest)
         self._staged: dict[str, _Staged] = {}      # bundle digest -> its staged volume
         self._staged_lock = threading.Lock()
@@ -606,15 +610,32 @@ class ModalSandbox:
 
     # -------------------------------------------------------------- bundles
 
-    def learn_blobs(self) -> None:
-        """Which model files the blob volume holds already (at node start)."""
+    def learn_blobs(self, check: set[str] | None = None) -> None:
+        """Learn which files Modal has; also check for missing files of a pending bundle."""
         vol = self.volume(vol_name(self.s.volume_prefix, "blobs"), create=True)
-        self._blobs_known.update({e.path.strip("/"): e.size for e in vol.listdir("/")})
+        # A listing may finish *after* an overlapping repair failed. Its stale snapshot
+        # must not reinstate that file, even though the upload is no longer in progress.
+        token = object()
+        with self._blobs_lock:
+            changed = self._blob_listings[token] = set(self._uploading)
+        try:
+            have = {e.path.strip("/"): e.size for e in vol.listdir("/")}
+            with self._blobs_lock:
+                for sha in changed:
+                    have.pop(sha, None)
+                for sha in check or ():
+                    if sha not in have and sha not in changed:
+                        self._blobs_known.pop(sha, None)
+                self._blobs_known.update(have)
+        finally:
+            with self._blobs_lock:
+                del self._blob_listings[token]
 
     def has_blob(self, sha: str, size: int) -> bool:
         """Whether Modal holds this model file, so this machine needn't download it. Every
         file there was hash-checked on this machine before it was uploaded."""
-        return self._blobs_known.get(sha) == size
+        with self._blobs_lock:
+            return self._blobs_known.get(sha) == size
 
     def use_manifest(self, bundle: Path, files: list[dict], cache) -> None:
         """Run the bundle named by this folder from its (checked) manifest: files Modal has
@@ -649,31 +670,66 @@ class ModalSandbox:
         return files
 
     def _upload_blobs(self, files: list[dict], only: set[str] | None = None) -> None:
-        vol = self.volume(vol_name(self.s.volume_prefix, "blobs"), create=True)
+        need = {f["sha256"]: f for f in files if not only or f["sha256"] in only}
         # The volume is listed only when this bundle has a file not already known to be there:
         # the 26 datasets of a family share one bundle, and each listing pages through every blob.
-        known = self._blobs_known
-        if only or all(known.get(f["sha256"]) == f["size"] for f in files):
-            have = known
-        else:
-            have = {e.path.strip("/"): e.size for e in vol.listdir("/")}
-            known.update(have)
-        todo = {f["sha256"]: f for f in files
-                if (only and f["sha256"] in only) or (not only and have.get(f["sha256"]) != f["size"])}
+        if not only:
+            with self._blobs_lock:
+                refresh = any(sha not in self._uploading and self._blobs_known.get(sha) != f["size"]
+                              for sha, f in need.items())
+            if refresh:
+                self.learn_blobs(set(need))
+        wait_deadline = None
+        while need:
+            # Recheck after listing: another bundle may have committed the same weights
+            # meanwhile. Claim a batch together, and finish our own uploads before waiting
+            # on anyone else. Neither the network nor another batch holds up the lock.
+            done = threading.Event()
+            with self._blobs_lock:
+                if not only:
+                    need = {sha: f for sha, f in need.items() if self._blobs_known.get(sha) != f["size"]}
+                waiting = {self._uploading[sha] for sha in need if sha in self._uploading}
+                todo = {sha: f for sha, f in need.items() if sha not in self._uploading}
+                for changed in self._blob_listings.values():
+                    changed.update(todo)
+                for sha in todo:
+                    self._blobs_known.pop(sha, None)   # including a stager's explicit repair
+                    self._uploading[sha] = done
+            if todo:
+                committed = False
+                try:
+                    self._put_blobs(todo)
+                    committed = True
+                finally:
+                    with self._blobs_lock:
+                        for sha, f in todo.items():
+                            del self._uploading[sha]
+                            if committed:
+                                self._blobs_known[sha] = f["size"]
+                    done.set()
+                audit.record(self.cfg.state_dir, "modal_blobs_uploaded", files=len(todo),
+                             bytes=sum(f["size"] for f in todo.values()))
+            if not waiting:
+                return
+            if wait_deadline is None:
+                wait_deadline = time.monotonic() + BLOB_WAIT_S
+            for ready in waiting:
+                if not ready.wait(max(0, wait_deadline - time.monotonic())):
+                    raise _Infra(f"another job's model upload did not finish within {BLOB_WAIT_S}s")
+            # A failed upload leaves no cache entry. A waiter can supply its own copy.
+            need = {sha: f for sha, f in need.items() if sha not in todo}
+            only = None
+
+    def _put_blobs(self, todo: dict[str, dict]) -> None:
         # Not downloaded because Modal had them, and gone from there since: this try fails, and
         # the job, handed back to the hub, comes again with links to download them.
         gone = [sha for sha, f in todo.items() if not Path(f["local"]).is_file()]
-        for sha in gone:
-            known.pop(sha, None)
         if gone:
             raise _Infra(f"{len(gone)} model file(s) are no longer on Modal and not on this machine")
-        if todo:
-            with vol.batch_upload(force=True) as up:
-                for sha, f in todo.items():
-                    up.put_file(f["local"], "/" + sha)
-            known.update({sha: f["size"] for sha, f in todo.items()})
-            audit.record(self.cfg.state_dir, "modal_blobs_uploaded", files=len(todo),
-                         bytes=sum(f["size"] for f in todo.values()))
+        vol = self.volume(vol_name(self.s.volume_prefix, "blobs"), create=True)
+        with vol.batch_upload(force=True) as up:
+            for sha, f in todo.items():
+                up.put_file(f["local"], "/" + sha)
 
     def _hold_bundle(self, bundle: Path, name: str) -> tuple[str, _Staged]:
         """The volume holding this bundle's files, staged by the first job of the bundle;

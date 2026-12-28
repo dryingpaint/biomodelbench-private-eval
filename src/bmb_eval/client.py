@@ -13,12 +13,138 @@ then commits.
 from __future__ import annotations
 
 import json
+import os
+import re
+import stat
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
+from threading import BoundedSemaphore, Lock
+from urllib.parse import urlsplit
 
 from .blobs import manifest_for
+
+
+def _stamp(s: os.stat_result) -> tuple:
+    return s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+
+def _snapshot(root: Path) -> dict:
+    """Include the directories themselves; never descend through a symlink."""
+    pending, snapshot = [root], {}
+    while pending:
+        path = pending.pop()
+        s = path.lstat()
+        if stat.S_ISDIR(s.st_mode):
+            pending.extend(path.iterdir())
+        elif path == root or not stat.S_ISREG(s.st_mode):
+            raise ValueError(f"{path}: expected a bundle directory of regular files")
+        snapshot[path] = _stamp(s)
+    return snapshot
+
+
+def _check_bundle(root: Path, snapshot: dict) -> None:
+    if _snapshot(root) != snapshot:
+        raise ValueError("bundle changed during upload session")
+
+
+def _check_plan(hub: str, r: dict, files: dict) -> None:
+    """Validate the entire response before sending any file or token."""
+    sid, plan = r.get("submission_id"), r.get("uploads")
+    if ("error" in r or not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", sid)
+            or not isinstance(plan, list)):
+        raise ValueError("invalid Hub upload plan")
+    origin = urlsplit(hub)
+    for up in plan:
+        if (not isinstance(up, dict) or not isinstance(up.get("url"), str)
+                or not isinstance(up.get("sha256"), str) or not isinstance(up.get("headers", {}), dict)):
+            raise ValueError("invalid Hub upload request")
+        file = files.get(up["sha256"])
+        try:
+            url = urlsplit(up["url"])
+            local = (url.scheme, url.hostname, url.port) == (origin.scheme, origin.hostname, origin.port)
+        except ValueError:
+            raise ValueError("invalid Hub upload URL") from None
+        if (not file or up.get("path", file["path"]) != file["path"]
+                or type(up.get("size")) is not int or up["size"] != file["size"]
+                or up.get("method", "PUT") != "PUT" or not url.hostname or url.username is not None
+                or url.fragment or re.search(r"[\x00-\x20\x7f]", up["url"])
+                or url.scheme not in ("https", "http") or type(up.get("auth", False)) is not bool
+                or up.get("headers", {}) not in ({}, {"Content-Type": "application/octet-stream"})
+                or (not local and (up.get("auth") or url.scheme != "https"))):
+            raise ValueError("invalid Hub upload request")
+
+
+class UploadSession:
+    """Share one manifest per immutable bundle path and one PUT limit per runner finish.
+
+    Use as a context manager, joining all submitting threads before exit. Only for
+    trusted, quiescent directories: metadata checks detect changes, not hostile
+    concurrent writers. No Hub decisions, URLs or credentials are cached.
+    """
+
+    def __init__(self, max_workers: int = 4):
+        if type(max_workers) is not int or max_workers < 1:
+            raise ValueError("max_workers must be a positive integer")
+        self._workers = max_workers
+        self._pool = None
+        self._lock = Lock()
+        self._bundles = {}
+
+    def __enter__(self) -> UploadSession:
+        if self._pool is not None:
+            raise RuntimeError("upload session already active")
+        self._slots = BoundedSemaphore(self._workers)
+        self._pool = ThreadPoolExecutor(max_workers=self._workers)
+        return self
+
+    def __exit__(self, *exc):
+        self._pool.shutdown(wait=True)
+        self._pool = None
+        self._bundles.clear()
+
+    def _prepare(self, bundle: Path) -> tuple[dict, dict]:
+        if self._pool is None:
+            raise RuntimeError("upload session not active")
+        with self._lock:
+            if bundle not in self._bundles:
+                # Do not let another route select a different tree if hashing fails.
+                self._bundles[bundle] = None
+                snapshot = _snapshot(bundle)
+                self._bundles[bundle] = manifest_for(bundle), snapshot
+            if self._bundles[bundle] is None:
+                raise ValueError("bundle preparation previously failed")
+            manifest, snapshot = self._bundles[bundle]
+        _check_bundle(bundle, snapshot)
+        return manifest, snapshot
+
+    def _send(self, send, plan: list) -> None:
+        # Reserve a slot before submitting: even several large routes together
+        # cannot enqueue more than max_workers unfinished PUTs.
+        pending = set()
+        try:
+            for up in plan:
+                self._slots.acquire()
+                try:
+                    for f in tuple(pending):
+                        if f.done():
+                            f.result()
+                            pending.remove(f)
+                    future = self._pool.submit(send, up)
+                except BaseException:
+                    self._slots.release()
+                    raise
+                future.add_done_callback(lambda _: self._slots.release())
+                pending.add(future)
+            for f in pending:
+                f.result()
+        except BaseException:
+            for f in pending:
+                f.cancel()
+            wait(pending)
+            raise
 
 
 class Client:
@@ -78,42 +204,80 @@ class Client:
         raise KeyError(task)
 
     def submit_async(self, task: str, bundle: str | Path, retries: int = 3,
-                     final_candidate: bool = False) -> dict:
+                     final_candidate: bool = False, *, uploads: UploadSession | None = None) -> dict:
         """Upload a bundle directory and queue it. Returns {submission_id, status}
         or the hub's {"error": ...}. final_candidate=True registers it for final
-        evaluation without a validation run (e.g. too big for validation limits)."""
+        evaluation without a validation run (e.g. too big for validation limits).
+        With uploads, the non-idempotent creation POST is never replayed."""
         bundle = Path(bundle)
-        manifest = manifest_for(bundle)
+        if uploads is None:
+            manifest = manifest_for(bundle)
+            options = {}
+        else:
+            if type(retries) is not int or retries < 1:
+                raise ValueError("at least one PUT attempt required")
+            bundle = bundle.absolute()
+            manifest, snapshot = uploads._prepare(bundle)
+            options = {"attempts": 1}
         r = self._req("POST", f"/v1/tasks/{task}/submissions",
-                      {"manifest": manifest, "final_candidate": final_candidate})
-        if "submission_id" not in r:
+                      {"manifest": manifest, "final_candidate": final_candidate}, **options)
+        if "submission_id" not in r and (uploads is None or "error" in r):
             return r
-        paths = {f["sha256"]: bundle / f["path"] for f in manifest["files"]}
-        for up in r["uploads"]:
+        files = {f["sha256"]: f for f in manifest["files"]}
+        if uploads is not None:
+            _check_plan(self.url, r, files)
+
+        def send(up):
+            path = bundle / files[up["sha256"]]["path"]
             for attempt in range(retries):
                 try:
-                    self._put(up, paths[up["sha256"]])
+                    if uploads is None:
+                        self._put(up, path)
+                    else:
+                        self._put(up, path, expected=snapshot[path])
                     break
                 except (urllib.error.URLError, OSError):
                     if attempt == retries - 1:
                         raise
                     time.sleep(2 ** attempt)
-        return self._req("POST", f"/v1/submissions/{r['submission_id']}/commit")
 
-    def _put(self, up: dict, path: Path) -> None:
+        if uploads is None:
+            for up in r["uploads"]:
+                send(up)
+        else:
+            uploads._send(send, r["uploads"])
+            _check_bundle(bundle, snapshot)
+        sid = r["submission_id"]
+        receipt = self._req("POST", f"/v1/submissions/{sid}/commit")
+        if uploads is None or ("error" in receipt and "submission_id" not in receipt):
+            return receipt
+        statuses = ("registered",) if final_candidate else ("pending", "done")
+        if ("error" in receipt or receipt.get("submission_id") != sid
+                or receipt.get("status") not in statuses):
+            raise ValueError("invalid Hub commit receipt")
+        return receipt
+
+    def _put(self, up: dict, path: Path, *, expected: tuple | None = None) -> None:
         headers = {**up.get("headers", {}), "Content-Length": str(up["size"])}
         if up.get("auth"):
             headers["Authorization"] = f"Bearer {self.token}"
+        if expected is not None and _stamp(path.lstat()) != expected:
+            raise ValueError("bundle file changed before upload")
         with path.open("rb") as f:
+            if expected is not None and _stamp(os.fstat(f.fileno())) != expected:
+                raise ValueError("bundle file changed on open")
             req = urllib.request.Request(up["url"], data=f, method=up.get("method", "PUT"),
                                          headers=headers)
             urllib.request.urlopen(req, timeout=max(self.timeout, 3600)).read()
 
-    def register_final(self, task: str, bundle: str | Path) -> dict:
+    def register_final(self, task: str, bundle: str | Path, *,
+                       uploads: UploadSession | None = None) -> dict:
         """Register a model as a final-evaluation candidate: uploaded and kept,
         never run on validation, no evaluation budget spent. Returns
         {submission_id, status: "registered"}."""
-        return self.submit_async(task, bundle, final_candidate=True)
+        if uploads is None:
+            return self.submit_async(task, bundle, final_candidate=True)
+        return self.submit_async(task, bundle, final_candidate=True, uploads=uploads)
 
     # Operator token (bmbo_…) only, for automated runs. Like every call here, these
     # return the hub's JSON, {"error": ...} included.

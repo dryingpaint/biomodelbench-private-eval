@@ -2923,6 +2923,249 @@ def test_making_room_for_a_job_spares_its_cache_hits(cfg, monkeypatch):
     assert hit.read_bytes() == b"abc" and w._pending_files == {"b" * 64: 2}
 
 
+def _offline_worker(cfg):
+    """Real admission, queue and cache. No hub, model or remote volume calls."""
+    from unittest.mock import Mock
+
+    from bmb_eval.config import ModalSettings
+
+    cfg.backend, cfg.modal = "modal", ModalSettings(max_jobs=1)
+    cfg.min_free_gb = 0
+    w = Worker(cfg, api=Mock())
+
+    def staged(task, bundle, **kwargs):
+        w.runner.sandbox.on_staged(bundle)
+        return {"status": "ok"}
+
+    w.api.download.side_effect = AssertionError("unexpected download")
+    w.runner.sandbox.volume = Mock()
+    w.runner.evaluate = Mock(side_effect=staged)
+    return w
+
+
+@pytest.fixture
+def reservation_worker(cfg, monkeypatch):
+    from types import SimpleNamespace
+
+    w = _offline_worker(cfg)
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(free=100 - w.cache.total_bytes()))
+    return w
+
+
+def _reservation_job(sid, size=70):
+    import hashlib
+
+    sha = hashlib.sha256(b"a" * size).hexdigest()
+    files = [{"path": "predict.py", "sha256": sha, "size": size}]
+    return dict(task=TASK, submission_id=sid, submitter="agent", manifest={"files": files},
+                downloads={sha: {}})
+
+
+def _list_job_blobs(w, job, *, present=None):
+    from types import SimpleNamespace
+
+    w.runner.sandbox.volume.return_value.listdir.return_value = [
+        SimpleNamespace(path=f["sha256"], size=f["size"]) for f in job["manifest"]["files"]
+        if present is None or f["path"] in present]
+    if present is None:
+        w._learn_blobs()  # startup inventory
+    else:
+        w.runner.sandbox.learn_blobs(set(job["downloads"]))  # refresh, including removals
+
+
+@pytest.mark.parametrize("outcome", ["hand_back", "bad_hash", "broken_queue", "no_files", "late_modal_hit"])
+def test_reservation_released_when_no_local_file_arrives(reservation_worker, outcome):
+    """A queue failure, failed fetch or late inventory hit leaves no cache entry."""
+    w = reservation_worker
+    job = _reservation_job("first")
+    assert w._take(job) and w._free_bytes() == 30
+    if outcome == "hand_back":
+        w.api.download.side_effect = HubError("offline")
+    elif outcome == "bad_hash":
+        w.api.download.side_effect = lambda info, cache, s, n: cache.put(s, n, io.BytesIO(b"b" * n).read)
+    elif outcome in ("broken_queue", "no_files"):
+        (w.queue_dir / "first.json").write_text("{" if outcome == "broken_queue" else "{}")
+    else:
+        # The startup listing completes between admission and the job's download.
+        _list_job_blobs(w, job)
+
+    w._run("first", TASK, "agent", job["downloads"])
+    w._evict()
+    if outcome == "hand_back":
+        assert not w.store.has("first")
+    elif outcome == "bad_hash":
+        assert dict(w.store.released_unposted())["first"]["error"]["code"] == "bundle_invalid"
+    elif outcome in ("broken_queue", "no_files"):
+        w.api.download.assert_not_called()
+        w.runner.evaluate.assert_not_called()
+        assert not w.store.unfinished()
+    else:
+        w.api.download.assert_not_called()
+        assert dict(w.store.released_unposted())["first"]["status"] == "ok"
+    assert not list(w.queue_dir.glob("*.json")) and not list(w.cache.root.iterdir())
+    assert w._free_bytes() == 100
+    assert w._take(_reservation_job("unrelated", 50))
+
+
+def test_reservation_released_when_a_restart_loses_download_links(reservation_worker):
+    """Queue entries survive a worker exit; signed links and in-memory reservations don't."""
+    before = reservation_worker
+    assert before._take(_reservation_job("restart"))
+    before.store.db.close()
+    w = _offline_worker(before.cfg)
+    spare = w.cache.path("c" * 64)
+    spare.write_bytes(b"c" * 50)  # don't evict this to make room for an impossible transfer
+    assert w.store.requeue_running() == 1
+    assert w.store.next_queued() == ("restart", TASK, "agent")
+    w._run("restart", TASK, "agent", {})
+    w.api.download.assert_not_called()
+    w.runner.evaluate.assert_not_called()
+    assert not w.store.has("restart") and spare.exists() and w._free_bytes() == 50
+
+
+def test_reservation_held_until_last_job_gives_up_shared_blob(reservation_worker):
+    """Fail the first fetch while the second job is admitting the same SHA."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    w = reservation_worker
+    w.parallel = 2
+    first, second = _reservation_job("first"), _reservation_job("second")
+    assert w._take(first) and w._free_bytes() == 30
+    fetching, fail, retiring = threading.Event(), threading.Event(), threading.Event()
+    room, lock, caller = w._room_on_disk, w._evict_lock, threading.current_thread()
+
+    def download(*args):
+        fetching.set()
+        assert fail.wait(5)
+        raise HubError("offline")
+
+    class ObservedLock:
+        def __enter__(self):
+            if threading.current_thread() is not caller:
+                retiring.set()
+            return lock.__enter__()
+
+        def __exit__(self, *args):
+            return lock.__exit__(*args)
+
+    def during_admission(*args, **kwargs):
+        fits = room(*args, **kwargs)
+        fail.set()  # second saw the pending SHA but has not published its queue entry
+        assert retiring.wait(5)
+        return fits
+
+    w.api.download.side_effect = download
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(w._run, "first", TASK, "agent", first["downloads"])
+        result.add_done_callback(lambda _: retiring.set())  # also cover unlocked retirement
+        try:
+            assert fetching.wait(5)
+            w._evict_lock, w._room_on_disk = ObservedLock(), during_admission
+            assert w._take(second)
+        finally:
+            fail.set()
+            w._evict_lock, w._room_on_disk = lock, room
+        result.result(timeout=5)
+    assert not w.store.has("first")
+    w._evict()
+    assert w._free_bytes() == 30  # the second job has not even started its fetch
+    assert w._take(_reservation_job("unrelated", 50)) is None
+    w._run("second", TASK, "agent", second["downloads"])
+    w._evict()
+    assert w._free_bytes() == 100
+    assert w._take(_reservation_job("unrelated", 50))
+
+
+@pytest.mark.parametrize("size,remote", [(70, False), (101, False), (101, True)])
+def test_reservation_defers_a_conflicting_size_until_the_holder_leaves(reservation_worker, size, remote):
+    w = reservation_worker
+    first, second = _reservation_job("first", size), _reservation_job("second", size)
+    first["manifest"]["files"][0]["size"] = 1  # same hash, different advertised length
+    assert w._take(first) and w._free_bytes() == 99
+    if remote:
+        _list_job_blobs(w, second)
+    assert w._take(second) is None and not w.store.has("second")
+    assert not w._room_for_poll() and w._free_bytes() == 99
+    w.api.download.side_effect = HubError("offline")
+    w._run("first", TASK, "agent", first["downloads"])
+    assert w._free_bytes() == 100
+    if size > 100 and not remote:
+        assert not w._room_for_poll() and w._take(second) is None
+        assert not w.store.has("second")
+    else:
+        assert w._room_for_poll() and w._take(second)
+        assert w._free_bytes() == (100 if remote else 100 - size)
+
+
+@pytest.mark.parametrize("alias_size", [1, 70])
+def test_reservation_checks_repeated_hash_sizes_within_a_manifest(reservation_worker, alias_size):
+    w = reservation_worker
+    job = _reservation_job("same", 70)
+    files = job["manifest"]["files"]
+    files.append(dict(files[0], path="alias", size=alias_size))
+    if alias_size == 70:
+        assert w._take(job) and w._free_bytes() == 30  # two paths, one download
+    else:
+        assert w._take(job) is None and w._free_bytes() == 100
+        assert dict(w.store.released_unposted())["same"]["error"]["code"] == "bundle_invalid"
+        assert not list(w.queue_dir.iterdir())
+    w.api.download.assert_not_called()
+
+
+def test_reservation_rechecked_if_modal_loses_a_blob_after_admission(reservation_worker):
+    w = reservation_worker
+    w._download_failures = 3
+    job = _reservation_job("gone", 101)
+    _list_job_blobs(w, job)
+    assert w._take(job) and w._free_bytes() == 100
+    _list_job_blobs(w, job, present=set())
+    w._run("gone", TASK, "agent", job["downloads"])
+    w.api.download.assert_not_called()  # the newly missing file does not fit
+    assert w._download_failures == 3  # a local disk deferral is not a failed transfer
+    w.runner.evaluate.assert_not_called()
+    assert not w.store.has("gone") and w._free_bytes() == 100
+    assert w._take(job) is None  # not re-admitted until there's real space or a remote copy
+
+
+def test_reservation_used_once_when_modal_inventory_swaps(reservation_worker):
+    """Only one file is missing at each check, though both would not fit together."""
+    w = reservation_worker
+    job, other = _reservation_job("swap", 70), _reservation_job("other", 80)
+    job["manifest"]["files"].append(dict(other["manifest"]["files"][0], path="weights"))
+    job["downloads"].update(other["downloads"])
+    _list_job_blobs(w, job, present={"weights"})
+    assert w._take(job) and w._free_bytes() == 30
+    _list_job_blobs(w, job, present={"predict.py"})
+    w.api.download.side_effect = lambda info, cache, s, n: cache.put(s, n, io.BytesIO(b"a" * n).read)
+    w._run("swap", TASK, "agent", job["downloads"])
+    w.api.download.assert_called_once()
+    assert w.cache.has(next(iter(other["downloads"])), 80)
+    assert dict(w.store.released_unposted())["swap"]["status"] == "ok"
+
+
+@pytest.mark.parametrize("retain", [False, True])
+def test_deferred_job_can_be_claimed_after_modal_listing(reservation_worker, retain):
+    """A disk deferral must not block the poll that would discover the job now fits."""
+    w = reservation_worker
+    w.cfg.retain_bundles = retain
+    job = _reservation_job("deferred", 101)
+    assert w._take(job) is None and not w.store.has("deferred")
+    w.accepting = lambda: True
+    w.api.hello.return_value = {}
+    w.api.next.return_value = job
+    w._start = lambda taken: None
+    w.step()
+    w.api.next.assert_not_called()  # no hot loop while it still doesn't fit
+    _list_job_blobs(w, job)
+    w.step()
+    if retain:  # a remote copy cannot replace the required local file
+        w.api.next.assert_not_called()
+        assert not w.store.has("deferred")
+    else:
+        w.api.next.assert_called_once()
+        assert w.store.has("deferred") and w._free_bytes() == 100
+
+
 def test_node_below_min_free_asks_for_no_work(connected, monkeypatch):
     import collections
     cfg, store, url, agent = connected

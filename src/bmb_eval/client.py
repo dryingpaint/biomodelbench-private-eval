@@ -12,6 +12,7 @@ then commits.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -25,6 +26,35 @@ from threading import BoundedSemaphore, Lock
 from urllib.parse import urlsplit
 
 from .blobs import manifest_for
+
+_FINISH_REUSE = "/v1/operator/finish-reuse"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def _finish_reply(req: urllib.request.Request, timeout: float) -> dict:
+    """Never forward operator auth or mistake an HTTP error for a successful copy."""
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate Hub reply key")
+        return obj
+
+    try:
+        response = urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        response = exc
+    with response:
+        if response.status == 200:
+            return json.loads(response.read(), object_pairs_hook=unique)
+        if response.status == 404:
+            legacy = {"error": {"code": "not_found", "message": "No such endpoint."}}
+            if json.loads(response.read(), object_pairs_hook=unique) == legacy:
+                return {"copied": 0}  # pre-reuse Hub; use the ordinary upload plan
+        raise RuntimeError("Hub refused finish reuse")
 
 
 def _stamp(s: os.stat_result) -> tuple:
@@ -160,6 +190,8 @@ class Client:
         for attempt in range(attempts):
             req = urllib.request.Request(self.url + path, data=data, method=method, headers={
                 "Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
+            if path == _FINISH_REUSE:
+                return _finish_reply(req, self.timeout)
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as r:
                     return json.loads(r.read())
@@ -279,8 +311,31 @@ class Client:
             return self.submit_async(task, bundle, final_candidate=True)
         return self.submit_async(task, bundle, final_candidate=True, uploads=uploads)
 
-    # Operator token (bmbo_…) only, for automated runs. Like every call here, these
-    # return the hub's JSON, {"error": ...} included.
+    def seed_finish(self, source_id: str, source_token: str, target_token: str, route: str,
+                    bundle: Path, *, uploads: UploadSession) -> int:
+        """Operator only: seed large files before the target's normal upload and commit.
+        Never replay a lost reply or expose the Hub's response in a runner error."""
+        bundle = bundle.absolute()
+        manifest, snapshot = uploads._prepare(bundle)
+        if not any(f["size"] >= 1 << 20 for f in manifest["files"]):
+            return 0
+        body = {"source_id": source_id,
+                "source_key": hashlib.sha256(source_token.encode()).hexdigest(),
+                "target_key": hashlib.sha256(target_token.encode()).hexdigest(),
+                "route": route, "manifest": manifest}
+        op = Client(self.url, self.token, timeout=max(120, self.timeout))
+        try:
+            result = op._req("POST", _FINISH_REUSE, body, attempts=1)
+        except Exception:
+            result = None  # Raise outside this handler; never chain a sensitive transport error.
+        _check_bundle(bundle, snapshot)
+        if (not isinstance(result, dict) or set(result) != {"copied"}
+                or type(result["copied"]) is not int or not 0 <= result["copied"] <= 128):
+            raise RuntimeError("Hub finish reuse failed")
+        return result["copied"]
+
+    # Operator token (bmbo_…) only, for automated runs. These return the hub's
+    # JSON, {"error": ...} included.
 
     def agent_token(self, name: str, evaluations: int, rotate: bool = False,
                     kind: str = "agent") -> dict:

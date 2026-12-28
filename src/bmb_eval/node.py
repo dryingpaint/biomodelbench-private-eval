@@ -36,6 +36,7 @@ from .store import Store
 POLL_S = 5
 HELLO_S = 60
 DEFERRED_POLL_S = 60   # recheck the hub even if the last job still wouldn't fit
+TRANSFER_RECHECK_S = 60  # shared wait for in-progress writes to settle under disk pressure
 LIVE_S = 5             # between writes of live.json
 FIRST_CHECK = "waiting for Modal to answer the first check of the task data"
 HUB_ALERT_AFTER = 60   # consecutive failed hub calls (~5 minutes) before alerting
@@ -284,6 +285,10 @@ class Worker:
         # job needing the same file waits for it rather than fetching it again.
         self._fetching: dict[str, threading.Event] = {}
         self._fetch_lock = threading.Lock()
+        # Only writers already past the slot and disk gates can have .incoming bytes.
+        self._writing: set[str] = set()
+        self._writer_done = threading.Condition(self._fetch_lock)
+        self._writer_wait_until: float | None = None
         self._download_slots = threading.Semaphore(MAX_DOWNLOADS)
         self._download_failures = 0       # in a row, across jobs
         # Assembled bundle folder -> the held jobs it is for; the jobs whose bundle Modal has
@@ -1095,19 +1100,29 @@ class Worker:
             return sum(f.result() for f in futures)
 
     def _check_transfer_room(self, sha: str, size: int) -> None:
-        """A reservation isn't allocated disk. Only the actual writer checks, even
-        when it took over after a sibling failed. The hash is already in the total."""
-        with self._fetch_lock:
+        """Admit a writer, including a waiter taking over after a failed transfer."""
+        floor = self.cfg.min_free_gb << 30
+
+        def fits() -> bool:
             if self._pending_files.get(sha) != size:
                 raise _ReservationLost
-            pending = self._pending_bytes
-        floor = self.cfg.min_free_gb << 30
-        # No full cache scan on this path, even if every queued transfer is
-        # refused: writers already retire their verified bytes under the lock.
-        if shutil.disk_usage(self.cfg.blob_dir).free - pending < floor:
-            with self._fetch_lock:
-                if shutil.disk_usage(self.cfg.blob_dir).free - self._pending_bytes < floor:
+            if shutil.disk_usage(self.cfg.blob_dir).free - self._pending_bytes >= floor:
+                return True
+            if not self._writing:
+                raise _ReservationLost
+            return False
+
+        # Free disk already excludes .incoming bytes still counted in the reservation.
+        # Wait only for actual writers (not other waiters), releasing _fetch_lock.
+        # Share one deadline: a stalled writer mustn't cost a full timeout per file.
+        with self._writer_done:
+            if not fits():
+                if self._writer_wait_until is None:
+                    self._writer_wait_until = time.monotonic() + TRANSFER_RECHECK_S
+                remaining = self._writer_wait_until - time.monotonic()
+                if remaining <= 0 or not self._writer_done.wait_for(fits, timeout=remaining):
                     raise _ReservationLost
+            self._writing.add(sha)
 
     def _fetch_one(self, f: dict, downloads: dict) -> int:
         fetched = 0
@@ -1140,8 +1155,13 @@ class Worker:
                             self._pending_bytes -= self._pending_files.pop(sha)
                 fetched += size
             finally:
-                with self._fetch_lock:
+                with self._writer_done:
                     del self._fetching[sha]
+                    if sha in self._writing:
+                        self._writing.remove(sha)
+                        if not self._writing:
+                            self._writer_wait_until = None
+                        self._writer_done.notify_all()
                 mine.set()
         return fetched
 

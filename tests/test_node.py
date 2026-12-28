@@ -3168,6 +3168,121 @@ def test_reservation_retires_verified_files_without_rescanning(reservation_worke
     assert w._pending_by_job["writer"] == set(links)
 
 
+@pytest.mark.parametrize("external", [0, 1])
+def test_reservation_rechecks_incoming_bytes_before_handback(
+        reservation_worker, monkeypatch, external):
+    """A 60+40 bundle must fit on 100 free bytes even with no reusable cache."""
+    from types import SimpleNamespace
+
+    w = reservation_worker
+    w.cfg.cache_gb = 0
+    w.cfg.min_free_gb = 1
+    floor = 1 << 30
+    job, extra = _reservation_job("tight", 60), _reservation_job("other", 40)
+    job["manifest"]["files"].append(dict(extra["manifest"]["files"][0], path="weights"))
+    job["downloads"].update(extra["downloads"])
+    incoming, release, waited = threading.Event(), threading.Event(), threading.Event()
+    replace, fetch, wait = os.replace, w._fetch_one, w._writer_done.wait
+
+    def usage(path):
+        used = sum(p.stat().st_size for p in w.cache.root.iterdir())
+        return SimpleNamespace(free=floor + 100 - used - (external if incoming.is_set() else 0))
+
+    def pause_before_publish(src, dst):
+        if Path(src).name.startswith(".incoming-") and Path(src).stat().st_size == 60:
+            incoming.set()
+            assert release.wait(5)
+        return replace(src, dst)
+
+    def ordered(f, links):
+        if f["size"] == 40:
+            assert incoming.wait(5)
+        return fetch(f, links)
+
+    def let_writer_finish(timeout):
+        assert usage(None).free == floor + 40 - external and w._pending_bytes == 100
+        waited.set()
+        release.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(shutil, "disk_usage", usage)
+    monkeypatch.setattr(os, "replace", pause_before_publish)
+    monkeypatch.setattr(w, "_fetch_one", ordered)
+    monkeypatch.setattr(w._writer_done, "wait", let_writer_finish)
+    w.api.download.side_effect = lambda _, cache, s, n: cache.put(s, n, io.BytesIO(b"a" * n).read)
+    need = w._take(job)
+    assert need
+    try:
+        w._start([(job, need)])
+        w.wait_jobs(timeout=5)  # reaps and trims the cache to zero
+    finally:
+        release.set()
+    assert waited.is_set() and not w._jobs and not w._writing and not w._fetching
+    assert not w._pending_files and not w._pending_by_job and w._pending_bytes == 0
+    assert not list(w.cache.root.iterdir()) and w._download_failures == 0
+    if external:
+        w.api.download.assert_called_once()  # one byte short still blocks the second transfer
+        w.runner.evaluate.assert_not_called()
+        assert not w.store.has("tight")
+    else:
+        assert w.api.download.call_count == 2
+        w.runner.evaluate.assert_called_once()
+        assert dict(w.store.released_unposted())["tight"]["status"] == "ok"
+
+
+def test_reservation_stalled_writer_has_one_wait_budget(reservation_worker, monkeypatch):
+    """Waiting transfers don't wait on one another or each start a fresh timeout."""
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    w = reservation_worker
+    first = _reservation_job("first", 60)
+    many = _reservation_job("many", 1)
+    for i in range(99):
+        sha = f"{i:064x}"
+        many["manifest"]["files"].append({"path": f"extra{i}", "sha256": sha, "size": 1})
+        many["downloads"][sha] = {}
+    started, release = threading.Event(), threading.Event()
+    checks, waits = [], []
+    wait = w._writer_done.wait
+
+    def usage(path):
+        checks.append(1)
+        return SimpleNamespace(free=100 if started.is_set() else 160)
+
+    def stall(info, cache, sha, size):
+        started.set()
+        assert release.wait(5)
+        cache.put(sha, size, io.BytesIO(b"a" * size).read)
+
+    def timed_wait(timeout):
+        waits.append(timeout)
+        return wait(timeout)
+
+    monkeypatch.setattr("bmb_eval.node.TRANSFER_RECHECK_S", 0.05)
+    monkeypatch.setattr(shutil, "disk_usage", usage)
+    monkeypatch.setattr(w._writer_done, "wait", timed_wait)
+    w._download_slots = threading.Semaphore(3)  # one writer and at most two waiters
+    w.api.download.side_effect = stall
+    assert w._take(first) and w._take(many)
+    with ThreadPoolExecutor(2) as pool:
+        a = pool.submit(w._run, "first", TASK, "agent", first["downloads"])
+        try:
+            assert started.wait(5)
+            b = pool.submit(w._run, "many", TASK, "agent", many["downloads"])
+            b.result(timeout=3)
+            assert 1 <= len(waits) <= 2 and len(checks) < 4 * len(many["downloads"])
+            assert not w.store.has("many") and w._pending_bytes == 60
+            w.api.download.assert_called_once()
+        finally:
+            release.set()
+        a.result(timeout=5)
+    assert w._writer_wait_until is None and not w._writing and not w._fetching
+    assert not w._pending_by_job and w._pending_bytes == 0
+    assert w._download_failures == 0
+    w.runner.evaluate.assert_called_once()
+
+
 def test_reservation_rechecked_when_waiter_becomes_writer(reservation_worker, monkeypatch):
     """After a failed shared download the waiter must not retry into a now-full disk."""
     from concurrent.futures import ThreadPoolExecutor

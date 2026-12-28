@@ -21,12 +21,13 @@ def place(monkeypatch, *observations, failed=QUOTA, dedicated=False):
         zone = url.split("/zones/")[1].split("/")[0]
         if method == "POST":
             posts.append(zone)
-            return {first: QUOTA, second: failed}.get(zone, {"status": "DONE"})
+            return {first: QUOTA, second: failed}.get(
+                zone, {"status": "DONE", "operationType": "insert", "targetId": "939"})
         if method == "DELETE":
             deletes.append(zone)
-            return {"status": "DONE"}
+            return {"status": "DONE", "operationType": "delete", "targetId": "937"}
         assert method == "GET"
-        state = next(states) if zone == second and second in posts else MISSING
+        state = next(states, observations[-1]) if zone == second and second in posts and not deletes else MISSING
         if isinstance(state, Exception):
             raise state
         return state
@@ -133,7 +134,7 @@ def test_rotation_across_actual_launcher_cycles(monkeypatch):
         if method == "GET":
             return state if zone == vm.PLACES[1][0] else MISSING
         assert method == "POST" and zone == vm.PLACES[2][0]
-        return {"status": "DONE"}
+        return {"status": "DONE", "operationType": "insert", "targetId": "939"}
 
     monkeypatch.setattr(vm, "_call", cloud)
     pending = vm.launch(e.NODE, e.POINTERS, e.ACTIVE, start_at=result["place"] + 1)

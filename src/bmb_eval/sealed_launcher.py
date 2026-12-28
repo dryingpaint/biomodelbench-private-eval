@@ -67,7 +67,12 @@ def _call(method: str, url: str, body: dict | None = None) -> dict:
         with urllib.request.urlopen(req, timeout=60) as r:
             return json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
-        return {"error": json.loads(e.read() or b"{}").get("error", {"code": e.code})}
+        body = json.loads(e.read() or b"{}")
+        if method == "GET" and url.endswith("/instances/" + instance_name(enable_shared.NODE)):
+            if (e.code != 404 or not isinstance(body, dict) or set(body) != {"error"}
+                    or not isinstance(body["error"], dict)):
+                return {"error": {"code": "unconfirmed"}}
+        return {"error": body.get("error", {"code": e.code})}
 
 
 def _wait(op: dict, timeout: float = 300) -> dict:
@@ -146,11 +151,67 @@ def instance_body(name: str, zone: str, model: str, project: str, conf: dict, po
     }
 
 
+def _enable_id(ident) -> bool:
+    return (isinstance(ident, str) and 1 <= len(ident) <= 20 and ident.isascii()
+            and ident.isdecimal() and ident[0] != "0" and int(ident) < (1 << 64))
+
+
+def _target(target) -> dict:
+    if (isinstance(target, dict) and set(target) == {"id", "zone"} and _enable_id(target["id"])
+            and target["zone"] in [zone for zone, _ in PLACES]):
+        return {"enable_target": target}
+    return {}
+
+
+def _enable_operation(initial, op, kind, url):
+    """Reject conflicting identity fields even if the final operation says DONE."""
+    if (not isinstance(initial, dict) or not isinstance(op, dict)
+            or op.get("status") != "DONE" or op.get("operationType") != kind
+            or ("targetId" in op and not _enable_id(op["targetId"]))):
+        return False
+    if any(initial[key] != op.get(key) for key in ("id", "name", "operationType", "targetId")
+           if key in initial):
+        return False
+    links = (url, url.replace("https://compute.googleapis.com/", "https://www.googleapis.com/"))
+    zones = tuple(link.split("/instances/")[0] for link in links)
+    return all(("targetLink" not in part or part["targetLink"] in links)
+               and ("zone" not in part or part["zone"] in zones) for part in (initial, op))
+
+
+def _enable_wait(initial, zone):
+    """Only follow the initial operation in the requested zone."""
+    deadline = time.time() + 300
+    op = initial
+    prefix = f"{API}/projects/{enable_shared.PROJECT}/zones/{zone}/operations/"
+    alternate = prefix.replace("https://compute.googleapis.com/", "https://www.googleapis.com/")
+    link = initial.get("selfLink")
+    identity = {}
+    while isinstance(op, dict):
+        for key in ("selfLink", "id", "name", "operationType", "targetId", "targetLink", "zone"):
+            if key in op and identity.setdefault(key, op[key]) != op[key]:
+                return None
+        if "zone" in op and op["zone"] not in (prefix.removesuffix("/operations/"),
+                                               alternate.removesuffix("/operations/")):
+            return None
+        if op.get("status") == "DONE":
+            return op
+        if (op.get("status") not in ("PENDING", "RUNNING") or time.time() >= deadline
+                or any(k in op for k in ("error", "httpErrorStatusCode", "httpErrorMessage"))
+                or not isinstance(link, str) or not link.startswith((prefix, alternate))):
+            return None
+        name = link[len(prefix):] if link.startswith(prefix) else link[len(alternate):]
+        if not name.isascii() or not name.replace("-", "").replace("_", "").isalnum():
+            return None
+        time.sleep(5)
+        op = _call("GET", link)
+    return None
+
+
 def _enable_probe(url: str, *, rejected: dict | None = None) -> dict | None:
     """Verify a shared Enable instance, or its absence, without blocking other launches."""
     try:
         instance = _call("GET", url)
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError):
         return None
     if not isinstance(instance, dict):
         return None
@@ -164,7 +225,7 @@ def _enable_probe(url: str, *, rejected: dict | None = None) -> dict | None:
     ident = instance.get("id")
     if (not isinstance(labels, dict) or labels.get("bmb-role") != "sealed-node"
             or labels.get("bmb-pilot-node") != enable_shared.NODE
-            or not isinstance(ident, str) or not ident.isascii() or not ident.isdecimal()):
+            or not _enable_id(ident)):
         return None
     if rejected is not None:
         if rejected.get("targetId") != ident or instance.get("status") not in ("TERMINATED", "STOPPED"):
@@ -174,8 +235,28 @@ def _enable_probe(url: str, *, rejected: dict | None = None) -> dict | None:
     return instance
 
 
+def _enable_delete(url, zone, target) -> bool:
+    """Recheck the recorded incarnation, then require both deletion and absence."""
+    if not _target(target) or target["zone"] != zone:
+        return False
+    inst = _enable_probe(url, rejected={"targetId": target["id"]})
+    if not inst or inst.get("id") != target["id"]:
+        return False
+    try:
+        initial = _call("DELETE", url)
+        done = _enable_wait(initial, zone)
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return False
+    if (not _enable_operation(initial, done, "delete", url) or done.get("targetId") != target["id"]
+            or any(k in part for part in (initial, done)
+                   for k in ("error", "httpErrorStatusCode", "httpErrorMessage"))):
+        return False
+    gone = _enable_probe(url)
+    return bool(gone and "error" in gone)
+
+
 def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
-           start_at: int = 0, network: str | None = None) -> dict:
+           start_at: int = 0, network: str | None = None, *, enable_target: dict | None = None) -> dict:
     """(Re)create a sealed node's VM wherever there's capacity, trying PLACES from
     `start_at`. Returns {zone, model, place} or {error}, or {state: "waiting"} if
     a VM (or a Flex-start request still waiting for capacity) already exists.
@@ -195,37 +276,70 @@ def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
     if network and project and project != _project():
         network = None
     project = project or _project()
+    if node_id == enable_shared.NODE and project == enable_shared.PROJECT and not shared:
+        return {"error": "Shared Enable identity is not approved."}
     name = instance_name(node_id)
     errors = []
+    carry = _target(enable_target) if shared else {}
+    stopped = []
     for zone in dict.fromkeys(z for z, _ in PLACES):
         url = f"{API}/projects/{project}/zones/{zone}/instances/{name}"
         inst = _enable_probe(url) if shared else _call("GET", url)
         if shared and inst is None:
             # Preserve the cursor across cooldowns while a prior insert stops.
             return {"error": "Enable VM has not stopped or its state is unconfirmed.",
-                    "place": (start_at - 1) % len(PLACES)}
+                    "place": (start_at - 1) % len(PLACES), **carry}
         if conf.get("pilot_task") and inst.get("error", {}).get("code") != 404:
             if (inst.get("labels", {}).get("bmb-pilot-node") != node_id or
                     inst.get("status") not in (*LIVE, "TERMINATED", "STOPPED", "SUSPENDED")):
                 return {"error": "Could not confirm pilot VM ownership; nothing was replaced."}
         if inst.get("status") in LIVE:
-            return {"state": "waiting", "zone": zone, "status": inst["status"]}
+            if shared:
+                # Waiting is not a new insert. Preserve the next place even if
+                # a Flex-start reservation needs another cycle before booting.
+                carry["place"] = start_at % len(PLACES)
+            return {"state": "waiting", "zone": zone, "status": inst["status"], **carry}
         if "error" not in inst:                            # a stopped copy: replace it
-            _wait(_call("DELETE", f"{API}/projects/{project}/zones/{zone}/instances/{name}"))
+            if shared:
+                if not carry or enable_target != {"zone": zone, "id": inst["id"]}:
+                    return {"error": "Unrecognized stopped Enable instance; not replacing it.",
+                            "place": (start_at - 1) % len(PLACES), **carry}
+                stopped.append((url, zone))
+            else:
+                _wait(_call("DELETE", url))
+    # Finish scanning for live or ambiguous copies before attempting cleanup.
+    for url, zone in stopped:
+        if not _enable_delete(url, zone, enable_target):
+            return {"error": "Enable deletion unconfirmed; no replacement requested.",
+                    "place": (start_at - 1) % len(PLACES), **carry}
     order = PLACES[start_at % len(PLACES):] + PLACES[:start_at % len(PLACES)]
     last = start_at % len(PLACES)
     for zone, model in order:
         last = PLACES.index((zone, model))
-        op = _call("POST", f"{API}/projects/{project}/zones/{zone}/instances",
-                   instance_body(name, zone, model, project, conf, {**pointers, "BMB_NODE_ID": node_id},
-                                 network))
-        op = _wait(op)
+        endpoint = f"{API}/projects/{project}/zones/{zone}/instances"
+        try:
+            initial = _call("POST", endpoint,
+                            instance_body(name, zone, model, project, conf, {**pointers, "BMB_NODE_ID": node_id},
+                                          network))
+            op = _enable_wait(initial, zone) if shared else _wait(initial)
+        except (OSError, ValueError, AttributeError, KeyError, TypeError):
+            if not shared:
+                raise
+            return {"error": "Enable insert result unconfirmed; check VM before retry.", "place": last}
         if shared and (not isinstance(op, dict) or op.get("status") != "DONE"
                        or ("error" in op and not op["error"])):
             return {"error": "Enable insert result unconfirmed; check VM before retry.", "place": last}
+        instance_url = f"{endpoint}/{name}"
+        identity = {}
+        if shared:
+            if not _enable_operation(initial, op, "insert", instance_url):
+                return {"error": "Enable insert identity conflict; check VM before retry.", "place": last}
+            identity = _target({"id": op.get("targetId"), "zone": zone})
         err = op.get("error")
         if not err:
-            return {"zone": zone, "model": model, "name": name, "place": PLACES.index((zone, model))}
+            if shared and (not identity or "httpErrorStatusCode" in op or "httpErrorMessage" in op):
+                return {"error": "Enable insert identity unconfirmed; check VM before retry.", "place": last}
+            return {"zone": zone, "model": model, "name": name, "place": last, **identity}
         # Some rejected inserts briefly leave a STOPPING VM. Keep the original
         # error and cursor instead of restarting every retry in the same region.
         if shared:
@@ -241,14 +355,15 @@ def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
         errors.append(f"{zone}/{model}: {msg}")
         # A failed create can leave a stopped instance that still holds GPU quota:
         # remove it before trying the next place.
-        instance_url = f"{API}/projects/{project}/zones/{zone}/instances/{name}"
         if conf.get("pilot_task"):
             if shared:
                 existing = _enable_probe(instance_url, rejected=op)
                 if existing is None:
-                    return {"error": errors + ["Enable cleanup unconfirmed."], "place": last}
-            else:
-                existing = _call("GET", instance_url)
+                    return {"error": errors + ["Enable cleanup unconfirmed."], "place": last, **identity}
+                if "error" not in existing and not _enable_delete(instance_url, zone, identity.get("enable_target")):
+                    return {"error": errors + ["Enable deletion unconfirmed."], "place": last, **identity}
+                continue
+            existing = _call("GET", instance_url)
             if existing.get("error", {}).get("code") != 404:
                 if (existing.get("labels", {}).get("bmb-pilot-node") != node_id
                         or existing.get("status") not in ("TERMINATED","STOPPED","SUSPENDED")):
@@ -267,12 +382,20 @@ def remove_stopped(store, now: float | None = None, project: str | None = None) 
     keeps its 300 GB boot disk, which counts against the region's SSD quota, so a few
     of them block every other sealed node from starting. The disk holds only cached
     model files; the node's state is in the provider's bucket."""
-    now = now or time.time()
+    wall_clock = now is None
+    now = time.time() if now is None else now
     n = 0
     for (nid,) in store.q("SELECT id FROM nodes WHERE confidential IS NOT NULL AND "
                           "(last_seen IS NULL OR last_seen < ?)", (now - OFFLINE_S,)):
         rec = store.setting(f"sealed_launch:{nid}") or {}
+        # A rejected insert may only have the nested operation target. Its
+        # cleanup cannot depend on whether a new launch is otherwise eligible.
+        if (nid == enable_shared.NODE and "zone" not in rec and rec.get("error")
+                and _target(rec.get("enable_target"))):
+            rec = {**rec, "zone": rec["enable_target"]["zone"]}
         if not rec.get("zone") or rec.get("removed") or now - rec.get("at", 0) < COOLDOWN_S:
+            continue
+        if nid == enable_shared.NODE and rec.get("cleanup_retry_after", 0) > now:
             continue
         isolated = store.setting("sealed_isolation:"+nid)
         if nid == enable_shared.NODE and isolated != enable_shared.ISOLATION:
@@ -281,12 +404,30 @@ def remove_stopped(store, now: float | None = None, project: str | None = None) 
             target = rec.get("pilot_project")
             shared = (target == enable_shared.PROJECT and nid == enable_shared.NODE
                       and isolated == enable_shared.ISOLATION and rec.get("shared_enable_v6") is True
-                      and rec["zone"] in {z for z, _ in PLACES})
+                      and rec["zone"] in [z for z, _ in PLACES])
             if not target or (target == _project() and not shared):
                 continue
         else:
             target = project or _project()
         url = f"{API}/projects/{target}/zones/{rec['zone']}/instances/{instance_name(nid)}"
+        if nid == enable_shared.NODE and (rec.get("shared_enable_v6") or target == enable_shared.PROJECT
+                                          or "enable_target" in rec):
+            if not shared or _project() != enable_shared.PROJECT:
+                continue
+            inst = _enable_probe(url)
+            if inst is not None and inst.get("status") in LIVE:
+                continue
+            if inst is None or "error" not in inst:
+                if (inst is None or rec.get("enable_target") != {"zone": rec["zone"], "id": inst["id"]}
+                        or not _enable_delete(url, rec["zone"], rec.get("enable_target"))):
+                    # The operation itself can take RETRY_S. Back off from completion,
+                    # leaving the original launch clock untouched for refusal checks.
+                    finished = time.time() if wall_clock else now
+                    store.set_setting(f"sealed_launch:{nid}", {**rec, "cleanup_retry_after": finished + RETRY_S})
+                    continue
+                n += 1
+            store.set_setting(f"sealed_launch:{nid}", {**rec, "removed": now})
+            continue
         inst = _call("GET", url)
         status = inst.get("status")
         if status in LIVE or (not status and inst.get("error", {}).get("code") != 404):
@@ -371,6 +512,8 @@ def due(store, now: float | None = None, digest: str | None = None) -> list[tupl
         queued = store.q("SELECT COUNT(*) FROM submissions s JOIN node_tasks t ON t.task = s.task "
                          "WHERE t.node_id=? AND s.status='queued'", (nid,), one=True)[0]
         rec = store.setting(f"sealed_launch:{nid}") or {}
+        if nid == enable_shared.NODE and rec.get("cleanup_retry_after", 0) > now:
+            continue
         wait = RETRY_S if rec.get("error") else COOLDOWN_S
         isolated = store.setting("sealed_isolation:"+nid)
         if isolated:
@@ -405,9 +548,11 @@ def loop(store, every_s: int = 60) -> threading.Thread:
                     try:
                         selected = approved_image(store, ptr, nid)
                     except ValueError as e:
-                        store.set_setting(f"sealed_launch:{nid}", {"at":time.time(),"error":str(e)})
+                        carry = _target(prev.get("enable_target")) if nid == enable_shared.NODE else {}
+                        store.set_setting(f"sealed_launch:{nid}", {"at":time.time(),"error":str(e), **carry})
                         continue
-                    res = launch(nid, ptr, selected, start_at=start, network=store.setting("sealed_network"))
+                    res = launch(nid, ptr, selected, start_at=start, network=store.setting("sealed_network"),
+                                 enable_target=prev.get("enable_target"))
                     store.set_setting(f"sealed_launch:{nid}", {"at": time.time(), **res,
                                                                **({"shared_enable_v6":True} if selected.get("shared_enable_v6") else {}),
                                                                **({"pilot_project":selected.get("pilot_project")}

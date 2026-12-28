@@ -139,7 +139,7 @@ def test_vm_uses_only_enrolled_metadata_and_identity(store,monkeypatch):
     calls=[]
     def cloud(method,url,body=None):
         calls.append((method,url,body))
-        return {"error":{"code":404}} if method=="GET" else {"status":"DONE"}
+        return {"error":{"code":404}} if method=="GET" else {"status":"DONE","operationType":"insert","targetId":"17"}
     monkeypatch.setattr(vm,"_call",cloud)
     assert "error" not in vm.launch(e.NODE,e.POINTERS,conf)
     posts=[b for m,_,b in calls if m=="POST"]

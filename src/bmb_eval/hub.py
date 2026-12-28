@@ -2183,11 +2183,20 @@ def main(argv=None) -> None:
             raise SystemExit(f"node {args.node_id} has no sealed data")
         pointers = json.loads(row[0])
         selected = approved_image(store, pointers, args.node_id)
-        res = launch(args.node_id, pointers, selected, network=store.setting("sealed_network"))
+        prev = store.setting(f"sealed_launch:{args.node_id}") or {}
+        options = {}
+        if selected.get("shared_enable_v6"):
+            if prev.get("state") == "launching" or prev.get("cleanup_retry_after", 0) > time.time():
+                raise SystemExit("Enable launch or cleanup pending; let the Hub retry.")
+            options = {"start_at": prev.get("place", 0) + int(bool(prev.get("error"))),
+                       "enable_target": prev.get("enable_target")}
+        res = launch(args.node_id, pointers, selected, network=store.setting("sealed_network"), **options)
         store.set_setting(f"sealed_launch:{args.node_id}", {"at": time.time(), **res, "digest": selected["digest"],
                           **({"shared_enable_v6":True} if selected.get("shared_enable_v6") else {}),
                           **({"pilot_project":selected.get("pilot_project")} if selected.get("pilot_task") else {})})
         print(json.dumps(res, indent=2))
+        if selected.get("shared_enable_v6") and res.get("error"):
+            raise SystemExit("Enable did not launch. Check the operation before retrying.")
     elif args.cmd == "confidential-network":
         if args.name:
             if not re.fullmatch(r"[a-z]([-a-z0-9]{0,61}[a-z0-9])?", args.name):

@@ -35,6 +35,7 @@ from .store import Store
 
 POLL_S = 5
 HELLO_S = 60
+DEFERRED_POLL_S = 60   # recheck the hub even if the last job still wouldn't fit
 LIVE_S = 5             # between writes of live.json
 FIRST_CHECK = "waiting for Modal to answer the first check of the task data"
 HUB_ALERT_AFTER = 60   # consecutive failed hub calls (~5 minutes) before alerting
@@ -63,6 +64,10 @@ def _batchable(job: dict) -> bool:
     predict every task as the first, so batching is the model's choice, not ours."""
     files = (job.get("manifest") or {}).get("files") or []
     return any(f.get("path") == BATCH_MARKER for f in files if isinstance(f, dict))
+
+
+class _ReservationLost(Exception):
+    """Local disk pressure before a transfer; hand back without a download failure."""
 
 
 class HubError(Exception):
@@ -268,11 +273,13 @@ class Worker:
         # Model files jobs this node took still have to download (sha -> size): counted as used
         # disk when deciding whether another job fits (_room_on_disk).
         self._pending_files: dict[str, int] = {}
+        self._pending_bytes = 0  # sum of _pending_files, maintained under _fetch_lock
         self._pending_by_job: dict[str, set[str]] = {}  # sid -> reserved hashes, even before fetch
         self._disk_low = False
         # Keep only hashes and sizes. Modal's inventory or our cache may change while
         # we wait for this job to fit, without any change in free disk.
         self._deferred_files: list[dict] = []
+        self._deferred_until = 0.0
         # Model files being downloaded: sha256 -> set once that download ends, so a second
         # job needing the same file waits for it rather than fetching it again.
         self._fetching: dict[str, threading.Event] = {}
@@ -552,6 +559,7 @@ class Worker:
         if not tasks:
             return did
         job = self.api.next(**({} if len(tasks) == len(self.cfg.tasks) else {"tasks": tasks}))
+        self._deferred_files = []  # only a successful poll supersedes the last offer
         if job:
             jobs = [job, *self._claim_siblings(job)]
             self._start([(j, need) for j in jobs if (need := self._take(j)) is not None])
@@ -932,6 +940,7 @@ class Worker:
                     audit.record(self.cfg.state_dir, "job_deferred_disk", run_id=sid, task=task,
                                  need_gb=round(sum(missing.values()) / 2**30, 1))
                 self._deferred_files = [{"sha256": f["sha256"], "size": f["size"]} for f in files]
+                self._deferred_until = time.monotonic() + DEFERRED_POLL_S
                 self._last_hello = 0.0
                 return None
             self._deferred_files = []
@@ -972,6 +981,7 @@ class Worker:
     def _reserve(self, sids: set[str], local: list[dict], missing: dict[str, int]) -> None:
         with self._fetch_lock:
             self._pending_files.update(missing)
+            self._pending_bytes = sum(self._pending_files.values())
             # A second job can depend on space the first one already reserved.
             pending = {f["sha256"] for f in local if self._pending_files.get(f["sha256"]) == f["size"]}
             if pending:
@@ -989,28 +999,31 @@ class Worker:
         if done:
             done.difference_update(*self._pending_by_job.values())
             for sha in done:
-                self._pending_files.pop(sha, None)
+                self._pending_bytes -= self._pending_files.pop(sha, 0)
 
     def _room_for_poll(self) -> bool:
         if not self._deferred_files:
             return self._room_on_disk(report=True)
+        # Another node may have taken the job we handed back. After a bounded wait,
+        # check only the floor; _take checks the actual offer and restarts the wait
+        # if needed. A zero-byte probe alone mustn't clear an existing disk alert.
+        if time.monotonic() >= self._deferred_until:
+            return self._room_on_disk(report=not self._disk_low)
         with self._evict_lock:
             local, missing = self._reservation_plan(self._deferred_files)
-        if missing is None or not self._room_on_disk(sum(missing.values()), report=True,
-                                                      keep={f["sha256"] for f in local}):
-            return False
-        self._deferred_files = []
-        return True
+        return missing is not None and self._room_on_disk(
+            sum(missing.values()), report=True, keep={f["sha256"] for f in local})
 
     def _refresh_pending_locked(self) -> None:
         """Retire completed downloads from the disk reservation under _fetch_lock."""
         self._pending_files = {s: n for s, n in self._pending_files.items() if not self.cache.has(s, n)}
+        self._pending_bytes = sum(self._pending_files.values())
 
     def _free_bytes(self) -> int:
         """Free disk at the cache, less what taken jobs still have to download."""
         with self._fetch_lock:
             self._refresh_pending_locked()
-            pending = sum(self._pending_files.values())
+            pending = self._pending_bytes
         return shutil.disk_usage(self.cfg.blob_dir).free - pending
 
     def _room_on_disk(self, need: int = 0, report: bool = False,
@@ -1081,6 +1094,21 @@ class Worker:
             futures = [ex.submit(self._fetch_one, f, downloads) for f in uniq]
             return sum(f.result() for f in futures)
 
+    def _check_transfer_room(self, sha: str, size: int) -> None:
+        """A reservation isn't allocated disk. Only the actual writer checks, even
+        when it took over after a sibling failed. The hash is already in the total."""
+        with self._fetch_lock:
+            if self._pending_files.get(sha) != size:
+                raise _ReservationLost
+            pending = self._pending_bytes
+        floor = self.cfg.min_free_gb << 30
+        # No full cache scan on this path, even if every queued transfer is
+        # refused: writers already retire their verified bytes under the lock.
+        if shutil.disk_usage(self.cfg.blob_dir).free - pending < floor:
+            with self._fetch_lock:
+                if shutil.disk_usage(self.cfg.blob_dir).free - self._pending_bytes < floor:
+                    raise _ReservationLost
+
     def _fetch_one(self, f: dict, downloads: dict) -> int:
         fetched = 0
         sha, size = f["sha256"], f["size"]
@@ -1103,7 +1131,13 @@ class Worker:
                     # A job resumed after a restart has no links (signed, short-lived).
                     raise HubError(f"no download link for {sha[:12]}")
                 with self._download_slots:
+                    self._check_transfer_room(sha, size)
                     self.api.download(downloads[sha], self.cache, sha, size)
+                    # The verified file now counts against actual free disk. Retire
+                    # its bytes before the next writer, not by rescanning the bundle.
+                    with self._fetch_lock:
+                        if self._pending_files.get(sha) == size:
+                            self._pending_bytes -= self._pending_files.pop(sha)
                 fetched += size
             finally:
                 with self._fetch_lock:
@@ -1148,6 +1182,8 @@ class Worker:
                     return None
                 self._reserve(sids, local, missing)
             return self._fetch(local, downloads)
+        except _ReservationLost:
+            return None
         finally:
             # _fetch joins every writer, including on failure. Release before hand-back.
             with self._evict_lock, self._fetch_lock:

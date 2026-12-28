@@ -13,7 +13,9 @@ from time import monotonic
 from .blobs import SHA_RE
 
 MAX_FILES = 128
-_PREFIX = re.compile(r"blobs/[0-9a-f]{16}/")
+# Even an interrupted copy must never populate a normal agent's upload cache.
+_AGENT_PREFIX = re.compile(r"blobs/[0-9a-f]{16}/")
+_FINISH_PREFIX = re.compile(r"blobs/finish/[0-9a-f]{64}/")
 _SLOTS = BoundedSemaphore(4)  # process-wide; one outstanding RPC per batch
 _BATCH_SECONDS = 90
 _RPC_SECONDS = 15
@@ -83,9 +85,9 @@ def copy_files(bucket, source_prefix: str, target_prefix: str, files: dict[str, 
     Abort on errors, including ambiguous writes. No background work, retries,
     overwrites or cleanup; a later call rechecks any completed objects.
     """
-    if (not all(isinstance(p, str) and _PREFIX.fullmatch(p) for p in (source_prefix, target_prefix))
-            or source_prefix == target_prefix or not isinstance(files, dict)
-            or len(files) > MAX_FILES):
+    if (not isinstance(source_prefix, str) or not _AGENT_PREFIX.fullmatch(source_prefix)
+            or not isinstance(target_prefix, str) or not _FINISH_PREFIX.fullmatch(target_prefix)
+            or not isinstance(files, dict) or len(files) > MAX_FILES):
         raise CopyError("invalid copy request")
     items = list(files.items())
     if any(not isinstance(sha, str) or not SHA_RE.fullmatch(sha)

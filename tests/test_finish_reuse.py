@@ -83,7 +83,8 @@ def _reuse(hub, body, *, token=None, copied=None):
     # Includes credential hashes, budgets, assignments, finals and node configuration.
     def snapshot():
         return [hub.store.q(f"SELECT * FROM {table} ORDER BY rowid") for table in (
-            "agents", "submissions", "manifests", "settings", "nodes", "node_tasks", "families")]
+            "agents", "submissions", "manifests", "nodes", "node_tasks", "families")] + [
+                hub.store.q("SELECT * FROM settings WHERE key NOT LIKE 'finish-scope:%' ORDER BY rowid")]
 
     before, calls = snapshot(), list(hub.blobs.calls)
     code, response = _req(hub.url, PATH, hub.operator if token is None else token, body)
@@ -106,8 +107,9 @@ def test_only_common_large_objects_skip_the_normal_target_upload(hub, family, ki
     else:
         shared[old] = 3 * MIB
     _reuse(hub, body, copied=len(shared))
-    assert hub.blobs.calls == [(SOURCE, TARGET, shared)]
-    assert hub.blobs.held(TARGET) == shared
+    scope = hub.blobs.calls[0][1]
+    assert scope != TARGET and hub.blobs.calls == [(SOURCE, scope, shared)]
+    assert hub.blobs.held(scope) == shared and not hub.blobs.held(TARGET)
     _reuse(hub, body, copied=0)
 
     # Reuse doesn't submit or authorize a commit. The target still has its own receipt,
@@ -123,7 +125,7 @@ def test_only_common_large_objects_skip_the_normal_target_upload(hub, family, ki
     assert _req(hub.url, path, hub.source, {})[0] == 404
     assert _req(hub.url, path, hub.target, {})[0] == 409
     _reuse(hub, body)  # Even an uncommitted target is no longer fresh.
-    hub.blobs.held(TARGET).update({u["sha256"]: u["size"] for u in plan["uploads"]})
+    hub.blobs.held(scope).update({u["sha256"]: u["size"] for u in plan["uploads"]})
     assert _req(hub.url, path, hub.target, {})[0] == 202
     _reuse(hub, body)
     assert hub.store.budget(SOURCE) == hub.store.budget(TARGET) == (1, 0)
@@ -148,7 +150,9 @@ def test_only_the_largest_128_distinct_files_are_staged(hub):
     files = [_file("predict.py", 1), *shards, {**shards[-1], "path": "weights/alias"}]
     body = _register(hub, files=files)
     _reuse(hub, body, copied=128)
-    assert hub.blobs.calls == [(SOURCE, TARGET, {f["sha256"]: f["size"] for f in shards[2:]})]
+    [(source, owner, staged)] = hub.blobs.calls
+    assert source == SOURCE and owner != TARGET
+    assert staged == {f["sha256"]: f["size"] for f in shards[2:]}
     status, plan = _req(hub.url, "/v1/tasks/extra/submissions", hub.target,
                         {"manifest": body["manifest"], "final_candidate": True})
     assert status == 201
@@ -182,7 +186,7 @@ def test_rotation_during_storage_does_not_report_success(hub, monkeypatch):
 
     def rotate_during_seed(source, target, files):
         copied = seed(source, target, files)
-        rotations.append(hub.store.add_agent(target, 1))
+        rotations.append(hub.store.add_agent(TARGET, 1))
         return copied
 
     monkeypatch.setattr(hub.blobs, "seed", rotate_during_seed)

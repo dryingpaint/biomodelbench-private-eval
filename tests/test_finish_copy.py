@@ -8,7 +8,8 @@ import pytest
 
 from bmb_eval import finish_copy as fc
 
-SRC, DST = "blobs/1111111111111111/", "blobs/2222222222222222/"
+SRC = "blobs/0123456789abcdef/"
+DST = "blobs/finish/" + "ab12" * 16 + "/"
 SHA, SIZE = "a" * 64, 5 << 30
 CRC = "AQIDBA=="
 
@@ -56,14 +57,28 @@ def test_sdk_pins_both_generations_on_every_step():
         assert 0 < call.kwargs["timeout"] <= 15 and call.kwargs["retry"] is None
 
 
-@pytest.mark.parametrize("prefix, other, files", [
-    (SRC, SRC, {SHA: SIZE}), (SRC + "../", DST, {SHA: SIZE}), (SRC, "else/", {SHA: SIZE}),
-    (SRC, DST, {SHA: SIZE, SHA + "\n": SIZE}), (SRC, DST, {SHA: True}), (SRC, DST, {SHA: -1}),
-    (SRC, DST, {f"{i:064x}": SIZE for i in range(129)}),
+@pytest.mark.parametrize("source, target", [
+    (SRC, SRC), (SRC, "blobs/2222222222222222/"), (SRC, "task/run/extra:score"),
+    ("task/run:score", DST), (DST, "blobs/finish/" + "c" * 64 + "/"),
+    ("blobs/0123456789ABCDEF/", DST), (SRC + "../", DST), ("blobs/" + "a" * 64 + "/", DST),
+    ("blobs/0123456789abcde/", DST), (SRC, "else/"),
+    (SRC, "blobs/finish/" + "a" * 63 + "/"), (SRC, "blobs/finish/" + "a" * 65 + "/"),
+    (SRC, "blobs/finish/" + "A" * 64 + "/"), (SRC, DST.rstrip("/")),
+    (SRC, DST + "../"), (SRC, DST + "\n"), (None, DST), (SRC, None),
 ])
-def test_reject_batch_before_storage(bucket, prefix, other, files):
+def test_copy_only_from_agent_to_isolated_finish_prefix(bucket, source, target):
+    with pytest.raises(fc.CopyError, match="invalid copy request"):
+        fc.copy_files(bucket, source, target, {SHA: SIZE})
+    assert not bucket.mock_calls
+
+
+@pytest.mark.parametrize("files", [
+    {SHA: SIZE, SHA + "\n": SIZE}, {SHA: True}, {SHA: -1},
+    {f"{i:064x}": SIZE for i in range(129)},
+])
+def test_reject_batch_before_storage(bucket, files):
     with pytest.raises(fc.CopyError):
-        fc.copy_files(bucket, prefix, other, files)
+        fc.copy_files(bucket, SRC, DST, files)
     assert not bucket.mock_calls
 
 

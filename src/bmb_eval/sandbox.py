@@ -271,19 +271,22 @@ class ContainerSandbox:
 
 
 class LocalSandbox:
-    """Unisolated. Tests and dry runs only."""
+    """Unisolated. Tests and dry runs only. `python` runs the stages (default: this one), in `cwd`."""
+
+    def __init__(self, python: str = sys.executable, cwd: Path | None = None):
+        self.python, self.cwd = python, cwd
 
     def run(self, *, name: str, entry: str, mounts: list[Mount], env: dict[str, str],
             limits: Limits, timeout_s: int, stdout_cap: int, stdin: bytes = b"",
             gpus: int = 0) -> Result:
         e = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "TMPDIR")}
+        e["PYTHONPATH"] = str(PKG.parent)
         e.update(env)
         e["PYTHONHASHSEED"] = "0"
-        e["PYTHONPATH"] = str(PKG.parent)
         for m in mounts:
             e[m.env] = str(m.host.resolve())
-        cmd = [sys.executable, "-m", f"bmb_eval.sandbox_entry.{entry}"]
-        return _run(cmd, timeout_s, stdout_cap, stdin, env=e)
+        cmd = [self.python, "-m", f"bmb_eval.sandbox_entry.{entry}"]
+        return _run(cmd, timeout_s, stdout_cap, stdin, env=e, cwd=self.cwd)
 
     def kill_all(self) -> int:
         return 0
@@ -473,10 +476,10 @@ def _revoke(granted: list[tuple[Path, int, int]]) -> None:
 
 
 def _run(cmd: list[str], timeout_s: int, stdout_cap: int, stdin: bytes,
-         env: dict | None = None, on_kill=None, preexec=None, pass_fds=()) -> Result:
+         env: dict | None = None, on_kill=None, preexec=None, pass_fds=(), cwd: Path | None = None) -> Result:
     t0 = time.time()
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, env=env, preexec_fn=preexec, pass_fds=pass_fds)
+                            stderr=subprocess.PIPE, env=env, preexec_fn=preexec, pass_fds=pass_fds, cwd=cwd)
     out = bytearray()
     err = bytearray()
     overflow = threading.Event()

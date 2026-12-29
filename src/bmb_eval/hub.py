@@ -47,7 +47,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import enable_shared, finish_reuse, release
+from . import enable_once, enable_shared, finish_reuse, release
 from .blobs import BlobCache, check_manifest, manifest_id
 from .contract import Contract
 from .errors import ERRORS, EvalError
@@ -584,7 +584,7 @@ class HubStore:
         the node refused it: a refused final never ran and wasn't counted."""
         row = self.q("SELECT task, agent, manifest_id, kind FROM submissions WHERE id=? AND split='validation' "
                      "AND status NOT IN ('uploading', 'uploading_final')", (sid,), one=True)
-        if not row:
+        if not row or enable_once.reserved(row[1]):
             raise KeyError(f"no committed submission {sid}")
         done = self._finals_of(sid)
         if done and not again and not self._refused(done[-1]):
@@ -621,6 +621,14 @@ class HubStore:
         if kind not in AGENT_KINDS:
             raise ValueError(f"kind must be one of {AGENT_KINDS}")
         token = "bmba_" + secrets.token_urlsafe(32)
+        if (name.startswith(enable_once.PREFIX) and
+                (enable_once.reserved(name) or not self.q("SELECT 1 FROM agents WHERE name=?", (name,), one=True))):
+            enable_once.require(kind == "baseline" and type(evaluations) is int and evaluations == 1
+                                and enable_once.reserved(name))
+            row = self.q("INSERT OR IGNORE INTO agents (name,token_sha256,eval_budget,kind) "
+                         "VALUES (?,?,?,?) RETURNING name", (name, _h(token), evaluations, kind))
+            enable_once.require(row)
+            return token
         self.q("INSERT OR REPLACE INTO agents (name, token_sha256, eval_budget, kind) VALUES (?,?,?,?)",
                (name, _h(token), evaluations, kind))
         return token
@@ -634,7 +642,8 @@ class HubStore:
         committed don't count (nor final candidates, which aren't run on validation)."""
         cap = self.q("SELECT eval_budget FROM agents WHERE name=?", (agent,), one=True)[0]
         used = self.q("SELECT COUNT(DISTINCT COALESCE(group_id, id)) FROM submissions WHERE agent=? "
-                      "AND split='validation' AND status IN ('queued', 'assigned', 'done')", (agent,), one=True)[0]
+                      "AND split='validation' AND status IN ('queued','assigned','done',"
+                      "'once_starting','once_ready','once_claimed')", (agent,), one=True)[0]
         return cap, used
 
     # --------------------------------------------------------- submissions
@@ -645,6 +654,8 @@ class HubStore:
         one row per dataset, sharing a group id). Returns the manifest's id."""
         mid, kind, now = manifest_id(manifest), self.agent_kind(agent), time.time()
         with self.tx() as db:
+            if enable_once.reserved(agent):
+                enable_once.check_upload(db, agent, key, mid, tasks, family, final)
             if finish_reuse.eligible(agent):
                 checked = finish_reuse.for_plan(db, agent, key, mid, route, tasks, family,
                                                 pin=(sid, kind, final))
@@ -1219,7 +1230,41 @@ class Presigner:
         except Exception as e:
             with self._lock:
                 self._checked.pop((agent, mid), None)       # the next sweep tries again
+            if enable_once.reserved(agent):
+                print(f"[bmb-hub] one-shot signing failed: {type(e).__name__}", flush=True)
+                return
             print(f"[bmb-hub] signing links for {mid[:12]} failed: {type(e).__name__}: {e}", flush=True)
+        else:
+            if enable_once.reserved(agent):
+                # A later cache eviction must not delay the only claim by RENEW_S.
+                # For this bundle deduplicate only in-flight work, not cache misses.
+                with self._lock:
+                    self._checked.pop((agent, mid), None)
+
+    def ready_once(self, lease: dict) -> tuple[dict, dict] | None:
+        """Snapshot usable links before consuming the one-shot claim. Never sign inline."""
+        mid = lease["mid"]
+        agent = enable_once.PREFIX + mid
+        if not lease["started"] <= time.time() < lease["expires"]:
+            return None
+        row = self.store.q(
+            "SELECT m.manifest FROM submissions s JOIN manifests m ON m.id=s.manifest_id "
+            "WHERE s.id=? AND s.agent=? AND s.manifest_id=? AND s.task=? AND s.kind='baseline' "
+            "AND s.split='validation' AND s.status IN ('once_starting','once_ready')",
+            (lease["sid"], agent, mid, enable_shared.TASK), one=True)
+        if not row:
+            return None
+        manifest = json.loads(row[0])
+        if manifest_id(manifest) != mid:
+            return None
+        links = {}
+        for sha in dict.fromkeys(f["sha256"] for f in manifest["files"]):
+            link = self.blobs.signed(agent, sha)
+            if not (isinstance(link, dict) and isinstance(link.get("url"), str) and link["url"]):
+                self.warm(agent, mid)
+                return None
+            links[sha] = link
+        return manifest, links
 
     def sweep(self) -> None:
         """Warm every queued job's bundle: renewals, finals (queued by request_final, not a
@@ -1228,8 +1273,13 @@ class Presigner:
         with self._lock:
             self._checked = {k: t for k, t in self._checked.items() if t > now}
         for agent, mid in self.store.q("SELECT DISTINCT agent, manifest_id FROM submissions "
-                                       "WHERE status='queued'"):
-            self.warm(agent, mid)
+                                       "WHERE status IN ('queued','once_starting','once_ready')"):
+            if enable_once.reserved(agent):
+                lease = self.store.setting(enable_once.LEASE)
+                if lease is not None and lease["mid"] == mid:
+                    self.ready_once(lease)
+            else:
+                self.warm(agent, mid)
 
 
 def flat_package(files: dict) -> bool:
@@ -1600,8 +1650,11 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 if store.q("SELECT 1 FROM agents WHERE name=?", (name,), one=True) and not body.get("rotate"):
                     return self._err(409, "name_taken", f"An agent token named {name!r} exists; "
                                      'send "rotate": true to replace it.')
-                return self._send(200, {"name": name, "kind": kind,
-                                        "token": store.add_agent(name, evals, kind)})
+                try:
+                    token = store.add_agent(name, evals, kind)
+                except ValueError:
+                    return self._err(409, "name_taken", "Reserved one-shot identity. No rotation allowed.")
+                return self._send(200, {"name": name, "kind": kind, "token": token})
             if method == "GET" and p == "/v1/operator/status":
                 # Read-only: what `bmb-hub status` prints, for the ops page.
                 return self._send(200, store.operator_status())
@@ -1677,11 +1730,17 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                                      key=key, route=name, owner=owner)
             except finish_reuse.Refused:
                 return self._err(409, "reuse_refused", "Finish binding changed.")
+            except ValueError:
+                if not enable_once.reserved(agent):
+                    raise
+                return self._err(409, "validation_only", "Single validation binding refused.")
             if owner == agent:
                 uploads = plan_uploads(blobs, agent, files)
             self._send(201, {"submission_id": sid, "tasks": tasks, "uploads": uploads})
 
         def _commit(self, agent: str, sid: str) -> None:
+            if enable_once.reserved(agent):
+                return self._err(409, "validation_only", "Requires a bounded operator launch.")
             row = store.q("SELECT status, manifest_id FROM submissions WHERE (id=? OR group_id=?) AND agent=? "
                           "LIMIT 1", (sid, sid, agent), one=True)
             if not row:
@@ -1768,6 +1827,12 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 if "bundle_id" in only:
                     where += " AND s.manifest_id=? AND s.split=? AND s.agent=?"
                     args += [only["bundle_id"], only["split"], only["submitter"]]
+            # A cold link after hand-out is irrecoverable for a single-use claim.
+            # Snapshot outside the write lock and recheck the lease inside it.
+            observed = store.setting(enable_once.LEASE) if node == enable_shared.NODE else None
+            prepared = presigner.ready_once(observed) if observed is not None else None
+            if observed is not None and prepared is None:
+                return self._send(204)
             # Claimed in one statement under the write lock: two polls never get one job.
             with store.tx() as db:
                 now = time.time()
@@ -1780,12 +1845,18 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                                      (enable_shared.SETTING,)).fetchone()
                     where += " AND s.task=? AND ?"
                     args.extend((enable_shared.TASK, bool(row and json.loads(row[0]) == enable_shared.ACTIVE)))
-                rows = db.execute(
-                    "UPDATE submissions SET status='assigned', node_id=?, assigned=? WHERE id = (SELECT s.id "
-                    "FROM submissions s JOIN node_tasks t ON t.task = s.task WHERE t.node_id=? "
-                    "AND " + CLAIMABLE + where + " ORDER BY s.created LIMIT 1) "
-                    "RETURNING id, task, agent, manifest_id, split, kind, group_id",
-                    (node, now, node, dead, *args)).fetchall()
+                lease = enable_once._setting(db, enable_once.LEASE) if node == enable_shared.NODE else None
+                if lease != observed:
+                    rows = []
+                elif lease is not None:
+                    rows = enable_once.claim(db, lease, only, now)
+                else:
+                    rows = db.execute(
+                        "UPDATE submissions SET status='assigned', node_id=?, assigned=? WHERE id = (SELECT s.id "
+                        "FROM submissions s JOIN node_tasks t ON t.task = s.task WHERE t.node_id=? "
+                        "AND " + CLAIMABLE + where + " ORDER BY s.created LIMIT 1) "
+                        "RETURNING id, task, agent, manifest_id, split, kind, group_id",
+                        (node, now, node, dead, *args)).fetchall()
                 if rows:
                     # What a node that batches families may claim with it, counted now: a
                     # family's jobs are queued together when it is committed.
@@ -1797,12 +1868,16 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
             if not rows:
                 return self._send(204)
             sid, task, agent, mid, split, kind, gid = rows[0]
-            manifest = store.manifest(mid)
-            owner = finish_reuse.for_job(store, agent, mid, (sid, task, kind, split))
+            if prepared is not None:
+                manifest, downloads = prepared
+            else:
+                manifest = store.manifest(mid)
+                owner = finish_reuse.for_job(store, agent, mid, (sid, task, kind, split))
+                downloads = sign_all(blobs, owner, manifest["files"])
             self._send(200, {"submission_id": sid, "task": task, "submitter": agent,
                              "split": split, "kind": kind, "manifest": manifest, "bundle_id": mid,
                              "group_id": gid, "siblings": siblings, "used_elsewhere": elsewhere,
-                             "downloads": sign_all(blobs, owner, manifest["files"])})
+                             "downloads": downloads})
 
         def _node_post(self, p: str) -> None:
             node = self._node()
@@ -1825,6 +1900,8 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                     store.q("UPDATE nodes SET status=? WHERE id=?", (json.dumps(st), node))
                 # Jobs this node claimed but no longer holds (crash before saving) go back.
                 held = set(body.get("held") or [])
+                if node == enable_shared.NODE:
+                    enable_once.hello(store, body)
                 for (sid,) in store.q("SELECT id FROM submissions WHERE node_id=? AND status='assigned'",
                                       (node,)):
                     if sid not in held:
@@ -1855,9 +1932,16 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 sid = m.group(1)
                 # Accept from a node that serves the task, even if the job was
                 # re-queued while its result was in flight.
-                if not store.q("SELECT 1 FROM submissions s JOIN node_tasks t ON t.task = s.task "
-                               "WHERE s.id=? AND t.node_id=?", (sid, node), one=True):
+                binding = store.q("SELECT s.agent FROM submissions s JOIN node_tasks t ON t.task = s.task "
+                                  "WHERE s.id=? AND t.node_id=?", (sid, node), one=True)
+                if not binding:
                     return self._err(404, "not_found", "No such job.")
+                if enable_once.reserved(binding[0]):
+                    if not enable_once.complete(store, sid, node, body):
+                        # The frozen node drops only this exact permanent error;
+                        # a 409 would replay forever ahead of unrelated work.
+                        return self._err(404, "not_found", "No such job.")
+                    return self._send(200, {"ok": True})
                 # The first result stands: a job re-queued to another of the task's nodes
                 # while this one's result was in flight may report twice.
                 store.q("UPDATE submissions SET status='done', node_id=?, result=? "
@@ -2023,6 +2107,13 @@ def main(argv=None) -> None:
     mode.add_argument("--upload-only", action="store_true",
                       help="register isolated encrypted intake without enabling any evaluation compute")
 
+    p = sub.add_parser("enable-validation-once", help="commit one staged Enable baseline with a bounded Flex VM")
+    p.add_argument("submission_id")
+    p.add_argument("--manifest", required=True)
+    p.add_argument("--bucket", required=True)
+    p.add_argument("--zone", required=True)
+    p = sub.add_parser("enable-validation-reconcile", help="resolve a lost Enable insert after verified absence")
+    p.add_argument("submission_id")
     p = sub.add_parser("confidential-launch", help="start a sealed node's VM now (normally automatic)")
     p.add_argument("node_id")
 
@@ -2240,6 +2331,19 @@ def main(argv=None) -> None:
             print(set_mode(store, args.mode))
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
+    elif args.cmd == "enable-validation-reconcile":
+        try:
+            enable_once.reconcile(store, args.submission_id)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        print("Closed the unconfirmed placement without a score. No retry.")
+    elif args.cmd == "enable-validation-once":
+        try:
+            enable_once.require(args.bucket == enable_once.MODEL_BUCKET)
+            enable_once.start(store, GCSBlobs(args.bucket), args.submission_id, args.manifest, args.zone)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        print("Validation launch recorded. Do not resubmit; check for the result.")
     elif args.cmd == "confidential-launch":
         from .sealed_launcher import launch, approved_image
         row = store.q("SELECT confidential FROM nodes WHERE id=?", (args.node_id,), one=True)
@@ -2254,10 +2358,11 @@ def main(argv=None) -> None:
                 raise SystemExit("Enable launch or cleanup pending; let the Hub retry.")
             options = {"start_at": prev.get("place", 0) + int(bool(prev.get("error"))),
                        "enable_target": prev.get("enable_target")}
-        res = launch(args.node_id, pointers, selected, network=store.setting("sealed_network"), **options)
-        store.set_setting(f"sealed_launch:{args.node_id}", {"at": time.time(), **res, "digest": selected["digest"],
-                          **({"shared_enable_v6":True} if selected.get("shared_enable_v6") else {}),
-                          **({"pilot_project":selected.get("pilot_project")} if selected.get("pilot_task") else {})})
+        with enable_once.placement(store, args.node_id):
+            res = launch(args.node_id, pointers, selected, network=store.setting("sealed_network"), **options)
+            store.set_setting(f"sealed_launch:{args.node_id}", {"at": time.time(), **res, "digest": selected["digest"],
+                              **({"shared_enable_v6":True} if selected.get("shared_enable_v6") else {}),
+                              **({"pilot_project":selected.get("pilot_project")} if selected.get("pilot_task") else {})})
         print(json.dumps(res, indent=2))
         if selected.get("shared_enable_v6") and res.get("error"):
             raise SystemExit("Enable did not launch. Check the operation before retrying.")

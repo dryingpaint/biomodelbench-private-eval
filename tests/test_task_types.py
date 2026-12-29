@@ -192,6 +192,9 @@ def test_dryrun_sees_only_the_bundle_and_the_sandbox_python(capfd, tmp_path, mon
         with pytest.raises(SystemExit, match="predict failed"):
             dryrun(f"import {module}")
         assert f"No module named '{module}'" in capfd.readouterr().err
+    (bundle / "weights.pt").symlink_to(here / "not_shipped.py")
+    with pytest.raises(SystemExit, match="symlinks.*weights.pt"):
+        dryrun("")
 
 
 def test_grouped_metrics_expand_and_count_in_budget():

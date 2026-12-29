@@ -1254,6 +1254,9 @@ def cmd_dryrun(args) -> None:
     from .sandbox import LocalSandbox, Mount
     c = _load_public(args.contract)
     bundle = Path(args.bundle).resolve()
+    if links := [str(p.relative_to(bundle)) for p in bundle.rglob("*") if p.is_symlink()]:
+        raise SystemExit("symlinks aren't part of a submitted model; replace them with the files themselves "
+                         f"(cp -rL): {', '.join(sorted(links)[:5])}{' ...' if len(links) > 5 else ''}")
     python = args.python
     if not python and DRYRUN_PYTHON.exists():
         python = str(DRYRUN_PYTHON)

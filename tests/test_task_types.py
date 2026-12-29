@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -158,6 +159,42 @@ def test_agent_dryrun_on_synthetic_data(task, capsys, tmp_path):
     path.write_text(json.dumps(pub))
     cli.main(["dryrun", str(path), str(EX / task / "bundle"), "-n", "20"])
     assert "pass the contract" in capsys.readouterr().out
+
+
+def test_dryrun_sees_only_the_bundle_and_the_sandbox_python(capfd, tmp_path, monkeypatch):
+    """What the caller has around (a module in its folder, a download cache, the wheels an
+    earlier run unpacked, a proxy) must not stand in for something the bundle doesn't ship."""
+    task = sorted(RAW)[0]
+    path = tmp_path / "contract.json"
+    path.write_text(json.dumps(Contract.load(EX / task / "contract.yaml").public()))
+    bundle, here, python = tmp_path / "bundle", tmp_path / "here", tmp_path / "python"
+    shutil.copytree(EX / task / "bundle", bundle)
+    model = (bundle / "predict.py").read_text()
+    here.mkdir()
+    (here / "not_shipped.py").write_text("")
+    (here / "bmb_site").mkdir()
+    (here / "bmb_site" / "from_last_time.py").write_text("")
+    python.write_text(f'#!/bin/sh\ntouch "{tmp_path}/used"\nexec "{sys.executable}" "$@"\n')
+    python.chmod(0o755)
+    monkeypatch.chdir(here)
+    for name in ("HOME", "TMPDIR", "PYTHONPATH"):
+        monkeypatch.setenv(name, str(here))
+
+    def dryrun(first_lines: str) -> str:
+        text = model.replace("from __future__ import annotations\n", "")
+        (bundle / "predict.py").write_text(first_lines + "\n" + text)
+        cli.main(["dryrun", str(path), str(bundle), "-n", "5", "--python", str(python)])
+        return capfd.readouterr().out
+
+    assert "pass the contract" in dryrun("import os; assert not os.listdir(os.environ['HOME'])")
+    assert (tmp_path / "used").exists()
+    for module in ("not_shipped", "from_last_time"):
+        with pytest.raises(SystemExit, match="predict failed"):
+            dryrun(f"import {module}")
+        assert f"No module named '{module}'" in capfd.readouterr().err
+    (bundle / "weights.pt").symlink_to(here / "not_shipped.py")
+    with pytest.raises(SystemExit, match="symlinks.*weights.pt"):
+        dryrun("")
 
 
 def test_grouped_metrics_expand_and_count_in_budget():

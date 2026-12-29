@@ -1315,13 +1315,32 @@ def cmd_synth(args) -> None:
     print(f"wrote a synthetic inputs folder to {out} ({len(df)} samples)")
 
 
+# Where the agents' images keep a copy of the sandbox image's Python environment.
+DRYRUN_PYTHON = Path("/opt/bmb/sandbox/bin/python")
+
+
 def cmd_dryrun(args) -> None:
     """Run predict + validate on synthetic inputs, unisolated, with full logs.
-    For agents iterating on a bundle before spending a private evaluation."""
+    For agents iterating on a bundle before spending a private evaluation.
+
+    The bundle runs as on a node: in a Python with only the sandbox image's packages
+    (DRYRUN_PYTHON, sandbox/requirements.lock) and nothing from this one, from an empty
+    folder that is also its home and wheel folder, so no earlier run, download cache or
+    module beside the bundle can stand in for something it doesn't ship."""
     from .prepare import synth_files
     from .sandbox import LocalSandbox, Mount
     c = _load_public(args.contract)
     bundle = Path(args.bundle).resolve()
+    if links := [str(p.relative_to(bundle)) for p in bundle.rglob("*") if p.is_symlink()]:
+        raise SystemExit("symlinks aren't part of a submitted model; replace them with the files themselves "
+                         f"(cp -rL): {', '.join(sorted(links)[:5])}{' ...' if len(links) > 5 else ''}")
+    python = args.python
+    if not python and DRYRUN_PYTHON.exists():
+        python = str(DRYRUN_PYTHON)
+    if not python:
+        python = sys.executable
+        print(f"note: running in this Python ({platform.python_version()}), not the sandbox's: a package "
+              "that is installed here but not shipped in wheels/ goes unnoticed", file=sys.stderr)
     with tempfile.TemporaryDirectory() as tmp:
         inputs_dir = Path(tmp) / "inputs"
         inputs_dir.mkdir()
@@ -1333,9 +1352,17 @@ def cmd_dryrun(args) -> None:
         contract_file.write_text(json.dumps(c.public()))
         inputs = inputs_dir / "samples.parquet"
         cm = Mount("BMB_CONTRACT_FILE", contract_file, "")
-        env = {}
+        code, home = Path(tmp) / "code", Path(tmp) / "home"
+        shutil.copytree(Path(__file__).parent, code / "bmb_eval", ignore=shutil.ignore_patterns("__pycache__"))
+        home.mkdir()
+        nowhere = "http://127.0.0.1:9"      # the sandbox has no network
+        env = {"PYTHONPATH": str(code), "PYTHONDONTWRITEBYTECODE": "1", "PIP_NO_INDEX": "1",
+               "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HOME": str(home), "TMPDIR": str(home),
+               "PATH": os.pathsep.join([str(Path(python).parent), "/usr/local/bin", "/usr/bin", "/bin"]),
+               **{v: nowhere for v in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")},
+               "no_proxy": "localhost,127.0.0.1"}
         lim = c.limits_for("test" if args.final else "validation")
-        sb = LocalSandbox()
+        sb = LocalSandbox(python, cwd=home)
         r = sb.run(name="dryrun-predict", entry="predict", env=env, limits=lim,
                    mounts=[Mount("BMB_BUNDLE", bundle, ""), Mount("BMB_INPUTS_DIR", inputs_dir, ""), cm],
                    timeout_s=lim.predict_timeout_s, stdout_cap=lim.max_predictions_mb << 20)
@@ -1451,6 +1478,8 @@ def main(argv=None) -> None:
     p.add_argument("-n", type=int, default=200)
     p.add_argument("--final", action="store_true",
                    help="use the final-evaluation limits (e.g. GPUs) instead of validation's")
+    p.add_argument("--python", help="a Python with the sandbox image's packages (sandbox/requirements.lock); "
+                                    f"default {DRYRUN_PYTHON} where it exists, else this one")
     p.set_defaults(fn=cmd_dryrun)
 
     from .confidential import add_parsers

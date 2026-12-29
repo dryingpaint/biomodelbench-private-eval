@@ -47,7 +47,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import enable_shared, release
+from . import enable_shared, finish_reuse, release
 from .blobs import BlobCache, check_manifest, manifest_id
 from .contract import Contract
 from .errors import ERRORS, EvalError
@@ -179,8 +179,14 @@ class GCSBlobs:
         self._signed_lock = threading.Lock()
         self.bucket = storage.Client(project=project, credentials=self._creds).bucket(bucket)
 
-    def _name(self, agent: str, sha: str) -> str:
+    def _name(self, agent: str | finish_reuse.Scope, sha: str) -> str:
+        if isinstance(agent, finish_reuse.Scope):
+            return f"blobs/finish/{agent.digest}/{sha}"
         return f"blobs/{_h(agent)[:16]}/{sha}"
+
+    def seed(self, source: str, target: finish_reuse.Scope, files: dict[str, int]) -> int:
+        from .finish_copy import copy_files
+        return copy_files(self.bucket, self._name(source, ""), self._name(target, ""), files)
 
     def _signing_creds(self):
         """Compute Engine credentials sign through the IAM API. Left to google-cloud-storage,
@@ -585,9 +591,11 @@ class HubStore:
             return done[-1]
         fid = f"{sid}-final{len(done) + 1}"
         # The final keeps its submission's kind: a baseline's counts against the baseline cap.
-        self.q("INSERT INTO submissions (id, task, agent, created, status, node_id, result, manifest_id, split, "
-               "kind) VALUES (?,?,?,?, 'queued', NULL, NULL, ?, 'test', ?)",
-               (fid, row[0], row[1], time.time(), row[2], row[3]))
+        with self.tx() as db:
+            finish_reuse.check_final(db, row[1], sid, row[0], row[2], row[3])
+            db.execute("INSERT INTO submissions (id, task, agent, created, status, node_id, result, manifest_id, split, "
+                       "kind) VALUES (?,?,?,?, 'queued', NULL, NULL, ?, 'test', ?)",
+                       (fid, row[0], row[1], time.time(), row[2], row[3]))
         return fid
 
     def _refused(self, fid: str) -> bool:
@@ -632,11 +640,18 @@ class HubStore:
     # --------------------------------------------------------- submissions
 
     def add_submission(self, sid: str, tasks: list[str], agent: str, manifest: dict, family: bool,
-                       final: bool) -> str:
+                       final: bool, *, key=None, route=None, owner=None) -> str:
         """Record an upload: its manifest once, and a row per dataset (a family submission is
         one row per dataset, sharing a group id). Returns the manifest's id."""
         mid, kind, now = manifest_id(manifest), self.agent_kind(agent), time.time()
         with self.tx() as db:
+            if finish_reuse.eligible(agent):
+                checked = finish_reuse.for_plan(db, agent, key, mid, route, tasks, family,
+                                                pin=(sid, kind, final))
+                if checked != (agent if owner is None else owner):
+                    raise finish_reuse.Refused()
+            elif final:
+                finish_reuse.pin_source(db, sid, agent, key, mid, tasks, family, kind)
             db.execute("INSERT OR IGNORE INTO manifests VALUES (?,?)", (mid, json.dumps(manifest)))
             for task in tasks:
                 rid, gid = (f"{sid}-{task}", sid) if family else (sid, None)
@@ -1197,8 +1212,9 @@ class Presigner:
 
     def _warm(self, agent: str, mid: str) -> None:
         try:
+            owner = finish_reuse.for_job(self.store, agent, mid)
             files = list({f["sha256"]: f for f in self.store.manifest(mid)["files"]}.values())
-            list(self._files.map(lambda f: self.blobs.download(agent, f["sha256"], f["size"],
+            list(self._files.map(lambda f: self.blobs.download(owner, f["sha256"], f["size"],
                                                                ahead=2 * RENEW_S), files))
         except Exception as e:
             with self._lock:
@@ -1559,6 +1575,15 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 body = None
             if not store.is_operator(self._bearer()):
                 return self._err(401, "unauthorized", "Missing or invalid token.")
+            if method == "POST" and p == "/v1/operator/finish-reuse":
+                try:
+                    copied = finish_reuse.stage(store, blobs, body, max_bundle, _h(self._bearer()))
+                except (ValueError, EvalError, TypeError, KeyError, IndexError):
+                    return self._err(409, "reuse_refused", "Not a fresh matching finish route.")
+                except Exception:
+                    # Do not expose signed URLs or object names in a storage failure.
+                    return self._err(503, "reuse_unavailable", "Could not verify model file staging.")
+                return self._send(200, {"copied": copied})
             if method == "POST" and p == "/v1/operator/agent-tokens":
                 # Always a budget, and an existing name (a live attempt's token) is only
                 # replaced on request: a leaked or buggy caller can't mint unlimited tokens
@@ -1638,8 +1663,22 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
             if not final and not self._budget_left(agent):
                 return
             sid = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + secrets.token_hex(4)
-            store.add_submission(sid, tasks, agent, manifest, bool(fam), final)
-            uploads = plan_uploads(blobs, agent, files)
+            key, owner = _h(self._bearer()), agent
+            try:
+                if finish_reuse.eligible(agent):
+                    mid = manifest_id(manifest)
+                    with store.tx() as db:
+                        owner = finish_reuse.for_plan(db, agent, key, mid, name, tasks, bool(fam))
+                # Only a published sibling grant can select an isolated prefix.
+                # Sign outside the transaction; recheck before returning URLs.
+                if owner != agent:
+                    uploads = plan_uploads(blobs, owner, files)
+                store.add_submission(sid, tasks, agent, manifest, bool(fam), final,
+                                     key=key, route=name, owner=owner)
+            except finish_reuse.Refused:
+                return self._err(409, "reuse_refused", "Finish binding changed.")
+            if owner == agent:
+                uploads = plan_uploads(blobs, agent, files)
             self._send(201, {"submission_id": sid, "tasks": tasks, "uploads": uploads})
 
         def _commit(self, agent: str, sid: str) -> None:
@@ -1650,14 +1689,38 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
             if row[0] not in ("uploading", "uploading_final"):
                 return self._send(200, {"submission_id": sid, "status": _public_status(row[0])})
             final = row[0] == "uploading_final"
-            if not final and not self._budget_left(agent):
+            scoped = finish_reuse.eligible(agent)
+            if not final and not scoped and not self._budget_left(agent):
                 return
-            missing = missing_blobs(blobs, agent, store.manifest(row[1])["files"])
+            key, owner = _h(self._bearer()), agent
+            try:
+                if scoped:
+                    cap, used = store.budget(agent) if not final else (None, 0)
+                    with store.tx() as db:
+                        owner = finish_reuse.for_commit(db, agent, key, sid, row[1], row[0])
+                    if cap is not None and used >= cap:
+                        return self._err(429, "budget_exhausted", "This attempt has used its evaluation.")
+                missing = missing_blobs(blobs, owner, store.manifest(row[1])["files"])
+                with store.tx() as db:
+                    if owner != agent and owner != finish_reuse.for_commit(db, agent, key, sid, row[1], row[0]):
+                        raise finish_reuse.Refused()
+                    # Overlapping attempts may both pass the pre-listing check.
+                    # Only one can claim a staged account's validation slot.
+                    exhausted = (owner != agent and not final and db.execute(
+                        "SELECT 1 FROM submissions WHERE agent=? AND split='validation' "
+                        "AND status IN ('queued', 'assigned', 'done') LIMIT 1", (agent,)).fetchone())
+                    if not missing and not exhausted:
+                        db.execute("UPDATE submissions SET status=? WHERE (id=? OR group_id=?) AND agent=? "
+                                   "AND status=?", ("registered" if final else "queued", sid, sid, agent, row[0]))
+            except finish_reuse.Committed as committed:
+                return self._send(200, {"submission_id": sid, "status": str(committed)})
+            except finish_reuse.Refused:
+                return self._err(409, "reuse_refused", "Finish binding changed.")
+            if exhausted:
+                return self._err(429, "budget_exhausted", "This attempt has used its evaluation.")
             if missing:
                 return self._err(409, "files_missing", "Some files were not uploaded.",
                                  missing=missing)
-            store.q("UPDATE submissions SET status=? WHERE (id=? OR group_id=?) AND agent=? "
-                    "AND status=?", ("registered" if final else "queued", sid, sid, agent, row[0]))
             if not final:
                 presigner.warm(agent, row[1])
             self._send(202, {"submission_id": sid, "status": "registered" if final else "pending"})
@@ -1735,10 +1798,11 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 return self._send(204)
             sid, task, agent, mid, split, kind, gid = rows[0]
             manifest = store.manifest(mid)
+            owner = finish_reuse.for_job(store, agent, mid, (sid, task, kind, split))
             self._send(200, {"submission_id": sid, "task": task, "submitter": agent,
                              "split": split, "kind": kind, "manifest": manifest, "bundle_id": mid,
                              "group_id": gid, "siblings": siblings, "used_elsewhere": elsewhere,
-                             "downloads": sign_all(blobs, agent, manifest["files"])})
+                             "downloads": sign_all(blobs, owner, manifest["files"])})
 
         def _node_post(self, p: str) -> None:
             node = self._node()

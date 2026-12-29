@@ -393,8 +393,8 @@ modal:
   max_jobs: 16                    # evaluations at once
 ```
 
-Then build the image on Modal (Python 3.11, PyTorch 2.5.1 with CUDA 12.4,
-transformers 4.46.3 and the genomics tools; `sandbox/modal/`) and connect each
+Then build the image on Modal (the standard sandbox's Python and package versions, plus
+genomics tools; `sandbox/modal/`) and connect each
 task as usual. Connect uploads the data to Modal, runs the self-test on Modal,
 and approves:
 

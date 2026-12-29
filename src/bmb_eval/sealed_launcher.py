@@ -26,7 +26,7 @@ import time
 import urllib.error
 import urllib.request
 
-from . import enable_shared
+from . import enable_once, enable_shared
 
 PLACES = [  # where a3-highgpu-1g Confidential VMs exist: Flex-start first, then Spot
     ("us-central1-a", "FLEX_START"), ("us-east5-a", "FLEX_START"), ("europe-west4-c", "FLEX_START"),
@@ -65,7 +65,12 @@ def _call(method: str, url: str, body: dict | None = None) -> dict:
                                           "Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
-            return json.loads(r.read() or b"{}")
+            value = json.loads(r.read() or b"{}")
+            # An error-shaped 2xx is not evidence that this VM is absent.
+            if (method == "GET" and url.endswith("/instances/" + instance_name(enable_shared.NODE))
+                    and isinstance(value, dict) and "error" in value):
+                return {"error": {"code": "unconfirmed"}}
+            return value
     except urllib.error.HTTPError as e:
         body = json.loads(e.read() or b"{}")
         if method == "GET" and url.endswith("/instances/" + instance_name(enable_shared.NODE)):
@@ -178,9 +183,9 @@ def _enable_operation(initial, op, kind, url):
                and ("zone" not in part or part["zone"] in zones) for part in (initial, op))
 
 
-def _enable_wait(initial, zone):
+def _enable_wait(initial, zone, *, timeout: float = 300):
     """Only follow the initial operation in the requested zone."""
-    deadline = time.time() + 300
+    deadline = time.time() + timeout
     op = initial
     prefix = f"{API}/projects/{enable_shared.PROJECT}/zones/{zone}/operations/"
     alternate = prefix.replace("https://compute.googleapis.com/", "https://www.googleapis.com/")
@@ -518,6 +523,8 @@ def due(store, now: float | None = None, digest: str | None = None) -> list[tupl
         queued = store.q("SELECT COUNT(*) FROM submissions s JOIN node_tasks t ON t.task = s.task "
                          "WHERE t.node_id=? AND s.status='queued'", (nid,), one=True)[0]
         rec = store.setting(f"sealed_launch:{nid}") or {}
+        if nid == enable_shared.NODE and store.setting(enable_once.LEASE) is not None:
+            continue
         if nid == enable_shared.NODE and rec.get("cleanup_retry_after", 0) > now:
             continue
         wait = RETRY_S if rec.get("error") else COOLDOWN_S
@@ -538,6 +545,26 @@ def due(store, now: float | None = None, digest: str | None = None) -> list[tupl
     return out
 
 
+def _launch_due(store, nid, ptr):
+    prev = store.setting(f"sealed_launch:{nid}") or {}
+    store.set_setting(f"sealed_launch:{nid}", {**prev, "at": time.time(), "state": "launching"})
+    # Reuse the place that last worked; after a failure, start after it.
+    start = prev.get("place", 0) + (1 if prev.get("error") else 0)
+    try:
+        selected = approved_image(store, ptr, nid)
+    except ValueError as e:
+        carry = _target(prev.get("enable_target")) if nid == enable_shared.NODE else {}
+        store.set_setting(f"sealed_launch:{nid}", {"at":time.time(),"error":str(e), **carry})
+        return
+    res = launch(nid, ptr, selected, start_at=start, network=store.setting("sealed_network"),
+                 enable_target=prev.get("enable_target"))
+    store.set_setting(f"sealed_launch:{nid}", {"at": time.time(), **res,
+                                               **({"shared_enable_v6":True} if selected.get("shared_enable_v6") else {}),
+                                               **({"pilot_project":selected.get("pilot_project")}
+                                                  if selected.get("pilot_task") else {}),
+                                               "digest": selected["digest"]})
+
+
 def loop(store, every_s: int = 60) -> threading.Thread:
     def run():
         while True:
@@ -546,24 +573,13 @@ def loop(store, every_s: int = 60) -> threading.Thread:
                 if conf:
                     reclaim(store)
                     remove_stopped(store)
+                    enable_once.retire(store)
                 for nid, ptr in (due(store, digest=conf.get("digest")) if conf else []):
-                    prev = store.setting(f"sealed_launch:{nid}") or {}
-                    store.set_setting(f"sealed_launch:{nid}", {**prev, "at": time.time(), "state": "launching"})
-                    # Reuse the place that last worked; after a failure, start after it.
-                    start = prev.get("place", 0) + (1 if prev.get("error") else 0)
                     try:
-                        selected = approved_image(store, ptr, nid)
-                    except ValueError as e:
-                        carry = _target(prev.get("enable_target")) if nid == enable_shared.NODE else {}
-                        store.set_setting(f"sealed_launch:{nid}", {"at":time.time(),"error":str(e), **carry})
-                        continue
-                    res = launch(nid, ptr, selected, start_at=start, network=store.setting("sealed_network"),
-                                 enable_target=prev.get("enable_target"))
-                    store.set_setting(f"sealed_launch:{nid}", {"at": time.time(), **res,
-                                                               **({"shared_enable_v6":True} if selected.get("shared_enable_v6") else {}),
-                                                               **({"pilot_project":selected.get("pilot_project")}
-                                                                  if selected.get("pilot_task") else {}),
-                                                               "digest": selected["digest"]})
+                        with enable_once.placement(store, nid):
+                            _launch_due(store, nid, ptr)
+                    except ValueError as exc:
+                        store.set_setting("sealed_launch:last_error", {"at": time.time(), "error": str(exc)[:300]})
             except Exception as e:              # never take the hub down
                 store.set_setting("sealed_launch:last_error", {"at": time.time(), "error": repr(e)[:300]})
             time.sleep(every_s)

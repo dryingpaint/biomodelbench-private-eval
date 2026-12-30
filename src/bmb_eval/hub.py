@@ -84,7 +84,9 @@ STALL_S = 3600          # a code used this long ago whose setup never finished i
 # that stopped checking in (last_seen before ?), if this one says it accepts the task's jobs.
 # Taken over in one step, so a job counts against its caps on the old node until it does on the
 # new one. Never of a task a sealed node serves.
-CLAIMABLE = """(s.status='queued' OR (s.status='assigned' AND s.node_id <> t.node_id
+# A pre-upgrade recovery race could leave a result on a queued row. Preserve
+# that evidence for reconciliation; never dispatch or replace it automatically.
+CLAIMABLE = """s.result IS NULL AND (s.status='queued' OR (s.status='assigned' AND s.node_id <> t.node_id
     AND s.node_id IN (SELECT d.node_id FROM node_tasks d JOIN nodes n ON n.id = d.node_id
                       WHERE d.task = s.task AND n.last_seen < ?)
     AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = t.node_id AND n.accepting
@@ -1293,7 +1295,7 @@ class Presigner:
         with self._lock:
             self._checked = {k: t for k, t in self._checked.items() if t > now}
         for agent, mid in self.store.q("SELECT DISTINCT agent, manifest_id FROM submissions "
-                                       "WHERE status IN ('queued','once_starting','once_ready')"):
+                                       "WHERE result IS NULL AND status IN ('queued','once_starting','once_ready')"):
             if enable_once.reserved(agent):
                 lease = self.store.setting(enable_once.LEASE)
                 if lease is not None and lease["mid"] == mid:
@@ -1815,13 +1817,18 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
         # ------------------------------------------------------------- nodes
 
         def _node(self) -> str | None:
+            self._seen_at = time.time()
             node = store.node(self._bearer())
             if node is None:
                 self._err(401, "unauthorized", "Missing or invalid node secret.")
             else:
                 if store.q("SELECT last_seen FROM nodes WHERE id=?", (node,), one=True)[0] is None:
                     print(f"[bmb-hub] node {node} checked in for the first time", flush=True)
-                store.q("UPDATE nodes SET last_seen=? WHERE id=?", (time.time(), node))
+                # Older or simultaneous requests must not restore a stale
+                # check-in. On a tie neither request may discard assignments.
+                store.q("UPDATE nodes SET last_seen=CASE WHEN last_seen=? THEN last_seen+0.000001 "
+                        "ELSE ? END WHERE id=? AND (last_seen IS NULL OR last_seen<=?)",
+                        (self._seen_at, self._seen_at, node, self._seen_at))
             return node
 
         def _node_get(self, p: str, qs: dict) -> None:
@@ -1894,6 +1901,11 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 manifest = store.manifest(mid)
                 owner = finish_reuse.for_job(store, agent, mid, (sid, task, kind, split))
                 downloads = sign_all(blobs, owner, manifest["files"])
+                # Preparing links is deliberately outside the write lock. A
+                # late result or a recovery can invalidate this handout.
+                if not store.q("SELECT 1 FROM submissions WHERE id=? AND node_id=? AND assigned=? "
+                               "AND status='assigned' AND result IS NULL", (sid, node, now), one=True):
+                    return self._send(204)
             self._send(200, {"submission_id": sid, "task": task, "submitter": agent,
                              "split": split, "kind": kind, "manifest": manifest, "bundle_id": mid,
                              "group_id": gid, "siblings": siblings, "used_elsewhere": elsewhere,
@@ -1918,14 +1930,21 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 st = body.get("status")
                 if isinstance(st, dict) and len(json.dumps(st)) < 8192:
                     store.q("UPDATE nodes SET status=? WHERE id=?", (json.dumps(st), node))
-                # Jobs this node claimed but no longer holds (crash before saving) go back.
-                held = set(body.get("held") or [])
+                # A worker may have crashed before saving an assignment. Never
+                # turn a malformed or missing inventory into an empty one.
+                held = body.get("held")
                 if node == enable_shared.NODE:
                     enable_once.hello(store, body)
-                for (sid,) in store.q("SELECT id FROM submissions WHERE node_id=? AND status='assigned'",
-                                      (node,)):
-                    if sid not in held:
-                        store.q("UPDATE submissions SET status='queued', node_id=NULL WHERE id=?", (sid,))
+                if isinstance(held, list) and all(isinstance(sid, str) and re.fullmatch(r"[\w-]{1,128}", sid)
+                                                  for sid in held):
+                    # Check ownership and state in the write itself. Results,
+                    # takeovers and newer claims can arrive during this hello.
+                    store.q("UPDATE submissions SET status='queued', node_id=NULL "
+                            "WHERE node_id=? AND status='assigned' AND result IS NULL "
+                            "AND (assigned IS NULL OR assigned < ?) "
+                            "AND id NOT IN (SELECT value FROM json_each(?)) "
+                            "AND EXISTS (SELECT 1 FROM nodes WHERE id=? AND last_seen=?)",
+                            (node, self._seen_at, json.dumps(held), node, self._seen_at))
                 return self._send(200, {"ok": True, "versions": store.task_versions(node)})
             if p == "/v1/node/confidential":
                 # Where a sealed node's data lives (non-secret pointers), for launching it.
@@ -1965,7 +1984,7 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 # The first result stands: a job re-queued to another of the task's nodes
                 # while this one's result was in flight may report twice.
                 store.q("UPDATE submissions SET status='done', node_id=?, result=? "
-                        "WHERE id=? AND status<>'done'", (node, json.dumps(body), sid))
+                        "WHERE id=? AND status<>'done' AND result IS NULL", (node, json.dumps(body), sid))
                 return self._send(200, {"ok": True})
             self._err(404, "not_found", "No such endpoint.")
 

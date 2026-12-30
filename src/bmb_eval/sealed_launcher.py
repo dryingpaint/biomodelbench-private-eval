@@ -468,16 +468,12 @@ def reclaim(store, now: float | None = None) -> int:
     """Jobs held by a sealed node that has gone silent (its VM was preempted or
     died): back to the queue, so they run again when the node restarts."""
     now = now or time.time()
-    n = 0
-    for (nid,) in store.q("SELECT id FROM nodes WHERE confidential IS NOT NULL AND "
-                          "(last_seen IS NULL OR last_seen < ?)", (now - OFFLINE_S,)):
-        held = store.q("SELECT COUNT(*) FROM submissions WHERE node_id=? AND status='assigned'",
-                       (nid,), one=True)[0]
-        if held:
-            store.q("UPDATE submissions SET status='queued', node_id=NULL "
-                    "WHERE node_id=? AND status='assigned'", (nid,))
-            n += held
-    return n
+    # A heartbeat or a result may race the sweep. Decide and count what
+    # actually moved in one write, never from an earlier liveness snapshot.
+    return len(store.q("UPDATE submissions SET status='queued', node_id=NULL "
+                       "WHERE status='assigned' AND result IS NULL AND node_id IN "
+                       "(SELECT id FROM nodes WHERE confidential IS NOT NULL AND "
+                       "(last_seen IS NULL OR last_seen < ?)) RETURNING id", (now - OFFLINE_S,)))
 
 
 def default_image(store, pointers) -> dict | None:
@@ -521,16 +517,18 @@ def approved_image(store, pointers, node_id):
     raise ValueError("no registered image matches the provider-approved digest; reapprove before launch")
 
 
-def due(store, now: float | None = None, digest: str | None = None) -> list[tuple[str, dict]]:
+def due(store, now: float | None = None, digest: str | None = None, *,
+        only: str | None = None) -> list[tuple[str, dict]]:
     """Sealed nodes with queued work that are offline and not launched recently.
     A node that refused work (e.g. its self-test failed) on the current image
     isn't relaunched: it would only refuse again, on an H100, every cooldown."""
     now = now or time.time()
     out = []
-    for nid, seen, ptr, st in store.q("SELECT id, last_seen, confidential, status FROM nodes "
-                                      "WHERE confidential IS NOT NULL"):
+    sql = "SELECT id, last_seen, confidential, status FROM nodes WHERE confidential IS NOT NULL"
+    rows = store.q(sql) if only is None else store.q(sql + " AND id=?", (only,))
+    for nid, seen, ptr, st in rows:
         queued = store.q("SELECT COUNT(*) FROM submissions s JOIN node_tasks t ON t.task = s.task "
-                         "WHERE t.node_id=? AND s.status='queued'", (nid,), one=True)[0]
+                         "WHERE t.node_id=? AND s.status='queued' AND s.result IS NULL", (nid,), one=True)[0]
         rec = store.setting(f"sealed_launch:{nid}") or {}
         if nid == enable_shared.NODE and store.setting(enable_once.LEASE) is not None:
             continue
@@ -555,6 +553,11 @@ def due(store, now: float | None = None, digest: str | None = None) -> list[tupl
 
 
 def _launch_due(store, nid, ptr):
+    # The earlier sweep preceded the placement lock and other nodes' launches.
+    # A new heartbeat or the last job completing can make this a stale request.
+    conf = store.setting("confidential")
+    if not conf or (nid, ptr) not in due(store, digest=conf.get("digest"), only=nid):
+        return
     prev = store.setting(f"sealed_launch:{nid}") or {}
     store.set_setting(f"sealed_launch:{nid}", {**prev, "at": time.time(), "state": "launching"})
     # Reuse the place that last worked; after a failure, start after it.

@@ -296,8 +296,8 @@ class Client:
                     time.sleep(2 ** attempt)
 
         if uploads is None:
-            for up in r["uploads"]:
-                send(up)
+            with UploadSession() as own:
+                own._send(send, r["uploads"])
         else:
             uploads._send(send, r["uploads"])
             _check_bundle(bundle, snapshot, manifest)

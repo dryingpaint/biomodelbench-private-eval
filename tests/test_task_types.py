@@ -188,6 +188,8 @@ def test_dryrun_sees_only_the_bundle_and_the_sandbox_python(capfd, tmp_path, mon
 
     assert "pass the contract" in dryrun("import os; assert not os.listdir(os.environ['HOME'])")
     assert (tmp_path / "used").exists()
+    assert "pass the contract" in dryrun(
+        "import shutil; assert shutil.which('ls') and not any(map(shutil.which, ('cc', 'gcc', 'g++', 'c++', 'clang')))")
     for module in ("not_shipped", "from_last_time"):
         with pytest.raises(SystemExit, match="predict failed"):
             dryrun(f"import {module}")

@@ -125,9 +125,9 @@ def test_routes_share_one_hash_and_bounded_overlapping_puts(bundle, monkeypatch)
     assert peak == 2 and len(puts) == 154 and len(set(puts)) == 77
 
 
-@pytest.mark.parametrize("change", ["chmod", "mtime", "rewrite", "replace", "remove", "add",
+@pytest.mark.parametrize("change", ["chmod", "rewrite", "replace", "remove", "add",
                                     "symlink", "directory_link", "root_link", "fifo"])
-def test_changed_tree_is_not_rehashed_or_submitted(bundle, monkeypatch, change):
+def test_changed_tree_is_not_submitted(bundle, monkeypatch, change):
     calls = []
 
     def request(*args, **kwargs):
@@ -142,8 +142,6 @@ def test_changed_tree_is_not_rehashed_or_submitted(bundle, monkeypatch, change):
         before = path.stat()
         if change == "chmod":
             path.chmod(0o755)
-        elif change == "mtime":
-            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1))
         elif change in ("rewrite", "replace"):
             if change == "replace":
                 path.rename(bundle.parent / "old")
@@ -162,6 +160,53 @@ def test_changed_tree_is_not_rehashed_or_submitted(bundle, monkeypatch, change):
         with pytest.raises(ValueError, match="bundle"):
             hub.register_final("final", bundle, uploads=uploads)
     assert calls == ["/v1/tasks/val/submissions"]
+
+
+@pytest.mark.parametrize("when", ["hashing", "planning", "uploading"])
+def test_metadata_that_moves_without_a_change_is_not_a_change(bundle, monkeypatch, when):
+    """A network drive can report a chmod's ctime late."""
+    (bundle / "__pycache__").mkdir()
+    (bundle / "__pycache__" / "a.pyc").write_bytes(b"not sent")
+    (bundle / "empty").touch()
+    real, sent = client.manifest_for, []
+
+    def move():
+        for p in bundle.rglob("*"):
+            s = p.stat()
+            os.utime(p, ns=(s.st_atime_ns, s.st_mtime_ns + 1))
+
+    def manifest(d):
+        m = real(d)
+        if when == "hashing":
+            move()
+        return m
+
+    def urlopen(req, timeout):
+        if req.method == "PUT":
+            sent.append(req.data.read())
+            if when == "uploading":
+                move()
+            return reply(ok=True)
+        if req.full_url.endswith("/commit"):
+            return reply(submission_id="s", status="pending")
+        if when == "planning":
+            move()
+        return reply(submission_id="s", uploads=plan(json.loads(req.data)["manifest"]))
+
+    monkeypatch.setattr(client, "manifest_for", manifest)
+    monkeypatch.setattr(client.urllib.request, "urlopen", urlopen)
+    with UploadSession(1) as uploads:
+        assert Client("https://hub", "t").submit_async("val", bundle, uploads=uploads)["status"] == "pending"
+    assert sorted(sent) == [b"", b"data", b"p"]
+
+
+def test_an_empty_file_that_grew_is_a_change(bundle, monkeypatch):
+    (bundle / "empty").touch()
+    with UploadSession() as uploads:
+        uploads._prepare(bundle)
+        (bundle / "empty").write_bytes(b"x")
+        with pytest.raises(ValueError, match="bundle"):
+            uploads._prepare(bundle)
 
 
 @pytest.mark.parametrize("when", ["hashing", "planning", "uploading", "no_puts"])

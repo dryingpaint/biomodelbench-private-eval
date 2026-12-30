@@ -24,6 +24,8 @@ COPY src/bmb_eval /opt/bmb/bmb_eval
 ENV PYTHONPATH=/opt/bmb PYTHONDONTWRITEBYTECODE=1 \
     PATH=/usr/local/nvidia/bin:/usr/local/bin:/usr/bin:/bin \
     LD_LIBRARY_PATH=/usr/local/nvidia/lib64 BMB_ROOT=/run/tmp/bmb
+# Startup without a bucket skips the data readers. Verify the stream reader before publication.
+RUN python -B -c "from bmb_eval import sealed_stream"
 # No logs in production: Confidential Space refuses to redirect them unless the VM
 # runs the debug image, which providers' keys never open. The node reports fixed
 # status fields to the hub instead (bmb-hub status).

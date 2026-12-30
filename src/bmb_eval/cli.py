@@ -1242,6 +1242,21 @@ def cmd_synth(args) -> None:
 DRYRUN_PYTHON = Path("/opt/bmb/sandbox/bin/python")
 
 
+COMPILERS = re.compile(r"(.*-)?(cc|gcc|g\+\+|c\+\+|cpp|clang|clang\+\+|tcc|nvcc)(-[\d.]+)?|c\d\d(-gcc)?")
+
+
+def _path_without_compilers(folder: Path, python: str) -> str:
+    """A PATH with this machine's programs except C compilers, which the scoring image doesn't have:
+    torch.compile and triton work here and then fail there. The Python's own folder stays as it is:
+    a venv's python started through a link elsewhere loses its packages."""
+    folder.mkdir()
+    for d in (Path("/usr/local/bin"), Path("/usr/bin"), Path("/bin")):
+        for f in d.iterdir() if d.is_dir() else ():
+            if not COMPILERS.fullmatch(f.name) and not (folder / f.name).is_symlink():
+                (folder / f.name).symlink_to(f.absolute())
+    return os.pathsep.join([str(Path(python).parent), str(folder)])
+
+
 def cmd_dryrun(args) -> None:
     """Run predict + validate on synthetic inputs, unisolated, with full logs.
     For agents iterating on a bundle before spending a private evaluation.
@@ -1281,7 +1296,7 @@ def cmd_dryrun(args) -> None:
         nowhere = "http://127.0.0.1:9"      # the sandbox has no network
         env = {"PYTHONPATH": str(code), "PYTHONDONTWRITEBYTECODE": "1", "PIP_NO_INDEX": "1",
                "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HOME": str(home), "TMPDIR": str(home),
-               "PATH": os.pathsep.join([str(Path(python).parent), "/usr/local/bin", "/usr/bin", "/bin"]),
+               "PATH": _path_without_compilers(Path(tmp) / "bin", python),
                **{v: nowhere for v in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")},
                "no_proxy": "localhost,127.0.0.1"}
         lim = c.limits_for("test" if args.final else "validation")

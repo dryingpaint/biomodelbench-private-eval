@@ -125,6 +125,27 @@ def test_routes_share_one_hash_and_bounded_overlapping_puts(bundle, monkeypatch)
     assert peak == 2 and len(puts) == 154 and len(set(puts)) == 77
 
 
+def test_plain_submit_sends_files_in_parallel_and_retries_each(bundle, monkeypatch):
+    together, lock, tries = Barrier(2), Lock(), {}
+
+    def urlopen(req, timeout):
+        if req.method == "PUT":
+            with lock:
+                n = tries[req.full_url] = tries.get(req.full_url, 0) + 1
+            if n == 1:
+                together.wait(timeout=5)       # broken unless both files are being sent at once
+                raise URLError("reset")
+            req.data.read()
+            return reply(ok=True)
+        if req.full_url.endswith("/commit"):
+            assert sorted(tries.values()) == [2, 2]
+            return reply(submission_id="s", status="pending")
+        return reply(submission_id="s", uploads=plan(json.loads(req.data)["manifest"]))
+
+    monkeypatch.setattr(client.urllib.request, "urlopen", urlopen)
+    assert Client("https://hub", "token").submit_async("val", bundle)["status"] == "pending"
+
+
 @pytest.mark.parametrize("change", ["chmod", "rewrite", "replace", "remove", "add",
                                     "symlink", "directory_link", "root_link", "fifo"])
 def test_changed_tree_is_not_submitted(bundle, monkeypatch, change):

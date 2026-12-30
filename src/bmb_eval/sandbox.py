@@ -92,6 +92,10 @@ def check_mounts(entry: str, mounts: list[Mount], env: dict[str, str], batch_ok:
 
 ENGINES = ("docker", "podman")
 
+# PyTorch runs some plain GPU operations (a batched outer product, for one) through Triton
+# kernels, which need a C compiler. The images have none, so it uses its ordinary kernels.
+TORCH_ENV = {"TORCH_DISABLE_NATIVE_JIT": "1"}
+
 # What goes into the sandbox image; deploy/gcp/hub-deploy.sh stamps the image it
 # publishes with the same digest (label bmb.sandbox), so a node can tell when its
 # image is older than its code: the validator inside would then fail every run.
@@ -191,6 +195,7 @@ def container_cmd(engine: str, image: str, runtime: str | None, *, name: str, en
         "--hostname", "sandbox",
         "-e", "HOME=/tmp", "-e", "TMPDIR=/tmp", "-e", "PYTHONHASHSEED=0",
         "-e", "PYTHONDONTWRITEBYTECODE=1",
+        *[x for k, v in TORCH_ENV.items() for x in ("-e", f"{k}={v}")],
     ]
     # Math libraries start one thread per host CPU, not per allowed CPU: on a big
     # machine that alone can exceed the pid limit (OpenBLAS then crashes).
@@ -369,7 +374,7 @@ class BwrapSandbox:
             cmd += ["--ro-bind", str(m.host.resolve()), m.container]
         e = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp",
              "PYTHONHASHSEED": "0", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": "/opt/bmb",
-             "PIP_NO_INDEX": "1", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+             "PIP_NO_INDEX": "1", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", **TORCH_ENV,
              # No cgroups here: size math-library thread pools (and their buffers) to the limit.
              **{v: str(max(1, int(limits.cpus))) for v in
                 ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")},

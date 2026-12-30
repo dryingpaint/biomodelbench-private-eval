@@ -49,7 +49,7 @@ from pathlib import Path, PurePosixPath
 
 from . import audit
 from .contract import Limits
-from .sandbox import LOG_CAP, Mount, Result, SandboxLost, SandboxRefused, _bytes
+from .sandbox import LOG_CAP, TORCH_ENV, Mount, Result, SandboxLost, SandboxRefused, _bytes
 
 RUN = "/run/bmb"                  # launcher spec, stdin, stdout and stderr files in the sandbox
 CONTRACT = "/contract.json"
@@ -519,7 +519,7 @@ class ModalSandbox:
                 "env": {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": root + "/tmp" if root else "/tmp",
                         "TMPDIR": root + "/tmp" if root else "/tmp", "PYTHONHASHSEED": "0",
                         "PYTHONDONTWRITEBYTECODE": "1", "PIP_NO_INDEX": "1", "HF_HUB_OFFLINE": "1",
-                        "TRANSFORMERS_OFFLINE": "1",
+                        "TRANSFORMERS_OFFLINE": "1", **TORCH_ENV,
                         **{v: threads for v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")},
                         **{k: root + v for k, v in plan.env.items()}, **env},
                 "mirror": [{"src": root + at + "/.vol", "dst": root + at, "shared": root + SHARED_AT}

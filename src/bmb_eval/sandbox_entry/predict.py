@@ -52,6 +52,7 @@ import subprocess
 import sys
 import time
 import traceback
+from functools import lru_cache
 from pathlib import Path
 
 EXIT_DEPS = 12
@@ -143,8 +144,16 @@ def _predict_task(module, contract: dict, inputs_path: Path, inputs_dir: Path | 
     file_cols = [f["name"] for f in contract["inputs"] if f["type"] == "file"]
     batch_size = int(contract.get("prediction", {}).get("batch_size", 1024))
     inputs = pd.read_parquet(inputs_path, columns=input_names)
+
+    # A field can supply thousands of consecutive cells. Cache only joined
+    # path strings, never image contents or features across predictions.
+    def absolute(p):
+        return str(inputs_dir / p)
+
+    if contract.get("id") == "he_cell_protein_v1" and contract.get("version") == 7:
+        absolute = lru_cache(maxsize=32)(absolute)
     for c in file_cols:
-        inputs[c] = inputs[c].map(lambda p: str(inputs_dir / p) if isinstance(p, str) else p)
+        inputs[c] = inputs[c].map(lambda p: absolute(p) if isinstance(p, str) else p)
     parts = []
     for start in range(0, len(inputs), batch_size):
         batch = inputs.iloc[start:start + batch_size].reset_index(drop=True)

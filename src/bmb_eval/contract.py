@@ -575,9 +575,36 @@ def to_canonical(contract: Contract, ordered: pd.DataFrame) -> bytes:
             mask = s.isna().to_numpy()
             arrays[f.name] = s.where(~mask, _FILL[f.type]).to_numpy().astype(_DTYPES[f.type])
             arrays[f.name + "__null"] = mask.astype(np.bool_)
+    return _archive(arrays)
+
+
+def _archive(arrays: dict) -> bytes:
     buf = io.BytesIO()
     np.savez(buf, **arrays)
     return buf.getvalue()
+
+
+def validated_canonical(contract: Contract, preds: pd.DataFrame, inputs: pd.DataFrame) -> bytes:
+    """Reuse the checked matrix for Enable's common aligned Parquet output.
+    Leave all other layouts, including unordered rows, to the regular validator.
+    """
+    if (contract.id == "he_cell_protein_v1" and contract.version == 7
+            and contract.key == ["cell_key"] and len(contract.outputs) == 1
+            and contract.outputs[0].type == "vector" and contract.outputs[0].name == "expression"
+            and contract.outputs[0].length == 59 and not candidate_columns(contract)
+            and list(preds.columns) == ["cell_key", "expression"] and len(inputs)
+            and preds["cell_key"].equals(inputs["cell_key"])):
+        keys = [f for f in contract.inputs if f.name in contract.key]
+        field = contract.outputs[0]
+        rows = preds[field.name].tolist()
+        if (all(type(row) is np.ndarray and row.shape == (field.length,)
+                and row.dtype.kind in "fiu" for row in rows)
+                and not check_frame(keys, preds[contract.key], strict_columns=True, key=contract.key)):
+            matrix = np.asarray(rows, dtype=float)
+            if reason := _check_numbers(field, matrix):
+                raise invalid(field.name, reason)
+            return _archive({field.name: matrix})
+    return to_canonical(contract, validate_predictions(contract, preds, inputs))
 
 
 def _expected_arrays(contract: Contract) -> set[str]:

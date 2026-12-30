@@ -28,8 +28,7 @@ def main() -> None:
 
     from pathlib import Path
 
-    from bmb_eval.contract import (Contract, candidate_columns, invalid, to_canonical,
-                                   validate_predictions)
+    from bmb_eval.contract import Contract, candidate_columns, invalid, validated_canonical
     from bmb_eval.errors import EvalError
 
     contract = Contract.from_dict(json.loads(Path(os.environ["BMB_CONTRACT_FILE"]).read_text()),
@@ -53,11 +52,11 @@ def main() -> None:
             raise
         except Exception:
             raise invalid("*", "unreadable")
-        ordered = validate_predictions(contract, preds, input_keys)
+        canonical = validated_canonical(contract, preds, input_keys)
     except EvalError as e:
         sys.stdout.write(json.dumps(e.detail))
         sys.exit(EXIT_INVALID)
-    sys.stdout.buffer.write(to_canonical(contract, ordered))
+    sys.stdout.buffer.write(canonical)
 
 
 if __name__ == "__main__":

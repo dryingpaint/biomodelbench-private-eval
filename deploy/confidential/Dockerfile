@@ -22,6 +22,7 @@ COPY deploy/confidential/requirements.lock /tmp/requirements.lock
 RUN pip install --no-cache-dir --require-hashes --no-deps -r /tmp/requirements.lock \
  && rm /tmp/requirements.lock
 COPY src/bmb_eval /opt/bmb/bmb_eval
+RUN python -I -B /opt/bmb/bmb_eval/compiler_smoke.py cpu
 ENV PYTHONPATH=/opt/bmb PYTHONDONTWRITEBYTECODE=1 \
     PATH=/usr/local/nvidia/bin:/usr/local/bin:/usr/bin:/bin \
     LD_LIBRARY_PATH=/usr/local/nvidia/lib64 BMB_ROOT=/run/tmp/bmb

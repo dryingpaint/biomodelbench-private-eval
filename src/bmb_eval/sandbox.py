@@ -98,7 +98,7 @@ ENGINES = ("docker", "podman")
 # The lock pins every package the image installs, so the stamp names the image's
 # whole content, not just our code (tests/test_release.py keeps the lists in step).
 SANDBOX_FILES = ("sandbox/Dockerfile", "sandbox/requirements.txt", "sandbox/requirements.lock",
-                 "src/bmb_eval/__init__.py",
+                 "src/bmb_eval/__init__.py", "src/bmb_eval/compiler_smoke.py",
                  "src/bmb_eval/contract.py", "src/bmb_eval/errors.py",
                  "src/bmb_eval/sandbox_entry/__init__.py", "src/bmb_eval/sandbox_entry/predict.py",
                  "src/bmb_eval/sandbox_entry/validate.py", "src/bmb_eval/sandbox_entry/score.py")

@@ -29,6 +29,7 @@ RUN pip install --no-cache-dir --require-hashes --no-deps -r /tmp/requirements.l
  && rm /tmp/requirements.lock
 
 COPY src/bmb_eval /opt/bmb/bmb_eval
+RUN python -I -B /opt/bmb/bmb_eval/compiler_smoke.py cpu
 ENV PYTHONPATH=/opt/bmb PYTHONDONTWRITEBYTECODE=1 PIP_NO_INDEX=1 \
     HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 USER 65534:65534

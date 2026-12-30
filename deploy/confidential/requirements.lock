@@ -1686,6 +1686,10 @@ pygments==2.21.0 \
     # via
     #   -c sandbox/requirements.lock
     #   rich
+pynacl==1.6.2 \
+    --hash=sha256:22de65bb9010a725b0dac248f353bb072969c94fa8d6b1f34b87d7953cf7bbe4 \
+    --hash=sha256:8a66d6fb6ae7661c58995f9c6435bda2b1e68b54b598a6a10247bfcdadac996c
+    # sealed bundle reader; CPython stable-ABI wheels for Linux x86_64
 pyseccomp==0.1.2 \
     --hash=sha256:0d54efacf71bda4bdfd21233f5444b730cbecf593d602f796e6412a8682258bd \
     --hash=sha256:19177748e1202603ca4b2c41d728916402c018c4fee49dca1e3568ea218b7c23

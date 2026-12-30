@@ -1,6 +1,7 @@
 """Shared test helpers."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -33,3 +34,12 @@ def _any_free_disk(monkeypatch):
     monkeypatch.setattr(cli, "MIN_FREE_GB", 0)
     # Nodes keep min_free_gb free before taking work; tests use whatever disk they run on.
     monkeypatch.setattr(config, "default_min_free_gb", lambda blob_dir: 0)
+
+
+def pytest_collection_modifyitems(items):
+    """CI runs the tests on several machines: TEST_PART=1/4 is every fourth test, from the second."""
+    if part := os.environ.get("TEST_PART"):
+        i, n = map(int, part.split("/"))
+        if not 0 <= i < n:
+            raise ValueError(f"TEST_PART={part}")
+        items[:] = items[i::n]

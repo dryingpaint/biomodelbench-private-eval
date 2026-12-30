@@ -7,6 +7,10 @@ jobs:
   pytest:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]   # of 4: together, every test once
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -14,3 +18,5 @@ jobs:
         run: uv sync --all-extras --python 3.12
       - name: Test
         run: uv run pytest -q
+        env:
+          TEST_PART: ${{ matrix.part }}/4

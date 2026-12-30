@@ -504,8 +504,6 @@ def approved_image(store, pointers, node_id):
                     "SELECT version,files FROM enrollments WHERE task=? AND used_by=? AND extra=0",
                     (enable_shared.TASK, node_id)))):
             raise ValueError("Shared dispatch requires the original Enable binding and a reviewed release.")
-        if enable_shared.other_work(store):
-            raise ValueError("Other scoring work is waiting or running; defer Enable launch.")
         return current
     if history and history["digest"] == wanted and history["pilot_task"]==isolated["task"]:
         return history
@@ -531,7 +529,7 @@ def due(store, now: float | None = None, digest: str | None = None) -> list[tupl
         isolated = store.setting("sealed_isolation:"+nid)
         if isolated:
             current = store.setting("sealed_pilot:" + isolated["task"]) or {}
-            if current.get("upload_only") or (current.get("shared_enable_v6") and enable_shared.other_work(store)):
+            if current.get("upload_only"):
                 continue
         desired = (json.loads(ptr).get("digest") if isolated
                    else (default_image(store, json.loads(ptr)) or {}).get("digest", digest))

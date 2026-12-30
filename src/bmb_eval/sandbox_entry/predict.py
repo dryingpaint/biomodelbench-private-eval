@@ -52,7 +52,7 @@ import subprocess
 import sys
 import time
 import traceback
-from pathlib import Path
+from pathlib import Path, PosixPath
 
 EXIT_DEPS = 12
 EXIT_IMPORT = 10
@@ -134,6 +134,31 @@ def _load_module(bundle: Path):
     return module
 
 
+def _file_paths(paths, inputs_dir: Path | None):
+    """Prefix simple, relative file names in bulk without changing model-visible batches."""
+    import numpy as np
+    import pandas as pd
+
+    # Only when literal concatenation equals pathlib joining and map would infer
+    # the same Arrow string dtype. Keep pathlib semantics for the entire column
+    # if any value needs normalization, is absolute, is null, etc.
+    simple = r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*"
+    if (type(inputs_dir) is PosixPath and inputs_dir.is_absolute()
+            and str(inputs_dir).isascii() and not str(inputs_dir).endswith("/")
+            and isinstance(paths, pd.Series) and len(paths) >= 256
+            and isinstance(paths.dtype, pd.StringDtype) and paths.dtype.storage == "pyarrow"
+            and paths.dtype.na_value is np.nan and paths.dtype == pd.Series(["x"]).dtype
+            and paths.str.fullmatch(simple, na=False).all()):
+        joined = str(inputs_dir) + "/" + paths
+        # Unlike map, Arrow concatenation can retain Parquet row-group boundaries.
+        chunks = joined.array.__arrow_array__()
+        if chunks.num_chunks > 1:
+            values = pd.array(chunks.combine_chunks(), dtype=paths.dtype)
+            return pd.Series(values, index=paths.index, name=paths.name)
+        return joined
+    return paths.map(lambda p: str(inputs_dir / p) if isinstance(p, str) else p)
+
+
 def _predict_task(module, contract: dict, inputs_path: Path, inputs_dir: Path | None):
     """Predictions for one task's inputs, as a DataFrame of key + output columns."""
     import pandas as pd
@@ -144,7 +169,7 @@ def _predict_task(module, contract: dict, inputs_path: Path, inputs_dir: Path | 
     batch_size = int(contract.get("prediction", {}).get("batch_size", 1024))
     inputs = pd.read_parquet(inputs_path, columns=input_names)
     for c in file_cols:
-        inputs[c] = inputs[c].map(lambda p: str(inputs_dir / p) if isinstance(p, str) else p)
+        inputs[c] = _file_paths(inputs[c], inputs_dir)
     parts = []
     for start in range(0, len(inputs), batch_size):
         batch = inputs.iloc[start:start + batch_size].reset_index(drop=True)

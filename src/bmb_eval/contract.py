@@ -592,6 +592,8 @@ def validated_canonical(contract: Contract, preds: pd.DataFrame, inputs: pd.Data
             and contract.key == ["cell_key"] and len(contract.outputs) == 1
             and contract.outputs[0].type == "vector" and contract.outputs[0].name == "expression"
             and contract.outputs[0].length == 59 and not candidate_columns(contract)
+            and isinstance(inputs.index, pd.RangeIndex) and inputs.index.name is None
+            and isinstance(preds.index, pd.RangeIndex) and preds.index.name is None
             and list(preds.columns) == ["cell_key", "expression"] and len(inputs)
             and preds["cell_key"].equals(inputs["cell_key"])):
         keys = [f for f in contract.inputs if f.name in contract.key]

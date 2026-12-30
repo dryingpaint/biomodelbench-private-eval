@@ -82,7 +82,7 @@ def test_fallback_preserves_input_order(change, monkeypatch):
     assert c.validated_canonical(contract, data, keys) == expected and calls == [True]
 
 
-def test_field_cache_is_per_prediction_and_preserves_batches(tmp_path):
+def test_field_paths_preserve_batches_and_object_identity(tmp_path):
     contract, _, _ = fixture()
     contract.batch_size = 2
     contract.inputs.append(c.Field(name="he_rgb", type="file"))
@@ -95,8 +95,10 @@ def test_field_cache_is_per_prediction_and_preserves_batches(tmp_path):
         batches.append(df.he_rgb.tolist())
         return np.zeros((len(df), 59))
 
-    for folder in (tmp_path / "first", tmp_path / "second"):
-        out = _predict_task(SimpleNamespace(predict=predict), contract.public(), path, folder)
-        assert out.cell_key.tolist() == list("abcde")
-        x, y = str(folder / "x"), str(folder / "y")
-        assert batches[-3:] == [[x, x], [x, y], [x]]
+    with pd.option_context("mode.string_storage", "python"):
+        for folder in (tmp_path / "first", tmp_path / "second"):
+            out = _predict_task(SimpleNamespace(predict=predict), contract.public(), path, folder)
+            assert out.cell_key.tolist() == list("abcde")
+            x, y = str(folder / "x"), str(folder / "y")
+            assert batches[-3:] == [[x, x], [x, y], [x]]
+            assert batches[-3][0] is not batches[-3][1]

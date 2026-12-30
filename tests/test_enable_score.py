@@ -88,6 +88,22 @@ def test_incomplete_answers(contract, tmp_path):
                             _answers(tmp_path))
 
 
+@pytest.mark.parametrize("which", ["predictions", "answers"])
+def test_ambiguous_answer_join(contract, tmp_path, which):
+    preds = pd.DataFrame({"cell_key": ["a"]})
+    path = _answers(tmp_path)
+    if which == "answers":
+        answers = pd.read_parquet(path)
+        answers.index.name = "cell_key"
+        answers.to_parquet(path, index=None)
+    else:
+        preds.index.name = "cell_key"
+    with pytest.raises(ValueError, match="ambiguous"):
+        preds.merge(pd.read_parquet(path), on="cell_key", how="inner", validate="one_to_one")
+    with pytest.raises(ValueError, match="ambiguous"):
+        score._join_answers(contract, preds, path)
+
+
 def test_key_dtype_and_pandas_metadata(contract, tmp_path):
     path = _answers(tmp_path)
     frame = pd.read_parquet(path)

@@ -48,11 +48,14 @@ def _enable_join(contract, preds, path):
     if (contract.key != ["cell_key"] or not contract.split or not contract.split.by_column
             or len(contract.outputs) != 1 or contract.outputs[0].type != "vector"
             or contract.outputs[0].length != 59 or preds.empty
+            or "cell_key" in preds.index.names
             or preds.cell_key.dtype != pd.Series(["key"]).dtype
             or pd.api.types.infer_dtype(preds.cell_key) != "string"):
         return None
     with pq.ParquetFile(path) as source:
         schema = source.schema_arrow
+        if (schema.pandas_metadata or {}).get("index_columns"):
+            return None
         if (schema.names != [f.name for f in contract.answers] or len(schema) < 2
                 or schema.names[0] != "cell_key" or contract.answers[0].type != "string"
                 or not all(_supported(f, s.type) for f, s in zip(contract.answers, schema))):

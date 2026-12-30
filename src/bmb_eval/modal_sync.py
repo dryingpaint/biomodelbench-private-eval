@@ -315,7 +315,8 @@ def _verify_cache_path(cfg) -> Path:
     return modal_dir(cfg) / "verified.json"
 
 
-def verify(cfg, modal_mod=None, max_age_s: float | None = None, stop=lambda: False) -> dict[str, str]:
+def verify(cfg, modal_mod=None, max_age_s: float | None = None, stop=lambda: False,
+           pause_s: float = 0) -> dict[str, str]:
     """Each volume's files (paths and sizes) against the local manifest: catches a
     volume changed on Modal behind the manifest's back. The problems by task (ALL: every
     task), {} when every volume matches.
@@ -324,8 +325,10 @@ def verify(cfg, modal_mod=None, max_age_s: float | None = None, stop=lambda: Fal
     matched within max_age_s (with these same files) isn't listed again, so a check cut
     short by rate limits, or by stop() turning true, resumes where it stopped. (Python
     waits for these threads before it exits: without stop, an idle node that had just
-    started checking 610 volumes took 164 s to stop, 2026-12-27.) Raises ModalCheckError
-    when some volume couldn't be listed and no listing showed a difference (real drift wins)."""
+    started checking 610 volumes took 164 s to stop, 2026-12-27.) Each thread waits
+    pause_s before each listing: 618 volumes at full speed used up Modal's listing rate, and
+    models being staged were refused (2026-12-30). Raises ModalCheckError when some volume
+    couldn't be listed and no listing showed a difference (real drift wins)."""
     import time
     from concurrent.futures import ThreadPoolExecutor
     m = modal_mod or modal_backend.import_modal(cfg.modal)
@@ -348,6 +351,9 @@ def verify(cfg, modal_mod=None, max_age_s: float | None = None, stop=lambda: Fal
 
     def check(item):
         name, files = item
+        until = time.time() + pause_s
+        while not stop() and (left := until - time.time()) > 0:
+            time.sleep(min(left, 0.5))
         try:
             have = _listing(m.Volume.from_name(name, environment_name=cfg.modal.environment), name, stop)
         except ModalCheckError as e:

@@ -14,7 +14,7 @@ import pytest
 import yaml
 
 import fake_modal
-from bmb_eval import approval, cli, modal_backend, modal_sync
+from bmb_eval import approval, cli, modal_backend, modal_sync, node
 from bmb_eval.bundle import pack_dir
 from bmb_eval.client import Client
 from bmb_eval.config import Config
@@ -54,6 +54,7 @@ def modal_connected(hub, provider_files, tmp_path, fm, monkeypatch):  # noqa: F8
     data, _ = provider_files
     cfg_path = _modal_node(tmp_path / "mnode")
     monkeypatch.setattr(cli, "_selftest", lambda *a, **k: 0)   # the attacks need real isolation
+    monkeypatch.setattr(node, "MODAL_VERIFY_PAUSE_S", 0)
     code, _ = store.add_enrollment(_split_task(tmp_path, final_limits="gpus: 8"))
     cfg = _connect(cfg_path.parent, url, code, data)
     return cfg, store, url, Client(url, store.add_agent("agent-modal")), fm
@@ -933,6 +934,20 @@ def test_rate_limited_listings_are_retried_and_paced(modal_connected, monkeypatc
     fm.rate_limit = 5                                      # a burst of rate limits, then answers
     assert modal_sync.verify(cfg, max_age_s=0) == {}
     assert fm.rate_limit == 0 and peak[0] <= modal_sync.LIST_CONCURRENCY
+
+
+def test_the_nodes_volume_check_leaves_listings_to_the_evaluations(modal_connected, monkeypatch):
+    cfg, *_ = modal_connected
+    monkeypatch.setattr(modal_sync, "LIST_CONCURRENCY", 1)
+    monkeypatch.setattr(node, "MODAL_VERIFY_PAUSE_S", 0.3)
+    (modal_backend.modal_dir(cfg) / "verified.json").unlink(missing_ok=True)
+    at, real = [], fake_modal.FakeVolume.listdir
+    monkeypatch.setattr(fake_modal.FakeVolume, "listdir",
+                        lambda self, *a, **k: (at.append(time.time()), real(self, *a, **k))[1])
+    w = Worker(cfg)
+    assert w.accepting()                                   # not held up by the paced check
+    w._verify_thread.join(30)
+    assert len(at) > 1 and all(b - a >= 0.3 for a, b in zip(at, at[1:]))
 
 
 def test_a_cut_short_verification_resumes_and_real_drift_still_counts(modal_connected, monkeypatch):

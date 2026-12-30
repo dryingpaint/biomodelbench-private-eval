@@ -47,6 +47,7 @@ HUB_ALERT_AFTER = 60   # consecutive failed hub calls (~5 minutes) before alerti
 MAX_INFRA_REQUEUES = 2
 INFRA_BACKOFF_S = (60, 300, 900, 1800)   # no new work for this long after each lost sandbox in a row
 MODAL_VERIFY_S = 3600  # full check of a Modal node's volumes against its manifest
+MODAL_VERIFY_PAUSE_S = 8   # before each listing in each of its 4 threads: 618 volumes in 20 minutes
 MODAL_DRIFT_S = 300    # the manifest on Modal against the approved one (one API call)
 MODAL_DRIFT_RETRY_S = 60   # sooner while drifted, to notice the fix
 MODAL_CHECK_BACKOFF_S = (60, 120, 300, 600, 1800)   # after checks Modal couldn't answer
@@ -473,7 +474,8 @@ class Worker:
             try:
                 # Volumes listed in the last half hour (a check cut short) aren't listed again.
                 self._verify_drift = modal_sync.verify(cfg, max_age_s=MODAL_VERIFY_S / 2,
-                                                       stop=lambda: self._draining is not None)
+                                                       stop=lambda: self._draining is not None,
+                                                       pause_s=MODAL_VERIFY_PAUSE_S)
                 if self._verify_drift:
                     self._accepting = (0.0, False)   # take none of their jobs from the next step on
             except modal_sync.ModalCheckError as e:

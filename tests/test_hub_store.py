@@ -629,6 +629,63 @@ def test_receipt_during_takeover_signing_cancels_the_handout(stranded, monkeypat
     assert _row(store, "f1")[:2] == ("done", "node_1")
 
 
+def test_claim_delayed_after_authentication_is_not_already_abandoned(hub, monkeypatch):
+    from types import SimpleNamespace
+    from bmb_eval import sealed_launcher as vm
+
+    store, url, *_ = hub
+    _serve_tasks(store, "t")
+    store.add_agent("a1")
+    store.q("UPDATE nodes SET confidential='{}' WHERE id='node_1'")
+    _queue(store, "job")
+    start = time.time()
+    claimed = start + vm.OFFLINE_S + 3
+    times = iter([start])
+    monkeypatch.setattr(hub_mod, "time", SimpleNamespace(time=lambda: next(times, claimed)))
+    _take(url, NODE_SECRET, "job")
+    assert store.q("SELECT assigned FROM submissions WHERE id='job'", one=True) == (claimed,)
+    assert vm.reclaim(store, claimed + 1) == 0
+    assert vm.reclaim(store, claimed + vm.OFFLINE_S) == 0
+    assert vm.reclaim(store, claimed + vm.OFFLINE_S + 1) == 1
+
+
+@pytest.mark.parametrize("rewind", [0, 1])
+def test_clock_reversal_during_signing_cannot_duplicate_a_handout(hub, monkeypatch, rewind):
+    from types import SimpleNamespace
+
+    store, url, *_ = hub
+    _serve_tasks(store, "t")
+    store.add_agent("a1")
+    _queue(store, "job")
+    _queue(store, "other")
+    now = t = time.time()
+    monkeypatch.setattr(hub_mod, "time", SimpleNamespace(time=lambda: now))
+    sign = hub_mod.sign_all
+    events = []
+
+    def stalled(*args, **kwargs):
+        nonlocal now
+        links = sign(*args, **kwargs)
+        if not events:
+            events.append("stalled")
+            now = t + 1
+            _hello(url, NODE_SECRET)
+            assert _row(store, "job") == ("queued", None, None)
+            now = t - rewind
+            # A repeated or older clock tick cannot recycle the original
+            # assignment, but it must not block another eligible submission.
+            events.append(_req(url, "/v1/node/next", NODE_SECRET)[1]["submission_id"])
+            events.append(_req(url, "/v1/node/next", NODE_SECRET)[0])
+        return links
+
+    monkeypatch.setattr(hub_mod, "sign_all", stalled)
+    assert _req(url, "/v1/node/next", NODE_SECRET)[0] == 204
+    assert events == ["stalled", "other", 204]
+    now = t + 2
+    _take(url, NODE_SECRET, "job")
+    assert _req(url, "/v1/node/next", NODE_SECRET)[0] == 204
+
+
 def test_a_recorded_result_is_not_work_even_if_pre_upgrade_state_says_queued(hub):
     from bmb_eval import sealed_launcher
 

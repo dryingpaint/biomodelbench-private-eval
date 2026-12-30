@@ -86,7 +86,11 @@ STALL_S = 3600          # a code used this long ago whose setup never finished i
 # new one. Never of a task a sealed node serves.
 # A pre-upgrade recovery race could leave a result on a queued row. Preserve
 # that evidence for reconciliation; never dispatch or replace it automatically.
-CLAIMABLE = """s.result IS NULL AND (s.status='queued' OR (s.status='assigned' AND s.node_id <> t.node_id
+# An ordinary assignment retains its timestamp on requeue. It is also
+# checked after link signing. Don't reuse that claim on a tied or rewound
+# clock; let other jobs proceed without inventing a new quota timestamp.
+CLAIMABLE = """s.result IS NULL AND (s.assigned IS NULL OR s.assigned < ?)
+    AND (s.status='queued' OR (s.status='assigned' AND s.node_id <> t.node_id
     AND s.node_id IN (SELECT d.node_id FROM node_tasks d JOIN nodes n ON n.id = d.node_id
                       WHERE d.task = s.task AND n.last_seen < ?)
     AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = t.node_id AND n.accepting
@@ -1883,14 +1887,19 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                         "FROM submissions s JOIN node_tasks t ON t.task = s.task WHERE t.node_id=? "
                         "AND " + CLAIMABLE + where + TURNS + " LIMIT 1) "
                         "RETURNING id, task, agent, manifest_id, split, kind, group_id",
-                        (node, now, node, dead, *args)).fetchall()
+                        (node, now, node, now, dead, *args)).fetchall()
                 if rows:
+                    # Authentication may predate a stalled write lock. A new
+                    # assignment proves liveness at the claim, not just at
+                    # request arrival. Never rewind a newer heartbeat.
+                    db.execute("UPDATE nodes SET last_seen=? WHERE id=? AND "
+                               "(last_seen IS NULL OR last_seen < ?)", (now, node, now))
                     # What a node that batches families may claim with it, counted now: a
                     # family's jobs are queued together when it is committed.
                     siblings = db.execute(
                         "SELECT COUNT(*) FROM submissions s JOIN node_tasks t ON t.task = s.task "
                         "WHERE t.node_id=? AND " + CLAIMABLE + " AND s.manifest_id=? AND s.split=? "
-                        "AND s.agent=?", (node, dead, rows[0][3], rows[0][4], rows[0][2])).fetchone()[0]
+                        "AND s.agent=?", (node, now, dead, rows[0][3], rows[0][4], rows[0][2])).fetchone()[0]
                     elsewhere = store.used_elsewhere(db, node, rows[0][1], rows[0][2], rows[0][5])
             if not rows:
                 return self._send(204)

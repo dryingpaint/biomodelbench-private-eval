@@ -114,8 +114,18 @@ def _stream_idle_exit_s() -> int:
     return value if value > 0 else STREAM_IDLE_EXIT_S
 
 
+def _enable_idle_exit_s() -> int:
+    """Optional longer idle window for the shared Enable queue only, never an extra VM."""
+    default = _stream_idle_exit_s()
+    raw = os.environ.get("BMB_ENABLE_IDLE_EXIT_S", "")
+    if not (1 <= len(raw) <= 5 and raw.isascii() and raw.isdecimal()):
+        return default
+    value = int(raw)
+    return value if default < value <= 8 * 3600 else default
+
+
 def instance_body(name: str, zone: str, model: str, project: str, conf: dict, pointers: dict,
-                  network: str | None = None) -> dict:
+                  network: str | None = None, *, enable_queue: bool = False) -> dict:
     streaming = conf.get("bundle_format") in (2, 3)
     meta = {"tee-image-reference": conf["image"], "tee-restart-policy": "Never",
             "tee-install-gpu-driver": "true",
@@ -125,7 +135,7 @@ def instance_body(name: str, zone: str, model: str, project: str, conf: dict, po
             # Where the release signatures are, for providers whose rule trusts the release key.
             **({"tee-signed-image-repos": conf["signed_repo"]} if conf.get("signed_repo") else {})}
     if streaming:
-        meta["tee-env-BMB_IDLE_EXIT_S"] = str(_stream_idle_exit_s())
+        meta["tee-env-BMB_IDLE_EXIT_S"] = str(_enable_idle_exit_s() if enable_queue else _stream_idle_exit_s())
     sched = {"onHostMaintenance": "TERMINATE", "provisioningModel": model, "automaticRestart": False,
              "instanceTerminationAction": "DELETE"}
     extra = {}
@@ -267,7 +277,8 @@ def _enable_delete(url, zone, target) -> bool:
 
 
 def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
-           start_at: int = 0, network: str | None = None, *, enable_target: dict | None = None) -> dict:
+           start_at: int = 0, network: str | None = None, *, enable_target: dict | None = None,
+           queued: bool = False) -> dict:
     """(Re)create a sealed node's VM wherever there's capacity, trying PLACES from
     `start_at`. Returns {zone, model, place} or {error}, or {state: "waiting"} if
     a VM (or a Flex-start request still waiting for capacity) already exists.
@@ -331,7 +342,7 @@ def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
         try:
             initial = _call("POST", endpoint,
                             instance_body(name, zone, model, project, conf, {**pointers, "BMB_NODE_ID": node_id},
-                                          network))
+                                          network, enable_queue=shared and queued))
             op = _enable_wait(initial, zone) if shared else _wait(initial)
         except (OSError, ValueError, AttributeError, KeyError, TypeError):
             if not shared:
@@ -555,7 +566,7 @@ def _launch_due(store, nid, ptr):
         store.set_setting(f"sealed_launch:{nid}", {"at":time.time(),"error":str(e), **carry})
         return
     res = launch(nid, ptr, selected, start_at=start, network=store.setting("sealed_network"),
-                 enable_target=prev.get("enable_target"))
+                 enable_target=prev.get("enable_target"), queued=True)
     store.set_setting(f"sealed_launch:{nid}", {"at": time.time(), **res,
                                                **({"shared_enable_v6":True} if selected.get("shared_enable_v6") else {}),
                                                **({"pilot_project":selected.get("pilot_project")}

@@ -126,6 +126,49 @@ def test_other_providers_waiting_work_does_not_hold_up_launch(store):
     assert {nid for nid, _ in vm.due(store)} == {e.NODE,"sealed_other"}
 
 
+@pytest.mark.parametrize("configured,expected", [
+    (None, 2700), ("", 2700), ("0", 2700), ("1800", 2700), ("2700", 2700),
+    ("-1", 2700), (" 3600", 2700), ("１２０００", 2700), ("1.5", 2700),
+    ("3600", 3600), ("28800", 28800), ("28801", 2700), ("5" * 5000, 2700),
+])
+def test_queue_idle_opt_in_only_changes_new_enable_idle_field(store, monkeypatch, configured, expected):
+    e.set_mode(store, "activate")
+    monkeypatch.delenv("BMB_STREAM_IDLE_EXIT_S", raising=False)
+    monkeypatch.delenv("BMB_ENABLE_IDLE_EXIT_S", raising=False)
+    if configured is not None:
+        monkeypatch.setenv("BMB_ENABLE_IDLE_EXIT_S", configured)
+    monkeypatch.setattr(vm, "_project", lambda: e.PROJECT)
+    posts = []
+
+    def cloud(method, url, body=None):
+        if method == "GET":
+            return {"error": {"code": 404}}
+        assert method == "POST"
+        posts.append(body)
+        return {"status": "DONE", "operationType": "insert", "targetId": "17"}
+
+    monkeypatch.setattr(vm, "_call", cloud)
+    assert vm.due(store) == []  # the setting alone never requests a machine
+    store.q("INSERT INTO submissions(id,agent,task,created,status,manifest_id) "
+            "VALUES ('s','a',?,1,'queued','m')", (e.TASK,))
+    [(node, ptr)] = vm.due(store)
+    vm._launch_due(store, node, ptr)
+    [body] = posts
+    zone, model = vm.PLACES[0]
+    manual = vm.instance_body(vm.instance_name(e.NODE), zone, model, e.PROJECT, e.ACTIVE,
+                              {**e.POINTERS, "BMB_NODE_ID": e.NODE})
+    entry, = [x for x in manual["metadata"]["items"] if x["key"] == "tee-env-BMB_IDLE_EXIT_S"]
+    assert entry["value"] == "2700"
+    entry["value"] = str(expected)
+    assert body == manual
+
+
+def test_warm_override_cannot_shorten_a_longer_stream_default(monkeypatch):
+    monkeypatch.setenv("BMB_STREAM_IDLE_EXIT_S", "12600")
+    monkeypatch.setenv("BMB_ENABLE_IDLE_EXIT_S", "7200")
+    assert vm._enable_idle_exit_s() == 12600
+
+
 def test_vm_uses_only_enrolled_metadata_and_identity(store,monkeypatch):
     e.set_mode(store,"activate")
     conf=vm.approved_image(store,e.POINTERS,e.NODE)

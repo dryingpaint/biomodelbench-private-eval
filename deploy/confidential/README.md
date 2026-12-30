@@ -125,6 +125,21 @@ the node), or fixed-vector outputs guaranteed to exceed the task budget.
 Confirm inference, compressor scratch, memory, scorer timeout and prediction
 limits separately: a successful upload is not a successful evaluation.
 
+For repeated submissions to the approved shared Enable worker, an operator can
+opt in to a longer idle window on the Hub service with `BMB_ENABLE_IDLE_EXIT_S`
+(whole seconds, e.g. `28800` for 8 hours). Leave it unset unless extra idle GPU
+time and retention have been approved. Values no larger than the normal streaming
+window, malformed values, or values above 8 hours use the ordinary window.
+It affects future automatic placements for that exact enrollment (including
+finals) while configured, not a running worker, a manual launch, the one-shot
+baseline, or any other provider. It never shortens a longer streaming default.
+Decrypted data already loaded in the protected worker stays in memory for its
+lifetime. Each completed job resets the idle timer; this is **not** a total
+spending or data-retention cap.
+Remove the setting for future placements to revert. An idle worker can still
+be preempted. This avoids another cold start for nearby submissions; it neither
+accelerates inference nor increases concurrency.
+
 Offline load probe (synthetic only, needs about 56 GiB free):
 `python deploy/confidential/probe/large_bundle.py --gib 24`.
 Before rollout, run the same workflow against the simulator provider in GCP

@@ -1891,9 +1891,11 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 if rows:
                     # Authentication may predate a stalled write lock. A new
                     # assignment proves liveness at the claim, not just at
-                    # request arrival. Never rewind a newer heartbeat.
-                    db.execute("UPDATE nodes SET last_seen=? WHERE id=? AND "
-                               "(last_seen IS NULL OR last_seen < ?)", (now, node, now))
+                    # request arrival. If an earlier inventory has a later
+                    # wall time, break its equality guard as for a tied
+                    # check-in; it cannot describe this just-claimed job.
+                    db.execute("UPDATE nodes SET last_seen=CASE WHEN last_seen>? THEN last_seen+0.000001 "
+                               "ELSE ? END WHERE id=?", (now, now, node))
                     # What a node that batches families may claim with it, counted now: a
                     # family's jobs are queued together when it is committed.
                     siblings = db.execute(

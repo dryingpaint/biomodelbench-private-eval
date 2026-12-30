@@ -686,6 +686,35 @@ def test_clock_reversal_during_signing_cannot_duplicate_a_handout(hub, monkeypat
     assert _req(url, "/v1/node/next", NODE_SECRET)[0] == 204
 
 
+def test_delayed_empty_inventory_cannot_release_a_new_job_after_clock_reversal(hub, monkeypatch):
+    from types import SimpleNamespace
+
+    store, url, *_ = hub
+    _serve_tasks(store, "t")
+    store.add_agent("a1")
+    _queue(store, "fresh")
+    t = time.time()
+    now = t + 2
+    monkeypatch.setattr(hub_mod, "time", SimpleNamespace(time=lambda: now))
+    send, events = store.q, []
+
+    def interleave(sql, args=(), one=False):
+        nonlocal now
+        if sql.startswith("UPDATE submissions SET status='queued'") and not events:
+            now = t + 1
+            events.append(_take(url, NODE_SECRET, "fresh"))
+        return send(sql, args, one)
+
+    monkeypatch.setattr(store, "q", interleave)
+    _hello(url, NODE_SECRET, held=[])
+    assert len(events) == 1
+    now = t + 4
+    assert _req(url, "/v1/node/next", NODE_SECRET)[0] == 204
+    assert _row(store, "fresh") == ("assigned", "node_1", None)
+    _hello(url, NODE_SECRET, held=["fresh"])
+    assert _row(store, "fresh") == ("assigned", "node_1", None)
+
+
 def test_a_recorded_result_is_not_work_even_if_pre_upgrade_state_says_queued(hub):
     from bmb_eval import sealed_launcher
 

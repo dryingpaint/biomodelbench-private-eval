@@ -52,8 +52,3 @@ def set_mode(store, mode):
             current = ACTIVE if mode == "activate" else INTAKE
             db.execute("UPDATE settings SET value=? WHERE key=?", (json.dumps(current), SETTING))
     return "shared scoring enabled" if current == ACTIVE else "upload only"
-
-
-def other_work(store):
-    return bool(store.q("SELECT 1 FROM submissions WHERE task<>? AND status IN ('queued','assigned') LIMIT 1",
-                        (TASK,), one=True))

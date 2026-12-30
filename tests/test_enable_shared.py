@@ -85,12 +85,14 @@ def test_rejects_drift_on_activation_and_dispatch(store,drift):
         vm.approved_image(store,ptr,e.NODE)
 
 
-def test_competing_job_delays_launch(store):
+def test_other_providers_waiting_work_does_not_hold_up_launch(store):
     e.set_mode(store,"activate")
-    store.q("INSERT INTO submissions(id,agent,task,created,status,manifest_id) VALUES ('s','a','other',0,'queued','m')")
-    with pytest.raises(ValueError,match="defer"):
-        vm.approved_image(store,e.POINTERS,e.NODE)
-    assert store.q("SELECT status FROM submissions") == [("queued",)]
+    store.q("INSERT INTO nodes(id,name,secret_sha256,created,confidential) VALUES ('sealed_other','s','u',0,'{}')")
+    store.q("INSERT INTO node_tasks VALUES ('other','sealed_other',NULL)")
+    for sid, task in (("s","other"),("mine",e.TASK)):
+        store.q("INSERT INTO submissions(id,agent,task,created,status,manifest_id) VALUES (?,'a',?,0,'queued','m')", (sid,task))
+    assert vm.approved_image(store,e.POINTERS,e.NODE) == e.ACTIVE
+    assert {nid for nid, _ in vm.due(store)} == {e.NODE,"sealed_other"}
 
 
 def test_vm_uses_only_enrolled_metadata_and_identity(store,monkeypatch):

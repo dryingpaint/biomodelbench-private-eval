@@ -91,6 +91,12 @@ CLAIMABLE = """(s.status='queued' OR (s.status='assigned' AND s.node_id <> t.nod
                 AND s.task NOT IN (SELECT key FROM json_each(COALESCE(n.blocked, '{}'), '$.tasks')))
     AND NOT EXISTS (SELECT 1 FROM node_tasks d JOIN nodes n ON n.id = d.node_id WHERE d.task = s.task
                     AND (n.confidential IS NOT NULL OR n.name LIKE 'sealed-%'))))"""
+# Which job a node takes first. A sealed node runs one at a time, so there the attempt whose last
+# turn on the node is longest ago goes first: one run's burst of submissions doesn't hold up the
+# others. Then, and on every other node, the oldest job.
+TURNS = """ ORDER BY CASE WHEN EXISTS (SELECT 1 FROM nodes n WHERE n.id = t.node_id AND n.confidential IS NOT NULL)
+    THEN (SELECT MAX(b.assigned) FROM submissions b WHERE b.agent = s.agent AND b.node_id = t.node_id) END,
+    s.created"""
 # What a failed connect may report: its step and a fixed reason, plus an exception's
 # class name for unexpected errors. Never data, paths or error text.
 SETUP_STEPS = {"start", "gcloud_check", "fetch_task", "sandbox_image", "data_check",
@@ -1779,7 +1785,7 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 rows = db.execute(
                     "UPDATE submissions SET status='assigned', node_id=?, assigned=? WHERE id = (SELECT s.id "
                     "FROM submissions s JOIN node_tasks t ON t.task = s.task WHERE t.node_id=? "
-                    "AND " + CLAIMABLE + where + " ORDER BY s.created LIMIT 1) "
+                    "AND " + CLAIMABLE + where + TURNS + " LIMIT 1) "
                     "RETURNING id, task, agent, manifest_id, split, kind, group_id",
                     (node, now, node, dead, *args)).fetchall()
                 if rows:

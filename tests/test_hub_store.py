@@ -554,6 +554,23 @@ def test_two_nodes_claiming_at_once_never_both_see_the_last_slot_free(hub):
     assert sorted(i + n for got in seen.values() for i, n in enumerate(got)) == list(range(20))
 
 
+@pytest.mark.parametrize("sealed, order", [(True, ["a0", "b0", "c0", "a1", "b1", "a2"]),
+                                           (False, ["a0", "a1", "a2", "b0", "b1", "c0"])])
+def test_runs_take_turns_on_a_sealed_node_only(hub, sealed, order):
+    store, url, *_ = hub
+    _serve_tasks(store, "t")
+    if sealed:
+        store.q("UPDATE nodes SET confidential='{}' WHERE id='node_1'")
+    store.q("INSERT INTO manifests VALUES ('m',?)", (json.dumps({"files": []}),))
+    for n, sid in enumerate(["a0", "a1", "a2", "b0", "b1", "c0"]):
+        store.q("INSERT INTO submissions(id,task,agent,created,status,manifest_id) VALUES (?,'t',?,?,'queued','m')",
+                (sid, sid[0], n))
+    got = []
+    while (r := _req(url, "/v1/node/next", NODE_SECRET))[0] == 200:
+        got.append(r[1]["submission_id"])
+    assert got == order
+
+
 def _silent(store, node, seconds):
     store.q("UPDATE nodes SET last_seen=? WHERE id=?", (time.time() - seconds, node))
 

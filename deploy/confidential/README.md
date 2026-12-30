@@ -95,9 +95,9 @@ passes, replace `check` with `activate` to enable dispatch on the shared H100.
 sibling); work claimed before pause may finish and report its result. No reconnect,
 upload, IAM edit or change to the sealed image is part of this switch.
 The hub verifies the original task, node, image, workload account, provider key,
-bucket, namespace and v6 enrollment. It defers new Enable launches when other
-work is queued or assigned. GPU capacity is shared: work arriving after launch
-may wait. Other enrollments retain their existing compute rules.
+bucket, namespace and v6 enrollment. Its VM starts whether or not other
+providers' work is waiting: the project has H100 quota for several. Other
+enrollments retain their existing compute rules.
 
 The streamed wire format uses libsodium secretstream (XChaCha20-Poly1305)
 with 4 MiB records, the task as associated data and a required authenticated
@@ -126,10 +126,9 @@ a held-out final. Check an existing connection still launches its approved diges
   confidential mode.
 - **One H100 per sealed node.** Finals go up to ~70B parameters at 8-bit.
 - **Quota.** Preemptible (Spot/Flex-start) H100 quota is approved
-  in us-central1, us-east5 and europe-west4. On-demand doesn't exist for this
-  machine type. The global GPU limit is 1 (a raise was denied for this new
-  project), so one sealed node runs at a time: another provider's node starts
-  once the first goes idle.
+  in us-central1, us-east5 and europe-west4: 16 per region since 2026-12-30, so
+  every provider's node can run at once. On-demand doesn't exist for this
+  machine type.
 - **Trust.** Providers trust Intel TDX, NVIDIA H100 CC, Google's Confidential
   Space image, and the code at the commit they verify.
 

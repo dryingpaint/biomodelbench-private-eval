@@ -179,6 +179,7 @@ def test_dryrun_sees_only_the_bundle_and_the_sandbox_python(capfd, tmp_path, mon
     monkeypatch.chdir(here)
     for name in ("HOME", "TMPDIR", "PYTHONPATH"):
         monkeypatch.setenv(name, str(here))
+    monkeypatch.setenv("PATH", str(here))
 
     def dryrun(first_lines: str) -> str:
         text = model.replace("from __future__ import annotations\n", "")
@@ -188,8 +189,18 @@ def test_dryrun_sees_only_the_bundle_and_the_sandbox_python(capfd, tmp_path, mon
 
     assert "pass the contract" in dryrun("import os; assert not os.listdir(os.environ['HOME'])")
     assert (tmp_path / "used").exists()
-    assert "pass the contract" in dryrun(
-        "import shutil; assert shutil.which('ls') and not any(map(shutil.which, ('cc', 'gcc', 'g++', 'c++', 'clang')))")
+    # Use the system toolchain like the scoring images, not the caller's PATH.
+    tools = [cc for cc in ("cc", "gcc", "g++", "c++") if shutil.which(cc, path="/usr/local/bin:/usr/bin:/bin")]
+    assert "pass the contract" in dryrun(f"""
+import os, shutil, subprocess, sys
+assert shutil.which("ls") and {str(here)!r} not in os.get_exec_path()
+assert os.environ["PIP_NO_INDEX"] == os.environ["HF_HUB_OFFLINE"] == "1"
+for cc in {tools!r}:
+    assert shutil.which(cc), cc
+    if sys.platform == "linux":
+        subprocess.run([cc, "-x", "c++" if "++" in cc else "c", "-c", "-", "-o", os.devnull],
+                       input=b"int answer(void) {{ return 42; }}", check=True)
+""")
     for module in ("not_shipped", "from_last_time"):
         with pytest.raises(SystemExit, match="predict failed"):
             dryrun(f"import {module}")

@@ -169,7 +169,11 @@ def _predict_task(module, contract: dict, inputs_path: Path, inputs_dir: Path | 
     batch_size = int(contract.get("prediction", {}).get("batch_size", 1024))
     inputs = pd.read_parquet(inputs_path, columns=input_names)
     for c in file_cols:
-        inputs[c] = _file_paths(inputs[c], inputs_dir)
+        if (contract.get("id") == "he_cell_protein_v1" and type(contract.get("version")) is int
+                and contract["version"] == 7):
+            inputs[c] = _file_paths(inputs[c], inputs_dir)
+        else:
+            inputs[c] = inputs[c].map(lambda p: str(inputs_dir / p) if isinstance(p, str) else p)
     parts = []
     for start in range(0, len(inputs), batch_size):
         batch = inputs.iloc[start:start + batch_size].reset_index(drop=True)

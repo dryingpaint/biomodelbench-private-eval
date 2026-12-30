@@ -73,7 +73,8 @@ def test_missing_root_keeps_join_error():
 
 @pytest.mark.parametrize("n", [0, 1, 255, 256, 1023, 1024, 1025, 3173])
 def test_model_sees_identical_batches_and_output_bytes(n, monkeypatch):
-    contract = {"key": ["cell"], "outputs": [{"name": "expression"}],
+    contract = {"id": "he_cell_protein_v1", "version": 7,
+                "key": ["cell"], "outputs": [{"name": "expression"}],
                 "inputs": [{"name": "cell", "type": "int"}, {"name": "rgb", "type": "file"}],
                 "prediction": {"batch_size": 1024}}
     source = pd.DataFrame({"cell": np.arange(n), "rgb": [f"rgb/f_{i % 3}.npy" for i in range(n)]})
@@ -100,3 +101,23 @@ def test_model_sees_identical_batches_and_output_bytes(n, monkeypatch):
     for (batch, storage), (ref, ref_storage) in zip(actual, expected):
         pd.testing.assert_frame_equal(batch, ref, check_exact=True)
         assert storage == ref_storage
+
+
+@pytest.mark.parametrize("name, version", [
+    ("other", 7), ("he_cell_protein_v1", 6), ("he_cell_protein_v1", 8),
+    ("he_cell_protein_v1", "7"), ("he_cell_protein_v1", 7.0), (None, None),
+])
+def test_other_contracts_do_not_use_bulk_join(name, version, monkeypatch):
+    monkeypatch.setattr(predict, "_file_paths", lambda *args: pytest.fail("different contract"))
+    contract = {"id": name, "version": version, "key": ["cell"],
+                "inputs": [{"name": "cell", "type": "int"}, {"name": "rgb", "type": "file"}],
+                "outputs": [{"name": "y"}]}
+    rows = pd.DataFrame({"cell": range(1024), "rgb": ["rgb/image.npy"] * 1024})
+
+    def predict_rows(batch, folder):
+        pd.testing.assert_series_equal(batch.rgb, scalar(rows.rgb, ROOT))
+        return batch.cell.to_numpy()
+
+    result = predict._predict_task(SimpleNamespace(predict=predict_rows), contract,
+                                   io.BytesIO(rows.to_parquet(index=False)), ROOT)
+    assert len(result) == 1024

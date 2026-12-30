@@ -20,6 +20,7 @@ import pytest
 
 from bmb_eval import hub as hub_mod
 from bmb_eval.blobs import manifest_id
+from bmb_eval.errors import EvalError
 
 REPO = Path(__file__).resolve().parents[1]
 NODE_SECRET = "bmbn_test"
@@ -156,6 +157,23 @@ def test_validation_ladder_without_a_previous_best(hub):
         result = store.group_view("group")["result"]
         assert result["status"] == "ok" and result["datasets_scored"] == 1
         assert result["combined"] == value and result["datasets"] == {"a": row, "b": other}
+
+
+def test_a_runtime_error_says_the_scoring_machine_has_no_compiler(hub):
+    store, url, *_ = hub
+    agent = store.add_agent("attempt")
+    manifest, _ = _bundle()
+    store.add_submission("group", ["a", "b"], "attempt", manifest, family=True, final=False)
+    store.q("INSERT INTO submissions(id,task,agent,created,status,manifest_id,split) VALUES "
+            "('alone','c','attempt',0,'done','m','validation')")
+    failed, timeout = ({"status": "error", "error": EvalError(c).public()}
+                       for c in ("predict_runtime_error", "predict_timeout"))
+    store.q("UPDATE submissions SET status='done', result=?", (json.dumps(failed),))
+    store.q("UPDATE submissions SET result=? WHERE task='b'", (json.dumps(timeout),))
+    got = _req(url, "/v1/submissions/group", agent)[1]["result"]["datasets"]
+    assert got["a"]["error"] == {"code": "predict_runtime_error", "message": hub_mod.RUNTIME_ERROR}
+    assert got["b"] == timeout
+    assert _req(url, "/v1/submissions/alone", agent)[1]["result"] == got["a"]
 
 
 def test_attempt_manifest_is_operator_only_and_independent_of_results(hub):

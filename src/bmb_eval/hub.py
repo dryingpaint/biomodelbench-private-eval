@@ -272,6 +272,20 @@ def _public_status(status: str) -> str:
     return status if status in ("done", "registered") else "pending"
 
 
+# Said with every predict_runtime_error, whatever the model printed: a fixed text can't carry
+# private data. A long run lost 4 evaluations to this and could not tell why (2026-12-30).
+RUNTIME_ERROR = ("predict() raised an exception. If it works on your machine, check for torch.compile: "
+                 "it needs a C compiler, and the scoring machine has none.")
+
+
+def _released(result: str) -> dict:
+    """A stored result as the agent sees it."""
+    out = json.loads(result)
+    if (error := out.get("error") or {}).get("code") == "predict_runtime_error":
+        error["message"] = RUNTIME_ERROR
+    return out
+
+
 def _combined(datasets: dict) -> tuple[str | None, list[float]]:
     """The headline name and each scored dataset's headline value."""
     ok = [d for d in datasets.values() if d.get("status") == "ok"]
@@ -294,7 +308,7 @@ def _summary(sid: str, rows, *, validation: bool = False) -> dict:
     status = {_public_status(r[1]) for r in rows}
     out = {"submission_id": sid, "tasks": [r[0] for r in rows],
            "status": status.pop() if len(status) == 1 else "pending"}
-    datasets = {t: json.loads(r) for t, s, r in rows if s == "done"}
+    datasets = {t: _released(r) for t, s, r in rows if s == "done"}
     reported = datasets
     if validation:
         # With no previous best the ladder can release metrics=null. Treat that as
@@ -1551,7 +1565,7 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                     return self._err(404, "not_found", "No such submission.")
                 out = {"submission_id": row[0], "task": row[1], "status": _public_status(row[2])}
                 if row[2] == "done":
-                    out["result"] = json.loads(row[3])
+                    out["result"] = _released(row[3])
                 return self._send(200, out)
             self._err(404, "not_found", "No such endpoint.")
 

@@ -20,5 +20,6 @@ cryptography==50.0.2
 google-auth==2.62.0
 google-cloud-kms==3.18.0
 google-cloud-storage==3.17.1
+pynacl==1.6.2
 pyseccomp==0.1.2
 requests==2.34.2

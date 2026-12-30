@@ -75,9 +75,31 @@ def _snapshot(root: Path) -> dict:
     return snapshot
 
 
-def _check_bundle(root: Path, snapshot: dict) -> None:
-    if _snapshot(root) != snapshot:
+def _check_file(path: Path, f, entry: dict) -> None:
+    """The open file f is still the one in the manifest. Its stamp can move without a change (a
+    network drive can report a chmod's ctime late), so the content decides. Leaves f at its start."""
+    s = os.fstat(f.fileno())
+    if not (stat.S_ISREG(path.lstat().st_mode) and s.st_size == entry["size"]
+            and bool(s.st_mode & 0o111) == entry.get("executable", False)
+            and hashlib.file_digest(f, "sha256").hexdigest() == entry["sha256"]):
         raise ValueError("bundle changed during upload session")
+    f.seek(0)
+
+
+def _check_bundle(root: Path, snapshot: dict, manifest: dict) -> None:
+    now = _snapshot(root)
+    if now.keys() != snapshot.keys():
+        raise ValueError("bundle changed during upload session")
+    files = {root / f["path"]: f for f in manifest["files"]}
+    for path, stamp in now.items():
+        if stamp == snapshot[path]:
+            continue
+        if stat.S_IFMT(stamp[2]) != stat.S_IFMT(snapshot[path][2]):
+            raise ValueError("bundle changed during upload session")
+        if path in files:                       # not a directory or __pycache__
+            with path.open("rb") as f:
+                _check_file(path, f, files[path])
+        snapshot[path] = stamp                  # from before the read: a later write shows
 
 
 def _check_plan(hub: str, r: dict, files: dict) -> None:
@@ -111,8 +133,8 @@ class UploadSession:
     """Share one manifest per immutable bundle path and one PUT limit per runner finish.
 
     Use as a context manager, joining all submitting threads before exit. Only for
-    trusted, quiescent directories: metadata checks detect changes, not hostile
-    concurrent writers. No Hub decisions, URLs or credentials are cached.
+    trusted, quiescent directories: a file whose metadata moved is hashed again, which
+    detects changes, not hostile concurrent writers. No Hub decisions, URLs or credentials are cached.
     """
 
     def __init__(self, max_workers: int = 4):
@@ -147,7 +169,7 @@ class UploadSession:
             if self._bundles[bundle] is None:
                 raise ValueError("bundle preparation previously failed")
             manifest, snapshot = self._bundles[bundle]
-        _check_bundle(bundle, snapshot)
+        _check_bundle(bundle, snapshot, manifest)
         return manifest, snapshot
 
     def _send(self, send, plan: list) -> None:
@@ -266,7 +288,7 @@ class Client:
                     if uploads is None:
                         self._put(up, path)
                     else:
-                        self._put(up, path, expected=snapshot[path])
+                        self._put(up, path, expected=(snapshot[path], files[up["sha256"]]))
                     break
                 except (urllib.error.URLError, OSError):
                     if attempt == retries - 1:
@@ -278,7 +300,7 @@ class Client:
                 send(up)
         else:
             uploads._send(send, r["uploads"])
-            _check_bundle(bundle, snapshot)
+            _check_bundle(bundle, snapshot, manifest)
         sid = r["submission_id"]
         receipt = self._req("POST", f"/v1/submissions/{sid}/commit")
         if uploads is None or ("error" in receipt and "submission_id" not in receipt):
@@ -293,11 +315,9 @@ class Client:
         headers = {**up.get("headers", {}), "Content-Length": str(up["size"])}
         if up.get("auth"):
             headers["Authorization"] = f"Bearer {self.token}"
-        if expected is not None and _stamp(path.lstat()) != expected:
-            raise ValueError("bundle file changed before upload")
         with path.open("rb") as f:
-            if expected is not None and _stamp(os.fstat(f.fileno())) != expected:
-                raise ValueError("bundle file changed on open")
+            if expected is not None and not (_stamp(path.lstat()) == _stamp(os.fstat(f.fileno())) == expected[0]):
+                _check_file(path, f, expected[1])
             req = urllib.request.Request(up["url"], data=f, method=up.get("method", "PUT"),
                                          headers=headers)
             urllib.request.urlopen(req, timeout=max(self.timeout, 3600)).read()
@@ -328,7 +348,7 @@ class Client:
             result = op._req("POST", _FINISH_REUSE, body, attempts=1)
         except Exception:
             result = None  # Raise outside this handler; never chain a sensitive transport error.
-        _check_bundle(bundle, snapshot)
+        _check_bundle(bundle, snapshot, manifest)
         if (not isinstance(result, dict) or set(result) != {"copied"}
                 or type(result["copied"]) is not int or not 0 <= result["copied"] <= 128):
             raise RuntimeError("Hub finish reuse failed")

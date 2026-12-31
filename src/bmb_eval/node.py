@@ -684,8 +684,11 @@ class Worker:
         with self._evict_lock:
             self.cache.evict(self.cfg.cache_gb << 30, keep=self._held_files())
 
+    def _sealed_enable(self) -> bool:
+        return getattr(self.cfg, "sealed", False) and set(self.cfg.tasks) == {enable_shared.TASK}
+
     def _held_jobs(self) -> list[str]:
-        if self.cfg.sealed and set(self.cfg.tasks) == {enable_shared.TASK}:
+        if self._sealed_enable():
             # The descriptor precedes the SQLite commit. A crash between the
             # two must not report a job held that cannot actually be resumed.
             return sorted(self.store.unposted())
@@ -700,8 +703,7 @@ class Worker:
             staged = set(self._staged_sids)
         keep: set[str] = set()
         held: set[str] = set()
-        active = (set(self.store.unfinished()) if self.cfg.sealed
-                  and set(self.cfg.tasks) == {enable_shared.TASK} else None)
+        active = set(self.store.unfinished()) if self._sealed_enable() else None
         for p in self.queue_dir.glob("*.json"):
             if active is not None and p.stem not in active:
                 continue
@@ -779,7 +781,7 @@ class Worker:
             path = self.queue_dir / f"{sid}.json"
             if path.exists():
                 continue
-            if self.cfg.sealed and set(self.cfg.tasks) == {enable_shared.TASK}:
+            if self._sealed_enable():
                 if not self.store.release_job(sid, path, lost_only=True):
                     continue
             else:
@@ -1067,8 +1069,22 @@ class Worker:
             self.store.add(sid, task, submitter, 0, refused, kind)
             self.store.finish(sid, result)
         else:
-            self.store.refuse(sid, refused, result)
-            (self.queue_dir / f"{sid}.json").unlink(missing_ok=True)
+            self._settle(sid, task, result, refused_split=refused)
+
+    def _settle(self, sid: str, task: str, result: dict, *,
+                refused_split: str | None = None, uncount: bool = False) -> bool:
+        if self.cfg.sealed and task == enable_shared.TASK:
+            if not self.store.settle_job(sid, self._owner(), result,
+                                         refused_split=refused_split, uncount=uncount):
+                return False  # a late caller must not unlink the successor's descriptor
+        elif refused_split is not None:
+            self.store.refuse(sid, refused_split, result)
+        else:
+            self.store.finish(sid, result)
+            if uncount:
+                self.store.uncount(sid)
+        (self.queue_dir / f"{sid}.json").unlink(missing_ok=True)
+        return True
 
     def _to_download(self, files: list[dict]) -> list[dict]:
         """The files of a bundle this machine needs. A Modal node runs a bundle from Modal's
@@ -1251,7 +1267,6 @@ class Worker:
     def _finish(self, sid: str, task: str, evaluate) -> None:
         """Run a held job (evaluate() gives its result, or None when it was already handed
         back or refused) and record the result, or hand the job back."""
-        path = self.queue_dir / f"{sid}.json"
         self._started.setdefault(sid, time.time())       # (a job resumed after a restart)
         try:
             result = evaluate()
@@ -1266,10 +1281,10 @@ class Worker:
             # can have): every retry would be refused the same way, so it isn't handed back.
             # Finished as an infra_error the agent isn't charged for, here or (`counted`) on the
             # task's other nodes; the operator fixes it.
-            self.store.finish(sid, {"run_id": sid, "task": task, "status": "error", "counted": False,
-                                    "error": EvalError("infra_error").public()})
-            self.store.uncount(sid)
-            path.unlink(missing_ok=True)
+            result = {"run_id": sid, "task": task, "status": "error", "counted": False,
+                      "error": EvalError("infra_error").public()}
+            if not self._settle(sid, task, result, uncount=True):
+                return
             audit.record(self.cfg.state_dir, "job_refused_by_sandbox", run_id=sid, task=task,
                          error=str(e)[:300])
             alerts.send(self.cfg, "infra", f"the sandbox backend refused run {sid} as configured "
@@ -1279,8 +1294,8 @@ class Worker:
         except Exception as e:
             audit.record(self.cfg.state_dir, "worker_error", run_id=sid, error=type(e).__name__)
             result = {"run_id": sid, "status": "error", "error": EvalError("infra_error").public()}
-        self.store.finish(sid, result)
-        path.unlink(missing_ok=True)
+        if not self._settle(sid, task, result):
+            return
         if result.get("status") == "ok" or (result.get("error") or {}).get("code") != "infra_error":
             self.store.bump("consecutive_sandbox_lost", reset=True)
         self._started.pop(sid, None)

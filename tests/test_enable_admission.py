@@ -241,6 +241,82 @@ def test_rescan_preserves_finished_and_reassigned_jobs(workers, monkeypatch):
     assert peer.store.released_unposted() == [("done", {"status": "ok"})]
 
 
+def test_legacy_preemption_scan_needs_no_controller(tmp_path):
+    # Older recovery callers only have the restored store and the state root.
+    w = node.Worker.__new__(node.Worker)
+    w.cfg = SimpleNamespace(state_dir=tmp_path)
+    w.queue_dir = tmp_path / "queue"
+    w.store = store.Store(tmp_path)
+    try:
+        w.store.add("lost", "other", "agent", 0, "test")
+        w.store.start("lost")
+        assert w.drop_lost_jobs() == 1
+        assert not w.store.has("lost")
+    finally:
+        w.store.db.close()
+
+
+@pytest.mark.parametrize("mode", ["finish", "refuse", "sandbox"])
+@pytest.mark.parametrize("state", ["running", "done", "posted"])
+def test_stale_owner_cannot_finish_or_uncharge_successor(workers, monkeypatch, mode, state):
+    old, new = workers[:2]
+    monkeypatch.setattr(node.alerts, "send", lambda *a, **kw: None)
+    assert old._take(job("same"))
+    assert new.store.requeue_running() == 1
+    assert new.store.next_queued(new._owner()) == ("same", TASK, "agent")
+    if state != "running":
+        new._finish("same", TASK, lambda: {"status": "ok"})
+    if state == "posted":
+        new.store.mark_posted("same")
+    before = new.store.db.execute("SELECT * FROM submissions").fetchall()
+    if mode == "refuse":
+        old._refuse("same", TASK, "agent", "validation", "agent",
+                    node.EvalError("quota_exceeded"), new=False)
+    else:
+        def late():
+            if mode == "sandbox":
+                raise node.SandboxRefused("fake")
+            return {"status": "error"}
+
+        old._finish("same", TASK, late)
+    assert new.store.db.execute("SELECT * FROM submissions").fetchall() == before
+    assert (new.queue_dir / "same.json").exists() == (state == "running")
+    assert new.store.count_total("agent", TASK) == 1
+
+
+def test_null_owner_is_single_controller_only(workers, monkeypatch):
+    # Two unregistered processes both have NULL owners, not independent leases.
+    w = workers[0]
+    w._instance = None
+    monkeypatch.setattr(node.alerts, "send", lambda *a, **kw: None)
+    assert w._take(job("one"))
+    assert w.store.db.execute("SELECT owner FROM submissions").fetchone() == (None,)
+    assert w.store.requeue_running() == 1
+    assert w.store.next_queued() == ("one", TASK, "agent")
+    assert w.store.db.execute("SELECT owner FROM submissions").fetchone() == (None,)
+
+    def refused():
+        raise node.SandboxRefused("fake")
+
+    w._finish("one", TASK, refused)
+    [(sid, result)] = w.store.released_unposted()
+    assert sid == "one" and result["counted"] is False
+    assert w.store.count_total("agent", TASK) == 0
+
+
+@pytest.mark.parametrize("split", ["validation", "test"])
+def test_current_owner_refusal_is_immediate_and_preserves_charge_policy(workers, split):
+    w = workers[0]
+    w.cfg.tasks[TASK].contract.limits.release_after_s = 3600
+    assert w._take(job("missing", split=split))
+    w._refuse("missing", TASK, "agent", split, "agent", node.EvalError("infra_error"), new=False)
+    [(sid, result)] = w.store.released_unposted()
+    assert sid == "missing" and result["error"]["code"] == "infra_error"
+    assert w.store.count_final(TASK) == 0
+    assert w.store.count_total("agent", TASK) == int(split == "validation")
+    assert not (w.queue_dir / "missing.json").exists()
+
+
 @pytest.mark.parametrize("kind,cap,other", [("agent", 20, "baseline"), ("baseline", 5, "agent")])
 def test_final_and_validation_budgets_remain_separate(workers, monkeypatch, kind, cap, other):
     worker = workers[0]
@@ -262,10 +338,14 @@ def test_final_and_validation_budgets_remain_separate(workers, monkeypatch, kind
 def test_unrelated_admissions_do_not_use_sealed_reservation(workers, monkeypatch):
     w = workers[0]
     monkeypatch.setattr(w.store, "reserve_job", lambda *a, **kw: pytest.fail("unexpected reservation"))
+    monkeypatch.setattr(w.store, "settle_job", lambda *a, **kw: pytest.fail("unexpected settlement"))
     w.cfg.tasks["other-task"] = w.cfg.tasks.pop(TASK)
     assert w._take(dict(job("other"), task="other-task"))
+    w._finish("other", "other-task", lambda: {"status": "ok"})
     assert w.store.count_total("agent", "other-task") == 1
     w.cfg.tasks[TASK] = w.cfg.tasks.pop("other-task")
     w.cfg.sealed = False
     assert w._take(job("unsealed"))
+    w._refuse("unsealed", TASK, "agent", "validation", "agent", node.EvalError("infra_error"), new=False)
     assert w.store.count_total("agent", TASK) == 1
+    assert dict(w.store.released_unposted()).keys() == {"other", "unsealed"}

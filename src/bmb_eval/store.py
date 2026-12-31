@@ -152,6 +152,20 @@ class Store:
                 "UPDATE submissions SET status='done', finished=?, result=? WHERE id=?",
                 (time.time(), json.dumps(result), sid))
 
+    def settle_job(self, sid: str, owner: str | None, result: dict, *,
+                   refused_split: str | None = None, uncount: bool = False) -> bool:
+        """Publish and adjust the charge together, only for the current running owner.
+        A NULL owner is for a single controller, not a lease for concurrent workers."""
+        now = time.time()
+        with self.lock, self.db:
+            return self.db.execute(
+                "UPDATE submissions SET status='done', finished=?, result=?, "
+                "release_at=CASE WHEN ? IS NULL THEN release_at ELSE ? END, "
+                "split=CASE WHEN ? AND split IN ('validation', 'test') THEN split || '_refused' "
+                "ELSE COALESCE(?, split) END WHERE id=? AND status='running' AND owner IS ?",
+                (now, json.dumps(result), refused_split, now, uncount, refused_split,
+                 sid, owner)).rowcount == 1
+
     def refuse(self, sid: str, split: str, result: dict) -> None:
         """A recorded job turned out to be refusable (a model file failed its hash while
         downloading): finish it as a refusal, released at once, under `split` ("test_refused"

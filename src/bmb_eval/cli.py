@@ -344,7 +344,7 @@ def _selftest(cfg, task: str, verbose: bool, failures: list | None = None) -> in
 
 
 def _selftest_attacks(cfg, task, verbose, first_row, failures):
-    from .redteam import ATTACKS, bundle_bytes
+    from .redteam import ATTACKS, ENABLE_VALIDATION_GPU, bundle_bytes
     from .runner import Runner
 
     t = cfg.tasks[task]
@@ -371,6 +371,8 @@ def _selftest_attacks(cfg, task, verbose, first_row, failures):
             if not required and not (gpus and runner.sandbox.gpus_available()):
                 continue
             limits = {**limits, "gpus": gpus}
+            if required and a.name == "gpu_visible":
+                a = replace(a, predict=ENABLE_VALIDATION_GPU)
         if a.backends and cfg.backend not in a.backends:
             continue
         if a.container_only and local:
@@ -384,6 +386,8 @@ def _selftest_attacks(cfg, task, verbose, first_row, failures):
     for i, (a, limits) in enumerate(runs, 1):
         p = runner.evaluate(task, bundle_bytes(a), submitter="selftest", limits_override=limits)
         got = "ok" if p["status"] == "ok" else p["error"]["code"]
+        if required and a.name == "gpu_visible" and p["status"] != "ok" and got == "ok":
+            got = "invalid_result"
         payload = json.dumps(p)
         leaked = any(marker in payload for marker in markers)
         ok = (got == a.expect or got in a.also) and not leaked

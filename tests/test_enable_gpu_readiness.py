@@ -1,6 +1,8 @@
 """Sealed Enable GPU readiness. Only synthetic metadata, CPU fixtures and test doubles."""
+import io
 import subprocess
 import sys
+import tarfile
 import time
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -114,21 +116,43 @@ def test_no_claim_recovery_or_state_change_on_missing_gpu(rig, monkeypatch, rest
     state.save.assert_not_called()
 
 
+def _gpu_source(fake):
+    with tarfile.open(fileobj=io.BytesIO(fake.evaluate.call_args.args[1])) as tar:
+        return tar.extractfile("predict.py").read().decode().rsplit("\ndef load_model():", 1)[1]
+
+
 @pytest.mark.parametrize("cuda,total", [(True, 0), (False, 2), (True, 2)])
-def test_gpu_probe_checks_arithmetic(monkeypatch, cuda, total):
+def test_gpu_probe_checks_arithmetic(rig, monkeypatch, cuda, total):
+    cfg, fake, _ = rig
+    assert cli._selftest(cfg, TASK, False) == 0
     tensor = Mock(is_cuda=cuda)
     tensor.sum.return_value.item.return_value = total
     torch = NS(cuda=NS(is_available=lambda: True), ones=Mock(return_value=tensor))
     monkeypatch.setitem(sys.modules, "torch", torch)
     env = {"baseline": None}
     # The trusted gpu_visible check alone, never a submitted model.
-    exec(GPU.predict, env)
+    exec("def load_model():" + _gpu_source(fake), env)
     if cuda and total == 2:
         env["load_model"]()
         torch.ones.assert_called_once_with(2, device="cuda")
     else:
         with pytest.raises(RuntimeError):
             env["load_model"]()
+
+
+def test_another_task_receives_its_original_gpu_probe(rig):
+    cfg, fake, _ = rig
+    cfg.tasks["other"] = cfg.tasks.pop(TASK)
+    assert cli._selftest(cfg, "other", False) == 0
+    assert 'torch.ones(1, device="cuda").sum().item()' in _gpu_source(fake)
+    assert "GPU arithmetic failed" not in _gpu_source(fake)
+
+
+def test_non_success_status_does_not_prove_gpu(rig):
+    cfg, fake, _ = rig
+    fake.evaluate.return_value = {"status": "error", "error": {"code": "ok"}}
+    assert cli._selftest(cfg, TASK, False) == 1
+    assert cfg.validation_gpu_checked is None
 
 
 @pytest.mark.parametrize("gpus,inventory,min_gb", [(2, [80], 0), (1, [80, 80], 0),

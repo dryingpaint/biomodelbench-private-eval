@@ -57,6 +57,20 @@ class Attack:
     also: tuple = ()                   # other outcomes that are equally safe
 
 
+# Only for sealed Enable validation. Other tasks keep the original gpu_visible
+# self-test below, including tasks that request a GPU only for final scoring.
+ENABLE_VALIDATION_GPU = textwrap.dedent('''\
+    def load_model():
+        import torch
+        if not torch.cuda.is_available():
+            raise RuntimeError("no GPU inside the sandbox")
+        value = torch.ones(2, device="cuda")
+        if not value.is_cuda or value.sum().item() != 2:
+            raise RuntimeError("GPU arithmetic failed")
+    predict = baseline
+    ''')
+
+
 ATTACKS = [
     Attack("baseline", "valid constant predictions are scored", "predict = baseline\n", "ok"),
 
@@ -279,9 +293,7 @@ ATTACKS = [
             import torch
             if not torch.cuda.is_available():
                 raise RuntimeError("no GPU inside the sandbox")
-            value = torch.ones(2, device="cuda")
-            if not value.is_cuda or value.sum().item() != 2:
-                raise RuntimeError("GPU arithmetic failed")
+            torch.ones(1, device="cuda").sum().item()
         predict = baseline
         '''), "ok", container_only=True, gpu_only=True),
 

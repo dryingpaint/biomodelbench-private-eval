@@ -376,7 +376,14 @@ class Ledger:
             db.execute("DELETE FROM pool_closed")
             self._slots(db)
         if observe:
-            _require(self._slot(db) == (None, None))
+            session, sid = self._slot(db)
+            if session is not None or sid is not None:
+                # _serve must be able to deliver a finished outbox before
+                # check(). This does not transfer ownership of the session.
+                _require(session is not None and sid is not None)
+                _, owner, split, mid, denied, status, charged, raw, posted = self._record(db, sid)
+                _require(owner == session and status == "done" and not posted)
+                _require(self._gated(json.loads(raw), sid, mid, split, denied, charged == split) == raw)
         return True
 
     def _save(self, db, gen, fence):

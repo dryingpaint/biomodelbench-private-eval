@@ -5,13 +5,29 @@ import time
 
 import pytest
 from test_enable_ledger import job, lanes, read_db, result, seeded
-from test_enable_pool_release import candidate, insert, install, preserved
+import test_enable_pool as startup
+from test_enable_pool import boot as boot
+from test_enable_pool_release import candidate, insert, install as initial_install, preserved
 from test_scorer_drain import setup_enable
 
 from bmb_eval import enable_lanes as api, enable_pool_config as config
-from bmb_eval import scorer_drain as cut, enable_shared as e
+from bmb_eval import scorer_drain as cut, enable_shared as e, enable_pool as pool, enable_ledger
 from bmb_eval.enable_ledger import Ledger, LedgerError
 from bmb_eval.hub import HubStore, TURNS
+
+
+def install(s, cfg):
+    if "parent_sha256" not in cfg:
+        return initial_install(s, cfg)
+    ticket = cfg["generation"]
+    expected = cut.enable_pool_fingerprint(s, ticket, cfg)
+    cut.release_enable_pool(s, ticket, cfg, still_authorized=lambda: True,
+                            verify_retirement_and_readiness=lambda t, proof, snapshot:
+                            (t, proof, snapshot) == (ticket, expected, cfg))
+
+
+def confirm(s, cfg, *, verify_ready):
+    cut.confirm_enable_renewal(s, cfg, verify_ready=verify_ready, still_authorized=lambda: True)
 
 
 def renew(parent, ticket, epoch):
@@ -57,13 +73,13 @@ def test_preserve_queue_and_archive_idle_generations(hub):
         assert not s.q("SELECT * FROM enable_lane_hello")
         assert preserved(s) == before
         check_in(s, nxt)
-        cut.confirm_enable_renewal(s, nxt, verify_ready=lambda *_: True)
+        confirm(s, nxt, verify_ready=lambda *_: True)
         old = nxt
     check_in(s, old)
     t = cut.prepare_enable_pool(s)
-    for boot in [first["generation"], *first["boots"]]:
+    for retired_id in [first["generation"], *first["boots"]]:
         bad = renew(old, t, 5)
-        bad["boots"][2] = boot
+        bad["boots"][2] = retired_id
         with pytest.raises(ValueError):
             install(s, bad)
     final = candidate(t, 1, 6)
@@ -132,7 +148,7 @@ def test_missing_history_does_not_allow_claim_or_signing(hub):
     new = renew(first, cut.prepare_enable_pool(s), 2)
     install(s, new)
     check_in(s, new)
-    cut.confirm_enable_renewal(s, new, verify_ready=lambda *_: True)
+    confirm(s, new, verify_ready=lambda *_: True)
     insert(s, "new")
     r = route(new, 0)
     with s.tx() as db:
@@ -297,7 +313,7 @@ def test_no_dispatch_until_five_independently_verified(hub, case, monkeypatch):
         return True
 
     with pytest.raises((ValueError, TimeoutError, TypeError)):
-        cut.confirm_enable_renewal(s, cfg, verify_ready=None if case == "five-only" else verify)
+        confirm(s, cfg, verify_ready=None if case == "five-only" else verify)
     with s.tx() as db:
         assert api.claim(db, r, 17, TURNS) is None
         assert api.busy(db, r)
@@ -318,13 +334,120 @@ def test_release_once_after_approval_and_queued_arrival(hub):
         insert(s, "arrived")
         return True
 
-    cut.confirm_enable_renewal(s, new, verify_ready=evidence)
+    confirm(s, new, verify_ready=evidence)
     with pytest.raises(ValueError):
-        cut.confirm_enable_renewal(s, new, verify_ready=lambda *_: pytest.fail("replay"))
+        confirm(s, new, verify_ready=lambda *_: pytest.fail("replay"))
     with s.tx() as db:
         pair = api.claim(db, r, 42, TURNS)
         assert pair[0] == "arrived"
         assert api.finish_handout(db, r, pair)
+
+
+@pytest.mark.parametrize("failure", ["dropped", "rebound", "parked", "completed", "missing-window"])
+def test_hold_across_placement(hub, failure):
+    s, first = hub
+    check_in(s, first)
+    insert(s, "waiting")
+    insert(s, "past", status="done")
+    insert(s, "parked", status="registered")
+    new = renew(first, cut.prepare_enable_pool(s), 2)
+    install(s, new)
+    s.q({
+        "dropped": "DELETE FROM submissions WHERE id='waiting'",
+        "rebound": "UPDATE submissions SET agent='different' WHERE id='waiting'",
+        "parked": "UPDATE submissions SET status='cancelled' WHERE id='parked'",
+        "completed": "UPDATE submissions SET result='{}' WHERE id='past'",
+        "missing-window": "DELETE FROM settings WHERE key LIKE 'enable_pool_window:%'",
+    }[failure])
+    check_in(s, new)
+    with pytest.raises(ValueError):
+        confirm(s, new, verify_ready=lambda *_: pytest.fail("changed while starting"))
+    with s.tx() as db:
+        assert not cut.renewal_open(db, new)
+
+
+@pytest.mark.parametrize("phase", ["install", "confirm"])
+@pytest.mark.parametrize("revocation", [0, 1])
+def test_lease_required_until_commit(hub, phase, revocation):
+    s, first = hub
+    check_in(s, first)
+    new = renew(first, cut.prepare_enable_pool(s), 2)
+    votes = iter([True] * revocation + [False])
+    if phase == "install":
+        with pytest.raises(ValueError):
+            cut.release_enable_pool(s, new["generation"], new,
+                                    verify_retirement_and_readiness=lambda *_: True,
+                                    still_authorized=lambda: next(votes))
+        assert s.setting(cut.POOL) == first
+        assert s.setting(cut.WINDOW + new["generation"]) is None
+    else:
+        install(s, new)
+        check_in(s, new)
+        with pytest.raises(ValueError):
+            cut.confirm_enable_renewal(s, new, verify_ready=lambda *_: True,
+                                       still_authorized=lambda: next(votes))
+        with s.tx() as db:
+            assert not cut.renewal_open(db, new)
+
+
+@pytest.mark.parametrize("at_commit", ["already", "deadline", "heartbeat"])
+def test_bounded_wait(hub, monkeypatch, at_commit):
+    s, first = hub
+    check_in(s, first)
+    new = renew(first, cut.prepare_enable_pool(s), 2)
+    install(s, new)
+    insert(s, "waiting")
+    deadline = s.setting(cut.WINDOW + new["generation"])["start"] + cut.WINDOW_S
+    now = deadline - {"already": 0, "deadline": 1, "heartbeat": 300}[at_commit]
+    monkeypatch.setattr(cut.time, "time", lambda: now)
+    check_in(s, new)
+    if at_commit == "heartbeat":
+        s.q("UPDATE enable_lane_hello SET seen=seen-119 WHERE lane=4")
+    checks = []
+
+    def local():
+        nonlocal now
+        checks.append(True)
+        if len(checks) == 2:
+            now += 1
+        return True
+
+    with pytest.raises(ValueError):
+        cut.confirm_enable_renewal(s, new, verify_ready=lambda *_: True, still_authorized=local)
+    assert len(checks) == (0 if at_commit == "already" else 2)
+    with s.tx() as db:
+        assert api.busy(db, route(new, 0)) is (at_commit == "heartbeat")
+        assert api.claim(db, route(new, 0), now, TURNS) is None
+    assert s.q("SELECT id FROM submissions WHERE status='queued'") == [("waiting",)]
+
+
+def test_renewed_follower_can_only_finish_delivery(tmp_path, monkeypatch, request):
+    s, first = seeded(tmp_path)
+    for item in lanes(s, first):
+        item.close()
+    new = renew(first, "4" * 32, 2)
+    original = lanes(s, new)[2]
+    j = job("lost")
+    assert original.reserve(j) == "start" and original.authorized(j)
+    peer = worker(s, new, 2)
+    with pytest.raises(LedgerError):
+        peer.renewal_ready()
+    original.finish(j, result(j), counted=True)
+    assert peer.renewal_ready()
+    serve = pool._serve
+    request.getfixturevalue("boot")
+    sent = []
+    monkeypatch.setattr(startup, "plan", lambda: new)
+    monkeypatch.setattr(peer, "bind_contract", lambda _: None)
+    monkeypatch.setattr(enable_ledger, "Ledger", lambda *_: peer)
+    monkeypatch.setattr(pool, "_serve", serve)
+    monkeypatch.setattr(pool.Client, "result", lambda _, sid, body: sent.append((sid, body)))
+    with pytest.raises(LedgerError):
+        pool._run(startup.env(2))
+    assert sent == [("lost", result(j))] and peer.pending() == []
+    with pytest.raises(LedgerError):
+        peer.check()
+    assert original.reserve(j) == "duplicate"
 
 
 def test_an_unready_pool_cannot_roll_to_five(hub):
@@ -363,7 +486,7 @@ def test_retired_dispatch_and_body_are_both_immutable(hub):
     new = renew(first, cut.prepare_enable_pool(s), 2)
     install(s, new)
     check_in(s, new)
-    cut.confirm_enable_renewal(s, new, verify_ready=lambda *_: True)
+    confirm(s, new, verify_ready=lambda *_: True)
     insert(s, "next")
     for sql in [
         "UPDATE enable_lane_claims SET poll=boot",

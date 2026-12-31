@@ -293,14 +293,14 @@ def busy(db, route):
     the provider's inventory alone therefore cannot tell lane zero to exit.
     """
     cfg = _current(db, route)
-    if not scorer_drain.renewal_open(db, cfg) and not scorer_drain.pool_parked(db):
-        return True
     if db.execute(
         "SELECT 1 FROM enable_lane_claims WHERE receipt IS NULL UNION ALL "
         "SELECT 1 FROM submissions WHERE (task=? OR node_id=?) "
         "AND (status='assigned' OR (status='queued' AND (assigned IS NOT NULL "
         "OR node_id IS NOT NULL OR result IS NOT NULL))) LIMIT 1", (e.TASK, e.NODE)).fetchone():
         return True
+    if not scorer_drain.renewal_open(db, cfg):
+        return not scorer_drain.pool_parked(db) and scorer_drain.renewal_waiting(db, cfg)
     # A verified five-to-one drain parks untouched work for its successor.
     # Requiring the old fleet to consume that queue would deadlock the cut.
     queued = db.execute("SELECT 1 FROM submissions WHERE task=? AND status='queued' LIMIT 1",

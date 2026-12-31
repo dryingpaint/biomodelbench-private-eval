@@ -140,11 +140,22 @@ placement procedure are prerequisites. The original guided setup is for
 4. The independent operator must verify all five distinct, attested machines,
    the authoritative ledger position, readiness, current approvals, exact
    configuration, and empty local inventories. Hold authority through commit.
-   Call `scorer_drain.confirm_enable_renewal(store, config, verify_ready=...)`
+   Both the renewal installation and readiness confirmation require
+   `still_authorized=...`, a nonblocking local check of the continuing lease,
+   held through commit. Never call the provider under the Hub writer lock.
+   The Hub pins the existing queue, parked entries, completed results and
+   binding across placement. Additional untouched queued work is allowed.
+   Call `scorer_drain.confirm_enable_renewal(store, config, verify_ready=..., still_authorized=...)`
    once. Its verifier accepts the ticket, evidence fingerprint and exact
    plan copy, and must independently return literal `True` within 30 seconds.
    The Hub checks five matching accepting check-ins less than 120 seconds old
    before and after. Missing authority or a changed binding keeps work queued.
+   Confirmation expires 20 minutes after installation. Confirm capacity first.
+   Expiry removes the pending-start busy hint; it does **not** terminate
+   a VM or cap costs. Normal idle shutdown (default 45 minutes) and independent
+   operator supervision still apply. Reconcile before taking further action.
+   A follower may deliver its own previously committed result on restart;
+   it cannot replace an unretired session or repeat the evaluation.
    Heartbeats by themselves never release work. A fresh release after a drain
    needs fresh approval. An uncertain response requires reconciliation.
 5. Verify queue continuity, completed results and a single shared allowance

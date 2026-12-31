@@ -7,11 +7,12 @@
 # image by digest, Debian packages by snapshot date, Python packages by hash.
 FROM docker.io/library/python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1
 ARG DEBIAN_SNAPSHOT=20261015T000000Z
-# libgomp: OpenMP runtime for LightGBM/XGBoost; libxrender/libxext: RDKit drawing deps.
+# libgomp: OpenMP runtime for LightGBM/XGBoost; libxrender/libxext: RDKit drawing deps;
+# g++: torch.compile and triton build their kernels with it.
 RUN printf 'Types: deb\nURIs: http://snapshot.debian.org/archive/debian/%s\nSuites: trixie trixie-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: http://snapshot.debian.org/archive/debian-security/%s\nSuites: trixie-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n' \
       "$DEBIAN_SNAPSHOT" "$DEBIAN_SNAPSHOT" > /etc/apt/sources.list.d/debian.sources \
  && apt-get -o Acquire::Check-Valid-Until=false update \
- && apt-get install -y --no-install-recommends bubblewrap procps libseccomp2 libgomp1 libxrender1 libxext6 \
+ && apt-get install -y --no-install-recommends bubblewrap procps libseccomp2 libgomp1 libxrender1 libxext6 g++ \
  && rm -rf /var/lib/apt/lists/*
 # What submitted models can import, at the hub sandbox's versions (requirements.in), plus
 # what the node needs to reach the provider's key and bucket. Every wheel is hash-checked.

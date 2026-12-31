@@ -766,6 +766,7 @@ def _refusal_held(cfg) -> list[str] | None:
     """
     import sqlite3
     from . import enable_shared
+    from .store import SCHEMA
 
     if not cfg.sealed or enable_shared.TASK not in cfg.tasks:
         return []
@@ -780,10 +781,20 @@ def _refusal_held(cfg) -> list[str] | None:
             return None
         with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
             db.execute("BEGIN")
-            if (db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",)
-                    or db.execute("SELECT type FROM sqlite_master WHERE name='submissions'").fetchone()
-                    != ("table",)):
+            if db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
                 return None
+            # Compare the minimum schema without migrating the restored DB.
+            # Legacy stores can lack appended split/kind/owner fields. Only
+            # ordinary full tables with exactly the original keys are reliable.
+            with contextlib.closing(sqlite3.connect(":memory:")) as reference:
+                reference.executescript(SCHEMA)
+                for table in ("submissions", "counters", "ladder"):
+                    kind = db.execute("SELECT type FROM sqlite_master WHERE name=?", (table,)).fetchone()
+                    query = f"PRAGMA table_info({table})"
+                    expected = set(reference.execute(query))
+                    actual = set(db.execute(query))
+                    if kind != ("table",) or not expected <= actual or any(c[5] for c in actual - expected):
+                        return None
             for sid, task, status, posted in db.execute("SELECT id, task, status, posted FROM submissions"):
                 if (task not in cfg.tasks or not isinstance(sid, str) or not re.fullmatch(r"[\w-]{1,128}", sid)
                         or status not in ("queued", "running", "done") or posted not in (0, 1)

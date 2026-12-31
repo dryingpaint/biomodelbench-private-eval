@@ -1,5 +1,6 @@
 """Sealed Enable GPU readiness. Only synthetic metadata, CPU fixtures and test doubles."""
 import io
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -14,7 +15,7 @@ import pytest
 from bmb_eval import cli, confidential, enable_shared, node, redteam, runner, sandbox
 from bmb_eval.config import Config
 from bmb_eval.contract import Contract, Field, Limits
-from bmb_eval.store import Store
+from bmb_eval.store import SCHEMA, Store
 
 TASK = enable_shared.TASK
 GPU = next(a for a in redteam.ATTACKS if a.name == "gpu_visible")
@@ -419,6 +420,38 @@ def test_other_tasks_report_refusal_unchanged(refusal):
     cfg.tasks["other"] = cfg.tasks.pop(TASK)
     confidential._report(cfg)
     api.hello.assert_called_once_with({}, False, [], confidential.STATUS)
+
+
+@pytest.mark.parametrize("schema", ["partial", "duplicate", "no_counters", "no_ladder", "no_pk",
+                                    "wrong_type", "legacy"])
+def test_readable_sqlite_is_not_by_itself_a_valid_inventory(refusal, schema):
+    cfg, api, path = refusal
+    db = sqlite3.connect(path)
+    if schema in ("partial", "duplicate"):
+        db.execute("CREATE TABLE submissions(id,task,status,posted)")
+        if schema == "duplicate":
+            db.execute("INSERT INTO submissions VALUES ('old',?,'done',1)", (TASK,))
+            db.execute("INSERT INTO submissions VALUES ('old',?,'queued',0)", (TASK,))
+    else:
+        definition = SCHEMA
+        if schema == "no_pk":
+            definition = definition.replace("id TEXT PRIMARY KEY", "id TEXT")
+        if schema == "wrong_type":
+            definition = definition.replace("posted INTEGER", "posted TEXT")
+        db.executescript(definition)
+        if schema == "no_counters":
+            db.execute("DROP TABLE counters")
+        if schema == "no_ladder":
+            db.execute("DROP TABLE ladder")
+    db.commit()
+    db.close()
+    before = path.read_bytes()
+    confidential._report(cfg)
+    if schema == "legacy":
+        api.hello.assert_called_once_with({}, False, [], confidential.STATUS)
+    else:
+        api.hello.assert_not_called()
+    assert path.read_bytes() == before
 
 
 @pytest.mark.parametrize("staging", ["orphan_empty", "orphan_populated", "posted", "part", "part_link",

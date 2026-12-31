@@ -278,3 +278,39 @@ def test_no_inventory_policy_change_for_another_task(rig, monkeypatch):
     monkeypatch.setattr(sandbox, "seccomp_filter", lambda path: None)
     monkeypatch.setattr(sandbox, "gpus_here", lambda: [40, 40])
     assert sandbox.make(cfg).gpus_available() == [40, 40]
+
+
+@pytest.mark.parametrize("after", [[], [0], OSError("no device"), [80]])
+def test_inventory_changed_while_waiting_for_a_claim(rig, monkeypatch, after):
+    cfg, fake, _ = rig
+    assert cli._selftest(cfg, TASK, False) == 0
+    api = Mock()
+    api.hello.return_value = {}
+    worker = node.Worker(cfg, api=api)
+    worker._accepting = (time.time(), True)
+    monkeypatch.setattr(worker, "_room_on_disk", lambda *a, **kw: True)
+    job = {"id": "new", "task": TASK, "submitter": "agent"}
+
+    def claim():
+        if isinstance(after, OSError):
+            fake.sandbox.gpus_available.side_effect = after
+        else:
+            fake.sandbox.gpus_available.return_value = after
+        return job
+
+    api.next.side_effect = claim
+    monkeypatch.setattr(worker, "_take", Mock(return_value=None))
+    monkeypatch.setattr(worker, "_start", Mock())
+    worker.step()
+    api.next.assert_called_once()
+    if after == [80]:
+        worker._take.assert_called_once_with(job)
+    else:
+        worker._take.assert_not_called()
+        worker._start.assert_not_called()
+        assert not worker.accepting() and worker._last_hello == 0
+        assert worker.store.count_total("agent", TASK) == 0
+        worker.step()
+        assert not api.hello.call_args.args[1] and api.hello.call_args.args[2] == []
+        api.next.assert_called_once()
+    worker.store.db.close()

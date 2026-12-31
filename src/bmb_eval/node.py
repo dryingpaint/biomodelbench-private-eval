@@ -487,6 +487,16 @@ class Worker:
 
     # -------------------------------------------------------------- loop
 
+    def _validation_gpu_ready(self) -> bool:
+        checked = self.cfg.validation_gpu_checked
+        if (not self._validation_gpu_lost and checked == enable_shared.validation_gpu_key(self.cfg)
+                and (not checked or enable_shared.validation_gpu_present(self.cfg, self.runner.sandbox))):
+            return True
+        self._validation_gpu_lost = True
+        self._accepting = (0.0, False)
+        self._last_hello = 0.0
+        return False
+
     def step(self) -> bool:
         """One iteration. Returns True if it did anything."""
         did = False
@@ -555,12 +565,7 @@ class Worker:
             return did
         # accepting() is cached. Recheck after reaping and before either kind of
         # claim, including the first idle step after a pause or a completed job.
-        if (self.cfg.validation_gpu_checked != enable_shared.validation_gpu_key(self.cfg)
-                or (self.cfg.validation_gpu_checked
-                    and not enable_shared.validation_gpu_present(self.cfg, self.runner.sandbox))):
-            self._validation_gpu_lost = True
-            self._accepting = (0.0, False)
-            self._last_hello = 0.0
+        if not self._validation_gpu_ready():
             return did
         # Finish anything interrupted by a restart before taking new work.
         local = self.store.next_queued(self._owner())
@@ -577,6 +582,11 @@ class Worker:
         job = self.api.next(**({} if len(tasks) == len(self.cfg.tasks) else {"tasks": tasks}))
         if job:
             jobs = [job, *self._claim_siblings(job)]
+            # A claim can spend a long time waiting for signed links. If the
+            # device went away, leave the job unheld and uncharged for the
+            # next hello instead of recording an unusable local assignment.
+            if not self._validation_gpu_ready():
+                return did
             self._start([(j, need) for j in jobs if (need := self._take(j)) is not None])
             return True
         return did

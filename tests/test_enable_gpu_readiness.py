@@ -1,4 +1,5 @@
 """Sealed Enable GPU readiness. Only synthetic metadata, CPU fixtures and test doubles."""
+import subprocess
 import sys
 import time
 from types import SimpleNamespace as NS
@@ -245,3 +246,35 @@ def test_cached_acceptance_cannot_admit_after_device_loss(rig, monkeypatch, loca
     api.next.assert_not_called()
     assert worker.store.summary() == ({TASK: {"queued": 1}} if local else {})
     worker.store.db.close()
+
+
+@pytest.mark.parametrize("reason", ["timeout", "os_error", "invalid"])
+def test_enable_inventory_is_bounded_and_unreadable_means_unavailable(rig, monkeypatch, reason):
+    cfg, fake, _ = rig
+    monkeypatch.setattr(sandbox, "seccomp_filter", lambda path: None)
+    monkeypatch.setattr(sandbox.shutil, "which", lambda _: "fake-nvidia-smi")
+    calls = []
+
+    def run(cmd, *, timeout=None, **kw):
+        calls.append(timeout)
+        if reason == "timeout":
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        if reason == "os_error":
+            raise OSError("gpu inventory unavailable")
+        return NS(returncode=0, stdout="not-a-number")
+
+    monkeypatch.setattr(sandbox.subprocess, "run", run)
+    backend = sandbox.make(cfg)
+    fake.sandbox = backend
+    assert node.machine_capacity(cfg, backend)[2] == 0
+    assert cli._selftest(cfg, TASK, False) == 1
+    assert calls == [10, 10]
+    fake.evaluate.assert_not_called()
+
+
+def test_no_inventory_policy_change_for_another_task(rig, monkeypatch):
+    cfg, _, _ = rig
+    cfg.tasks["other"] = cfg.tasks.pop(TASK)
+    monkeypatch.setattr(sandbox, "seccomp_filter", lambda path: None)
+    monkeypatch.setattr(sandbox, "gpus_here", lambda: [40, 40])
+    assert sandbox.make(cfg).gpus_available() == [40, 40]

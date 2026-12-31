@@ -791,7 +791,10 @@ def _refusal_held(cfg) -> list[str] | None:
                     return None
                 if not posted:
                     held.add(sid)
-        # As in Worker.step, include queue files written just before store.add.
+        # The single Enable worker stages a .part, replaces the descriptor,
+        # then commits its SQLite reservation. Only the commit establishes a
+        # held job. After restoring a VM there need not be any descriptors.
+        single = set(cfg.tasks) == {enable_shared.TASK}
         queue = cfg.state_dir / "queue"
         try:
             mode = queue.lstat().st_mode
@@ -800,8 +803,12 @@ def _refusal_held(cfg) -> list[str] | None:
         if not stat.S_ISDIR(mode):
             return None
         for job in queue.iterdir():
-            if not stat.S_ISREG(job.lstat().st_mode) or not re.fullmatch(r"[\w-]{1,128}\.json", job.name):
+            if not stat.S_ISREG(job.lstat().st_mode):
                 return None
+            if single and re.fullmatch(r"[\w-]{1,128}\.part", job.name):
+                continue
+            if not re.fullmatch(r"[\w-]{1,128}\.json", job.name) or (single and job.stem not in held):
+                return None  # orphan or disagreement: do not reconcile
             held.add(job.stem)
     except (OSError, sqlite3.Error, ValueError):
         return None

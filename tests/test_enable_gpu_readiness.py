@@ -339,11 +339,11 @@ def test_refusal_reports_only_verified_held_ids(refusal, empty):
         store.mark_posted("posted")
         queue = cfg.state_dir / "queue"
         queue.mkdir()
-        (queue / "local.json").write_bytes(b"{}")
+        (queue / "running.json").write_bytes(b"{}")
     store.db.close()
     before = path.read_bytes()
     confidential._report(cfg)
-    held = [] if empty else ["done", "local", "queued", "running"]
+    held = [] if empty else ["done", "queued", "running"]
     api.hello.assert_called_once_with({}, False, held, confidential.STATUS)
     assert path.read_bytes() == before
 
@@ -395,3 +395,37 @@ def test_other_tasks_report_refusal_unchanged(refusal):
     cfg.tasks["other"] = cfg.tasks.pop(TASK)
     confidential._report(cfg)
     api.hello.assert_called_once_with({}, False, [], confidential.STATUS)
+
+
+@pytest.mark.parametrize("staging", ["orphan_empty", "orphan_populated", "posted", "part", "part_link",
+                                      "part_dir", "bad_name", "part_file_no_queue"])
+def test_refusal_never_invents_a_held_job_from_staging(refusal, staging):
+    cfg, api, path = refusal
+    store = Store(cfg.state_dir)
+    if staging not in ("orphan_empty", "part_file_no_queue"):
+        store.add("queued", TASK, "fake", 0)
+    if staging == "posted":
+        store.add("old", TASK, "fake", 0)
+        store.finish("old", {"status": "ok"})
+        store.mark_posted("old")
+    store.db.close()
+    queue = cfg.state_dir / "queue"
+    queue.mkdir()
+    if staging in ("orphan_empty", "orphan_populated", "posted"):
+        (queue / "old.json").write_bytes(b"{}")
+    elif staging == "part_link":
+        (queue / "old.part").symlink_to(path)
+    elif staging == "part_dir":
+        (queue / "old.part").mkdir()
+    elif staging == "bad_name":
+        (queue / "bad id.part").write_bytes(b"")
+    else:
+        (queue / "old.part").write_bytes(b"")
+    before = path.read_bytes()
+    confidential._report(cfg)
+    if staging in ("part", "part_file_no_queue"):
+        expected = ["queued"] if staging == "part" else []
+        api.hello.assert_called_once_with({}, False, expected, confidential.STATUS)
+    else:
+        api.hello.assert_not_called()
+    assert path.read_bytes() == before

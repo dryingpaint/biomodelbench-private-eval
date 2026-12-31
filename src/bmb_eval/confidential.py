@@ -472,6 +472,8 @@ def _write_json_atomic(path: Path, obj: dict) -> None:
 
 def _connect_with_scratch(args, steps, scratch) -> None:
     import fcntl
+    from http.client import HTTPException
+    from . import enable_publication, enable_shared
     from .cli import _ask, _summary, _user_path, data_problems, write_task_files
     from .config import TaskBinding
     from .contract import Contract
@@ -483,9 +485,17 @@ def _connect_with_scratch(args, steps, scratch) -> None:
     os.chmod(home, 0o700)
     journal_lock = scratch.enter_context((home / "provider.lock").open("a"))
     fcntl.flock(journal_lock, fcntl.LOCK_EX)
+    enable_publication.require_clear(home)
     state_path = home / "provider.json"
-    state = json.loads(state_path.read_text()) if state_path.exists() else {}
+    initial_absence = not state_path.exists()
+    state = {} if initial_absence else json.loads(state_path.read_text())
+    if not isinstance(state, dict) or not isinstance(state.get("tasks", {}), dict):
+        raise SystemExit("Invalid installation record. Stop and contact the operator.")
     hub_url, code = parse_connect(args.code, args.hub or state.get("hub"))
+    if enable_shared.TASK in state.get("tasks", {}) and (
+            state.get("hub") != hub_url or not isinstance(state["tasks"][enable_shared.TASK], dict)
+            or state["tasks"][enable_shared.TASK].get("code") != code):
+        raise SystemExit("Enable installation mismatch. Stop and contact the operator.")
     steps.hub, steps.code = hub_url, code
     project = args.project or state.get("project")
     region = args.region or state.get("region") or LOCATION
@@ -504,6 +514,8 @@ def _connect_with_scratch(args, steps, scratch) -> None:
         query = "?task=" + quote(pkg["task"],safe="") if isolated else ""
         conf = api._req("GET", "/v1/confidential" + query)
     except HubError as e:
+        if enable_shared.TASK in state.get("tasks", {}) or code in str(e):
+            raise SystemExit(enable_publication.STOP) from None
         raise SystemExit(f"Couldn't use that connect link: {e}")
     if isolated and (conf.get("bundle_format") not in (2, 3) or conf.get("pilot_task") != pkg["task"]):
         raise SystemExit("The certified streaming image isn't available. Nothing was uploaded.")
@@ -520,6 +532,42 @@ def _connect_with_scratch(args, steps, scratch) -> None:
         if args.yes:
             raise SystemExit("Atlas uploads require interactive review.")
         verify_release(home, hub_url, pkg, conf, project, scratch)
+    publication = intent = None
+    if pkg["task"] == enable_shared.TASK:
+        previous = state.get("tasks", {}).get(enable_shared.TASK, {}).get("version")
+        if (type(pkg.get("version")) is not int or pkg["version"] not in (6, 7)
+                or (previous == 7 and pkg["version"] != 7)
+                or (pkg["version"] == 7 and (not isolated or conf.get("bundle_format") != 3))):
+            raise SystemExit("Unexpected Enable package or format. Stop and contact the operator.")
+    enable_v7 = pkg["task"] == enable_shared.TASK and pkg["version"] == 7
+    if enable_v7:
+        if not enable_shared.reviewed_enrollment([(7, json.dumps(pkg["files"]))]):
+            raise SystemExit("Unrecognized Enable package. Nothing was uploaded.")
+
+        def snapshots(settings, package):
+            return json.dumps([settings, package], sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+        approved = snapshots(conf, pkg)
+
+        def check_journal():
+            if intent:
+                intent.verify(state_path, state)
+            else:
+                enable_publication.verify_journal(state_path, state)
+
+        def same_release():
+            try:
+                check_journal()
+                current = HubAPI(hub_url, state.get("secret"))
+                matches = snapshots(current._req("GET", "/v1/confidential" + query),
+                                    current.enrollment(code)) == approved
+                check_journal()
+                return matches
+            except (HubError, TypeError, ValueError, HTTPException, OSError):
+                return False
+        publication = enable_publication.prepare(
+            state, hub_url, project, region, code, conf, same_release, args.yes, _ask)
+        enable_publication.verify_journal(state_path, state, absent=initial_absence, initial=True)
     # Remember the hub and project now, so the next task's bare code works even if
     # this one stops at a data problem or isn't approved.
     state.update(hub=hub_url, project=project, region=region)
@@ -542,10 +590,18 @@ def _connect_with_scratch(args, steps, scratch) -> None:
         t0 = progress.step(f"Checking your data ({progress.human_bytes(data_bytes)}) and preparing it "
                            "on this computer", progress.transfer_estimate(data_bytes, mb_per_s=25))
         from . import large_prepare
-        if isolated and large_prepare.supported(contract, source):
+        large = isolated and large_prepare.supported(contract, source)
+        if large:
             data_dir.parent.mkdir(parents=True, exist_ok=True)
             data_dir = Path(scratch.enter_context(tempfile.TemporaryDirectory(dir=data_dir.parent)))
-            inputs_dir, test_dir, n_val, n_test = large_prepare.prepare_split(contract, source, data_dir)
+        link_checks = {}
+        if enable_v7:
+            from .sealed_shards import PreparedLinks
+            links = PreparedLinks(data_dir)
+            link_checks["record_link"] = links.record
+        if large:
+            inputs_dir, test_dir, n_val, n_test = large_prepare.prepare_split(
+                contract, source, data_dir, **link_checks)
             n_rows = n_val + n_test
         else:
             if atlas_mapping is not None:
@@ -553,13 +609,15 @@ def _connect_with_scratch(args, steps, scratch) -> None:
             inputs_dir, answers, n_rows = prepare(contract, source, data_dir)
             test_dir = None
             if contract.split:
-                inputs_dir, test_dir, n_val, n_test = apply_split(contract, data_dir)
+                inputs_dir, test_dir, n_val, n_test = apply_split(contract, data_dir, **link_checks)
             binding = TaskBinding(task, task_dir, inputs_dir / "samples.parquet", answers, contract,
                                   inputs_dir, data_dir / "answers_files"
                                   if (data_dir / "answers_files").exists() else None, test_dir)
             if problems := data_problems(binding):
                 raise DataError(problems)
         if isolated:
+            if enable_v7 and (not contract.split or not n_val or not n_test):
+                raise DataError(["Enable needs both validation and test rows. Nothing was uploaded."])
             # A vector needs one float64 per label in canonical predictions,
             # irrespective of how small the predictions parquet compresses.
             vector_bytes = sum(8*f.length for f in contract.outputs if f.type=="vector")
@@ -574,6 +632,22 @@ def _connect_with_scratch(args, steps, scratch) -> None:
             if footprint > 88 << 30:
                 raise DataError(["Cohort exceeds the streamed worker's plaintext capacity. "
                                  "Contact the operator; nothing was uploaded."])
+            if conf.get("bundle_format") == 3:
+                from .sealed_shards import prepared_stamps, upload_inventory
+                try:
+                    tables = [(data_dir / "answers.parquet", n_rows, contract.answers),
+                              (inputs_dir / "samples.parquet", n_val if contract.split else n_rows, contract.inputs)]
+                    if contract.split:
+                        tables.append((test_dir / "samples.parquet", n_test, contract.inputs))
+                    required = prepared_stamps(data_dir, tables)
+                    inventory = upload_inventory(task_dir, data_dir, pkg["files"])
+                    if enable_v7:
+                        links.check(inventory, required)
+                    if any(inventory.stamps.get(name) != stamp for name, stamp in required.items()):
+                        raise ValueError("incomplete or changed prepared data")
+                except (OSError, ValueError):
+                    raise SystemExit("Unable to confirm the sealed file inventory within worker limits. "
+                                     "Contact the operator; nothing was uploaded.") from None
             scratch_bytes = min(footprint, 1 << 30) if conf.get("bundle_format") == 3 else footprint
             if shutil.disk_usage(tempfile.gettempdir()).free < scratch_bytes + (128 << 20):
                 raise DataError(["Insufficient local scratch space for the encrypted upload. "
@@ -617,6 +691,8 @@ def _connect_with_scratch(args, steps, scratch) -> None:
     if not args.yes and _ask("Approve, encrypt and upload? [y/N] ") not in ("y", "yes"):
         raise SystemExit("Nothing was uploaded or shared. Run the same command again whenever you're ready.")
 
+    if publication:
+        publication.recheck()
     extra = {}
     if isolated:
         namespace = hashlib.sha256(("bmb-stream:"+code).encode()).hexdigest()[:16]
@@ -632,28 +708,60 @@ def _connect_with_scratch(args, steps, scratch) -> None:
                     or _exists("iam","workload-identity-pools","describe",ring,"--location","global",project=project,strict=True)):
                 raise SystemExit("Dedicated names were already in use. No resources were adopted or changed. "
                                  "Retry from the original pilot installation, or contact the operator.")
+            if publication:
+                check_journal()
+                state.setdefault("stream_created", {}).setdefault(task, [])
             state.setdefault("stream_resources",{})[task]=reservation
             _write_json_atomic(state_path, state)
         created = state.setdefault("stream_created",{}).setdefault(task,[])
         def record_created(name):
+            if publication:
+                check_journal()
             created.append(name)
             _write_json_atomic(state_path, state)
         extra={"namespace":namespace, "created":created, "record_created":record_created}
     steps.at("activate")
+    if publication:
+        check_journal()
+        intent = enable_publication.Intent.start(home, publication.previous)
+    confirmation = {"strict_ack": True} if publication else {}
+    reconnect = publication is not None and state.get("node_id") == enable_shared.NODE
+    reconnect_fields = {"upload_protocol":"enable-v7-1","upload_challenge":os.urandom(16).hex()} if reconnect else {}
+    notify_fields = {}
     try:
         client = HubAPI(hub_url, state.get("secret"))
         if isolated:
-            creds = client._req("POST",f"/v1/enroll/{code}",{"name":f"sealed-{project}","isolated":True})
+            creds = client._req("POST", f"/v1/enroll/{code}",
+                                {"name": f"sealed-{project}", "isolated": True, **reconnect_fields}, **confirmation)
         else:
             creds = client.activate(code, f"sealed-{project}")
-    except HubError as e:
+    except (HubError, ValueError, TypeError, HTTPException, OSError) as e:
+        if publication:
+            raise SystemExit(enable_publication.STOP) from None
+        if not isinstance(e, HubError):
+            raise
         raise SystemExit(f"Couldn't finish connecting: {e}")
+    if publication:
+        if reconnect:
+            if type(creds) is not dict:
+                raise SystemExit(enable_publication.STOP)
+            if creds.pop("upload_challenge", None) != reconnect_fields["upload_challenge"]:
+                raise SystemExit(enable_publication.STOP)
+            attempt = creds.pop("upload_attempt", None)
+            if (type(attempt) is not str or len(attempt) != 32
+                    or any(c not in "0123456789abcdef" for c in attempt)):
+                raise SystemExit(enable_publication.STOP)
+            notify_fields = {"upload_attempt": attempt}
+        enable_publication.verify_activation(creds, state, existing=bool(publication.previous))
+        check_journal()
     state.update(hub=hub_url, project=project, node_id=creds["node_id"])
     if "secret" in creds:
         state["secret"] = creds["secret"]
     state.setdefault("tasks", {})[task] = {"code": code, "data": str(_user_path(args.data)),
                                            "version": int(pkg.get("version", 1))}
     _write_json_atomic(state_path, state)
+    if publication:
+        intent.verify(state_path, state)
 
     steps.at("cloud_setup")
     t0 = progress.step(f"Setting up your key and storage in Google Cloud project {project}",
@@ -664,6 +772,8 @@ def _connect_with_scratch(args, steps, scratch) -> None:
         ptr = setup_provider_cloud(project, conf["digest"], conf["workload_sa"],
                                    bool(conf.get("gpu_preview")), region, **extra)
     except GcloudError as e:
+        if publication:
+            raise SystemExit(enable_publication.STOP) from None
         if "constraints/gcp.resourceLocations" in str(e):
             steps.reason = "region_blocked"
             raise SystemExit(f"Your organization doesn't allow Google Cloud resources in {region}. "
@@ -671,6 +781,8 @@ def _connect_with_scratch(args, steps, scratch) -> None:
                              "    --region europe-west4      (or europe-west1, asia-northeast1, us-east1 ...)\n"
                              "Your data stays encrypted in that region; it works the same.") from None
         raise
+    if publication:
+        check_journal()
     progress.done(t0, "Key and storage ready")
     node = {"hub": hub_url, "node_id": state["node_id"], "secret": state["secret"], "task": task,
             "package_version": int(pkg.get("version", 1))}
@@ -679,7 +791,14 @@ def _connect_with_scratch(args, steps, scratch) -> None:
         t0 = progress.step("Encrypting the cohort in chunks, then uploading to your bucket")
         if conf.get("bundle_format") == 3:
             from .sealed_shards import upload_shards
-            upload_shards(project, ptr["KEY"], ptr["BUCKET"], task_dir, data_dir, node, pkg["files"], _gcloud)
+            try:
+                receipt = upload_shards(project, ptr["KEY"], ptr["BUCKET"], task_dir, data_dir,
+                                        node, pkg["files"], _gcloud, inventory=inventory,
+                                        publication=publication)
+            except (GcloudError, OSError, ValueError):
+                if publication:
+                    raise SystemExit(enable_publication.STOP) from None
+                raise
         else:
             upload_stream(project, ptr["KEY"], ptr["BUCKET"], task_dir, data_dir, node, pkg["files"])
     else:
@@ -689,13 +808,25 @@ def _connect_with_scratch(args, steps, scratch) -> None:
         upload_sealed(project, ptr["KEY"], ptr["BUCKET"], task, sealed)
     progress.done(t0, "Encrypted copy uploaded")
     steps.at("notify")
+    if publication:
+        intent.verify(state_path, state)
     try:
-        HubAPI(hub_url, state["secret"])._req("POST", "/v1/node/confidential",
-                                              {**ptr, "digest": conf["digest"],
-                                               **({"signing_key": extra["signing_key"]}
-                                                  if extra.get("signing_key") else {})})
-    except HubError as e:
+        ack = HubAPI(hub_url, state["secret"])._req(
+            "POST", "/v1/node/confidential", {**ptr, "digest": conf["digest"], **notify_fields,
+            **({"signing_key": extra["signing_key"]} if extra.get("signing_key") else {})}, **confirmation)
+    except (HubError, ValueError, TypeError, HTTPException, OSError) as e:
+        if publication:
+            raise SystemExit(enable_publication.STOP) from None
+        if not isinstance(e, HubError):
+            raise
         raise SystemExit(f"Uploaded, but couldn't tell BioModelBench: {e}. Run the same command again.")
+    if publication:
+        if reconnect and (type(ack) is not dict or ack.pop("upload_attempt",None)!=notify_fields["upload_attempt"]):
+            raise SystemExit(enable_publication.STOP)
+        enable_publication.verify_notification(ack)
+        publication.confirm(receipt)
+        intent.verify(state_path, state)
+        intent.complete(receipt[0])
     if conf.get("upload_only"):
         print(f"\n✓ Upload registered. Task '{task}' is sealed in {ptr['BUCKET']}. No evaluation was started.")
     else:
@@ -757,11 +888,83 @@ def say(**kv) -> None:
     print("BMB " + json.dumps(kv), flush=True)
 
 
+def _refusal_held(cfg) -> list[str] | None:
+    """Return Enable's restored inventory without creating or migrating a store.
+
+    Hello doubles as reconciliation: even an omitted inventory means 'nothing
+    held'. Never turn an unreadable snapshot into an immediate mass requeue.
+    This is not a lease: the launcher can still reclaim after node silence.
+    """
+    import sqlite3
+    from . import enable_shared
+    from .store import SCHEMA
+
+    if not cfg.sealed or enable_shared.TASK not in cfg.tasks:
+        return []
+    boot = STATUS.get("unsealed")
+    if (not isinstance(boot, dict) or boot.get("state_restored") is not True
+            or boot.get("tasks") != sorted(cfg.tasks)):
+        return None
+    held = set()
+    try:
+        path = cfg.state_dir / "node.db"
+        if not stat.S_ISDIR(cfg.state_dir.lstat().st_mode) or not stat.S_ISREG(path.lstat().st_mode):
+            return None
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            db.execute("BEGIN")
+            if db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+                return None
+            # Compare the minimum schema without migrating the restored DB.
+            # Legacy stores can lack appended split/kind/owner fields. Only
+            # ordinary full tables with exactly the original keys are reliable.
+            with contextlib.closing(sqlite3.connect(":memory:")) as reference:
+                reference.executescript(SCHEMA)
+                for table in ("submissions", "counters", "ladder"):
+                    kind = db.execute("SELECT type FROM sqlite_master WHERE name=?", (table,)).fetchone()
+                    query = f"PRAGMA table_info({table})"
+                    expected = set(reference.execute(query))
+                    actual = set(db.execute(query))
+                    if kind != ("table",) or not expected <= actual or any(c[5] for c in actual - expected):
+                        return None
+            for sid, task, status, posted in db.execute("SELECT id, task, status, posted FROM submissions"):
+                if (task not in cfg.tasks or not isinstance(sid, str) or not re.fullmatch(r"[\w-]{1,128}", sid)
+                        or status not in ("queued", "running", "done") or posted not in (0, 1)
+                        or (posted and status != "done")):
+                    return None
+                if not posted:
+                    held.add(sid)
+        # The single Enable worker stages a .part, replaces the descriptor,
+        # then commits its SQLite reservation. Only the commit establishes a
+        # held job. After restoring a VM there need not be any descriptors.
+        single = set(cfg.tasks) == {enable_shared.TASK}
+        queue = cfg.state_dir / "queue"
+        try:
+            mode = queue.lstat().st_mode
+        except FileNotFoundError:
+            return sorted(held)
+        if not stat.S_ISDIR(mode):
+            return None
+        for job in queue.iterdir():
+            if not stat.S_ISREG(job.lstat().st_mode):
+                return None
+            if single and re.fullmatch(r"[\w-]{1,128}\.part", job.name):
+                continue
+            if not re.fullmatch(r"[\w-]{1,128}\.json", job.name) or (single and job.stem not in held):
+                return None  # orphan or disagreement: do not reconcile
+            held.add(job.stem)
+    except (OSError, sqlite3.Error, ValueError):
+        return None
+    return sorted(held)
+
+
 def _report(cfg) -> None:
     """Send STATUS to the hub now (e.g. before refusing work and exiting)."""
     from .node import HubAPI, HubError
+    held = _refusal_held(cfg)
+    if held is None:
+        return
     try:
-        HubAPI(cfg.hub["url"], cfg.hub["secret"]).hello({}, False, [], STATUS)
+        HubAPI(cfg.hub["url"], cfg.hub["secret"]).hello({}, False, held, STATUS)
     except (HubError, KeyError):
         pass
 
@@ -1084,9 +1287,14 @@ def cmd_confidential_node(args) -> None:
 
     worker = Worker(cfg, prepare_split=prepare_split)
     worker.status = STATUS
-    lost = worker.drop_lost_jobs()     # interrupted by a VM replacement: the hub re-runs them
-    n = worker.store.requeue_running()
-    say(step="running", requeued=n, lost_on_restart=lost)
+    if cfg.validation_gpu_checked and not worker._validation_gpu_ready():
+        # The device failed between self-test and recovery. Preserve admissions
+        # and let step() drain completed receipts without starting any work.
+        say(step="refused", reason="validation GPU unavailable; recovery deferred")
+    else:
+        lost = worker.drop_lost_jobs()     # interrupted by a VM replacement: the hub re-runs them
+        n = worker.store.requeue_running()
+        say(step="running", requeued=n, lost_on_restart=lost)
     idle_since = time.time()
     while True:
         try:
@@ -1105,7 +1313,7 @@ def cmd_confidential_node(args) -> None:
 
 
 def add_parsers(sub) -> None:
-    p = sub.add_parser("connect-confidential",
+    p = sub.add_parser("connect-confidential", allow_abbrev=False,
                        help="seal a task's data for BioModelBench's sealed machine (no node to run)")
     p.add_argument("code", help="the code from BioModelBench's email")
     p.add_argument("--data", required=True, help="your data file or folder")

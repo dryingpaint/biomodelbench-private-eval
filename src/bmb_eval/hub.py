@@ -47,7 +47,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import enable_once, enable_shared, finish_reuse, release
+from . import enable_lanes, enable_once, enable_shared, finish_reuse, release, scorer_drain
 from .blobs import BlobCache, check_manifest, manifest_id
 from .contract import Contract
 from .errors import ERRORS, EvalError
@@ -76,7 +76,7 @@ CREATE TABLE IF NOT EXISTS submissions (
 CREATE TABLE IF NOT EXISTS setup_reports (   -- a provider's connect command that failed
     code TEXT NOT NULL, step TEXT NOT NULL, reason TEXT NOT NULL, detail TEXT NOT NULL,
     at REAL NOT NULL);
-"""
+""" + enable_lanes.SCHEMA
 ONLINE_S = 120          # a node that polled within this window is "online"
 DEAD_NODE_S = 900       # after this long without a check-in, a node's jobs may move to another
 STALL_S = 3600          # a code used this long ago whose setup never finished is "stalled"
@@ -84,7 +84,13 @@ STALL_S = 3600          # a code used this long ago whose setup never finished i
 # that stopped checking in (last_seen before ?), if this one says it accepts the task's jobs.
 # Taken over in one step, so a job counts against its caps on the old node until it does on the
 # new one. Never of a task a sealed node serves.
-CLAIMABLE = """(s.status='queued' OR (s.status='assigned' AND s.node_id <> t.node_id
+# A pre-upgrade recovery race could leave a result on a queued row. Preserve
+# that evidence for reconciliation; never dispatch or replace it automatically.
+# An ordinary assignment retains its timestamp on requeue. It is also
+# checked after link signing. Don't reuse that claim on a tied or rewound
+# clock; let other jobs proceed without inventing a new quota timestamp.
+CLAIMABLE = scorer_drain.CAN_CLAIM + """ AND s.result IS NULL AND (s.assigned IS NULL OR s.assigned < ?)
+    AND (s.status='queued' OR (s.status='assigned' AND s.node_id <> t.node_id
     AND s.node_id IN (SELECT d.node_id FROM node_tasks d JOIN nodes n ON n.id = d.node_id
                       WHERE d.task = s.task AND n.last_seen < ?)
     AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = t.node_id AND n.accepting
@@ -94,9 +100,13 @@ CLAIMABLE = """(s.status='queued' OR (s.status='assigned' AND s.node_id <> t.nod
 # Which job a node takes first. A sealed node runs one at a time, so there the attempt whose last
 # turn on the node is longest ago goes first: one run's burst of submissions doesn't hold up the
 # others. Then, and on every other node, the oldest job.
-TURNS = """ ORDER BY CASE WHEN EXISTS (SELECT 1 FROM nodes n WHERE n.id = t.node_id AND n.confidential IS NOT NULL)
-    THEN (SELECT MAX(b.assigned) FROM submissions b WHERE b.agent = s.agent AND b.node_id = t.node_id) END,
-    s.created"""
+_LAST_TURN = """ ORDER BY CASE WHEN EXISTS (SELECT 1 FROM nodes n WHERE n.id = t.node_id AND n.confidential IS NOT NULL)
+    THEN (SELECT MAX(b.assigned) FROM submissions b WHERE b.agent = s.agent AND b.node_id = t.node_id) END,"""
+TURNS = _LAST_TURN + " s.created"
+# Same queue order. When several lanes poll at the exact same wall-clock tick,
+# break equal turn timestamps by reservation order, never by advancing quota time.
+LANE_TURNS = _LAST_TURN + """ (SELECT MAX(c.rowid) FROM enable_lane_claims c
+    JOIN submissions b ON b.id=c.sid WHERE b.agent=s.agent AND b.node_id=t.node_id), s.created"""
 # What a failed connect may report: its step and a fixed reason, plus an exception's
 # class name for unexpected errors. Never data, paths or error text.
 SETUP_STEPS = {"start", "gcloud_check", "fetch_task", "sandbox_image", "data_check",
@@ -900,7 +910,8 @@ class HubStore:
             "SELECT e.task, MAX(e.version) FROM enrollments e JOIN node_tasks n ON n.task = e.task "
             "WHERE n.node_id=? AND e.used_by=? GROUP BY e.task", (node_id, node_id))}
 
-    def activate(self, code: str, node_id: str | None, name: str, *, isolated: bool = False) -> dict:
+    def activate(self, code: str, node_id: str | None, name: str, *, isolated: bool = False,
+                 upload_challenge: str | None = None) -> dict:
         """Bind the code's task to a node, creating the node if needed."""
         e = self.enrollment(code)
         # Reusable by the node it's bound to (re-runs, updates); any other
@@ -923,7 +934,23 @@ class HubStore:
                     raise KeyError("Existing node cannot be repurposed; use a dedicated enrollment")
         owners = {r[0] for r in self.q("SELECT node_id FROM node_tasks WHERE task=?", (task,))}
         extra = self.q("SELECT extra FROM enrollments WHERE code=?", (code,), one=True)[0]
+        attempt = None
+        if task == enable_shared.TASK and (
+            enable_shared.NODE in owners or node_id == enable_shared.NODE
+            or scorer_drain.reconnect_held(self)
+        ):
+            if not (isolated and not extra and e[2] == node_id == enable_shared.NODE
+                    and owners == {node_id}):
+                raise KeyError("Reconcile the original dedicated connection first.")
+            if upload_challenge is not None:
+                if not scorer_drain._valid_ticket(upload_challenge):
+                    raise ValueError("No verified upload request.")
+                attempt = scorer_drain.reserve_reconnect(self, node_id, code)
+            elif scorer_drain.reconnect_held(self):
+                raise ValueError("Upload window unavailable.")
         out = {"task": task}
+        if attempt is not None:
+            out.update(upload_attempt=attempt,upload_challenge=upload_challenge)
         if node_id is None:
             node_id = "node_" + secrets.token_hex(6)
             secret = "bmbn_" + secrets.token_urlsafe(32)
@@ -1075,7 +1102,7 @@ def code_tarball(root: Path, rel: dict | None = None) -> bytes | None:
     if not (root / "setup.sh").is_file():
         return None
     include = ["pyproject.toml", "README.md", "setup.sh", "bmb-eval", "sandbox", "src", "docs",
-               "deploy/confidential/verify-image.sh"]
+               "deploy/confidential/verify-image.sh", "deploy/confidential/verify-client.py"]
 
     def clean(ti: tarfile.TarInfo) -> tarfile.TarInfo | None:
         if "__pycache__" in ti.name or ti.name.endswith(".pyc"):
@@ -1293,7 +1320,7 @@ class Presigner:
         with self._lock:
             self._checked = {k: t for k, t in self._checked.items() if t > now}
         for agent, mid in self.store.q("SELECT DISTINCT agent, manifest_id FROM submissions "
-                                       "WHERE status IN ('queued','once_starting','once_ready')"):
+                                       "WHERE result IS NULL AND status IN ('queued','once_starting','once_ready')"):
             if enable_once.reserved(agent):
                 lease = self.store.setting(enable_once.LEASE)
                 if lease is not None and lease["mid"] == mid:
@@ -1401,6 +1428,12 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
     tarball = code_tarball(repo_root, rel)
     install_sh = repo_root / "install.sh"
     confidential_sh = repo_root / "confidential.sh"
+    # A running Hub serves one matching installer and tarball even if the
+    # checkout on disk is updated before this process stops.
+    sealed_script = None
+    if confidential_sh.is_file() and tarball:
+        sealed_script = (confidential_sh.read_text().replace("__BMB_HUB__", public_url)
+                         .replace("__BMB_CLIENT_SHA256__", hashlib.sha256(tarball).hexdigest()).encode())
     verify_sh = repo_root / "deploy" / "confidential" / "verify-image.sh"
     pages = {"/guide": repo_root / "docs" / "PROVIDER_SETUP.md"}
     image_tar = store.state / "sandbox-image.tar"
@@ -1412,6 +1445,8 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
         files = {}
         if install_sh.is_file():
             files["install.sh"] = _digest(install_sh.read_text().replace("__BMB_HUB__", public_url).encode())
+        if sealed_script:
+            files["confidential.sh"] = _digest(sealed_script)
         if tarball:
             files["bmb-eval.tar.gz"] = _digest(tarball)
         files["sandbox-image.tar"] = published_image(store.state, expected_stamp)
@@ -1429,13 +1464,15 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
         _head = False   # HEAD request: send headers only
 
         def _send(self, code: int, obj=None, body: bytes | None = None,
-                  ctype: str = "application/json") -> None:
+                  ctype: str = "application/json", *, lane_busy: bool | None = None) -> None:
             if obj is not None:
                 body = json.dumps(obj).encode()
             body = body or b""
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
+            if lane_busy is not None:
+                self.send_header(enable_lanes.BUSY, "1" if lane_busy else "0")
             self.end_headers()
             if not self._head:
                 self.wfile.write(body)
@@ -1475,9 +1512,8 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
             if p == "/install.sh" and install_sh.is_file():
                 body = install_sh.read_text().replace("__BMB_HUB__", public_url).encode()
                 return self._send(200, body=body, ctype="text/x-shellscript")
-            if p == "/confidential.sh" and confidential_sh.is_file():
-                body = confidential_sh.read_text().replace("__BMB_HUB__", public_url).encode()
-                return self._send(200, body=body, ctype="text/x-shellscript")
+            if p == "/confidential.sh" and sealed_script:
+                return self._send(200, body=sealed_script, ctype="text/x-shellscript")
             if p == "/v1/confidential/provenance":
                 prov = store.setting("sealed_pilot_provenance:"+qs["task"] if "task" in qs else "confidential_provenance")
                 return self._send(200, prov) if prov else self._err(404, "not_found", "No provenance.")
@@ -1612,12 +1648,17 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 try:
                     body = self._json_body()
                     node_id = store.node(self._bearer()) if self._bearer() else None
+                    reconnect = node_id == enable_shared.NODE
+                    if reconnect and (body.get("upload_protocol") != "enable-v7-1"
+                                      or not scorer_drain._valid_ticket(body.get("upload_challenge"))):
+                        raise ValueError("This connection needs a verified upload window.")
                     out = store.activate(m.group(1), node_id, str(body.get("name", ""))[:64],
-                                         isolated=body.get("isolated") is True)
+                                         isolated=body.get("isolated") is True,
+                                         upload_challenge=body.get("upload_challenge") if reconnect else None)
                 except (KeyError, ValueError) as e:
                     return self._err(409, "code_invalid", str(e).strip("'\""))
-                print(f"[bmb-hub] code {m.group(1)} activated for task {out['task']} by node "
-                      f"{out['node_id']} ({str(body.get('name', ''))[:64]})", flush=True)
+                print(f"[bmb-hub] enrollment activated for task {out['task']} "
+                      f"by node {out['node_id']}", flush=True)
                 return self._send(200, out)
             if p.startswith("/v1/node/"):
                 return self._node_post(p)
@@ -1814,22 +1855,78 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
 
         # ------------------------------------------------------------- nodes
 
-        def _node(self) -> str | None:
+        def _node(self, *, poll=False) -> str | None:
+            self._seen_at = time.time()
             node = store.node(self._bearer())
+            self._lane = None
             if node is None:
                 self._err(401, "unauthorized", "Missing or invalid node secret.")
             else:
+                if node == enable_shared.NODE:
+                    with store._conn() as db:
+                        self._lane = enable_lanes.identify(db, self.headers, poll=poll)
+                elif any(self.headers.get_all(k) for k in enable_lanes.HEADERS):
+                    raise enable_lanes.Conflict()
                 if store.q("SELECT last_seen FROM nodes WHERE id=?", (node,), one=True)[0] is None:
                     print(f"[bmb-hub] node {node} checked in for the first time", flush=True)
-                store.q("UPDATE nodes SET last_seen=? WHERE id=?", (time.time(), node))
+                # Older or simultaneous requests must not restore a stale
+                # check-in. On a tie neither request may discard assignments.
+                store.q("UPDATE nodes SET last_seen=CASE WHEN last_seen=? THEN last_seen+0.000001 "
+                        "ELSE ? END WHERE id=? AND (last_seen IS NULL OR last_seen<=?)",
+                        (self._seen_at, self._seen_at, node, self._seen_at))
             return node
 
+        def _lane_empty(self):
+            with store.tx() as db:
+                busy = enable_lanes.busy(db, self._lane)
+            return self._send(204, lane_busy=busy)
+
+        def _lane_next(self, qs):
+            # One enrollment, no sibling batches or cross-task handouts.
+            raw = self.path.partition("?")[2]
+            if raw and ("&" in raw or set(qs) != {"tasks"}
+                        or urllib.parse.unquote_plus(qs["tasks"]) != enable_shared.TASK):
+                return self._lane_empty()
+            with store.tx() as db:
+                job = enable_lanes.claim(db, self._lane, time.time(), LANE_TURNS)
+                if job:
+                    sid, task, agent, mid, split, kind, gid = job[:7]
+                    elsewhere = store.used_elsewhere(db, enable_shared.NODE, task, agent, kind)
+            if not job:
+                return self._lane_empty()
+            # Don't hold a Hub write lock over a signer call or a socket write.
+            try:
+                manifest = store.manifest(mid)
+                if manifest_id(manifest) != mid:
+                    raise enable_lanes.Conflict()
+                owner = finish_reuse.for_job(store, agent, mid, (sid, task, kind, split))
+                downloads = sign_all(blobs, owner, manifest["files"])
+            except enable_lanes.Conflict:
+                raise
+            except Exception:
+                return self._err(503, "links_unavailable", "Retry the original poll.")
+            with store.tx() as db:
+                handed = enable_lanes.finish_handout(db, self._lane, job)
+            if not handed:
+                return self._lane_empty()
+            self._send(200, {"submission_id": sid, "task": task, "submitter": agent,
+                             "split": split, "kind": kind, "manifest": manifest, "bundle_id": mid,
+                             "group_id": gid, "siblings": 0, "used_elsewhere": elsewhere,
+                             "downloads": downloads})
+
+        @scorer_drain.current_worker(store, claim=True)
+        @enable_lanes.guarded
         def _node_get(self, p: str, qs: dict) -> None:
-            node = self._node()
+            # A HEAD probe cannot receive a handout or prove worker liveness.
+            if self._head and p == "/v1/node/next":
+                return self._send(204)
+            node = self._node(poll=True)
             if node is None:
                 return
             if p != "/v1/node/next":
                 return self._err(404, "not_found", "No such endpoint.")
+            if self._lane is not None:
+                return self._lane_next(qs)
             # `tasks`: only jobs of these tasks (a node some of whose tasks are blocked). With
             # bundle_id, split and submitter: a sibling of a job the node holds (family batching).
             only = {k: urllib.parse.unquote_plus(qs[k]) for k in ("bundle_id", "split", "submitter", "tasks")
@@ -1866,7 +1963,9 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                     where += " AND s.task=? AND ?"
                     args.extend((enable_shared.TASK, bool(row and json.loads(row[0]) == enable_shared.ACTIVE)))
                 lease = enable_once._setting(db, enable_once.LEASE) if node == enable_shared.NODE else None
-                if lease != observed:
+                if db.execute("SELECT 1 FROM settings WHERE key=?", (scorer_drain.NODE+node,)).fetchone():
+                    rows = []
+                elif lease != observed:
                     rows = []
                 elif lease is not None:
                     rows = enable_once.claim(db, lease, only, now)
@@ -1876,14 +1975,21 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                         "FROM submissions s JOIN node_tasks t ON t.task = s.task WHERE t.node_id=? "
                         "AND " + CLAIMABLE + where + TURNS + " LIMIT 1) "
                         "RETURNING id, task, agent, manifest_id, split, kind, group_id",
-                        (node, now, node, dead, *args)).fetchall()
+                        (node, now, node, now, dead, *args)).fetchall()
                 if rows:
+                    # Authentication may predate a stalled write lock. A new
+                    # assignment proves liveness at the claim, not just at
+                    # request arrival. If an earlier inventory has a later
+                    # wall time, break its equality guard as for a tied
+                    # check-in; it cannot describe this just-claimed job.
+                    db.execute("UPDATE nodes SET last_seen=CASE WHEN last_seen>? THEN last_seen+0.000001 "
+                               "ELSE ? END WHERE id=?", (now, now, node))
                     # What a node that batches families may claim with it, counted now: a
                     # family's jobs are queued together when it is committed.
                     siblings = db.execute(
                         "SELECT COUNT(*) FROM submissions s JOIN node_tasks t ON t.task = s.task "
                         "WHERE t.node_id=? AND " + CLAIMABLE + " AND s.manifest_id=? AND s.split=? "
-                        "AND s.agent=?", (node, dead, rows[0][3], rows[0][4], rows[0][2])).fetchone()[0]
+                        "AND s.agent=?", (node, now, dead, rows[0][3], rows[0][4], rows[0][2])).fetchone()[0]
                     elsewhere = store.used_elsewhere(db, node, rows[0][1], rows[0][2], rows[0][5])
             if not rows:
                 return self._send(204)
@@ -1894,15 +2000,34 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 manifest = store.manifest(mid)
                 owner = finish_reuse.for_job(store, agent, mid, (sid, task, kind, split))
                 downloads = sign_all(blobs, owner, manifest["files"])
+                # Preparing links is deliberately outside the write lock. A
+                # late result or a recovery can invalidate this handout.
+                if not store.q("SELECT 1 FROM submissions WHERE id=? AND node_id=? AND assigned=? "
+                               "AND status='assigned' AND result IS NULL", (sid, node, now), one=True):
+                    return self._send(204)
             self._send(200, {"submission_id": sid, "task": task, "submitter": agent,
                              "split": split, "kind": kind, "manifest": manifest, "bundle_id": mid,
                              "group_id": gid, "siblings": siblings, "used_elsewhere": elsewhere,
                              "downloads": downloads})
 
+        @scorer_drain.current_worker(store)
+        @enable_lanes.guarded
         def _node_post(self, p: str) -> None:
             node = self._node()
             if node is None:
                 return
+            if self._lane is not None:
+                if p == "/v1/node/hello":
+                    body = enable_lanes.read_body(self, MAX_HELLO_BYTES)
+                    with store.tx() as db:
+                        enable_lanes.hello(db, self._lane, body, self._seen_at, ONLINE_S)
+                    return self._send(200, {"ok": True, "versions": store.task_versions(node)})
+                if m := re.fullmatch(r"/v1/node/results/([\w-]{1,128})", p):
+                    body = enable_lanes.read_body(self, MAX_RESULT_BYTES)
+                    with store.tx() as db:
+                        ack = enable_lanes.result(db, self._lane, m.group(1), body)
+                    return self._send(200, ack)
+                raise enable_lanes.Conflict()
             try:
                 body = self._json_body(MAX_HELLO_BYTES if p == "/v1/node/hello" else MAX_RESULT_BYTES)
             except ValueError:
@@ -1918,14 +2043,22 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 st = body.get("status")
                 if isinstance(st, dict) and len(json.dumps(st)) < 8192:
                     store.q("UPDATE nodes SET status=? WHERE id=?", (json.dumps(st), node))
-                # Jobs this node claimed but no longer holds (crash before saving) go back.
-                held = set(body.get("held") or [])
+                # A worker may have crashed before saving an assignment. Never
+                # turn a malformed or missing inventory into an empty one.
+                held = body.get("held")
                 if node == enable_shared.NODE:
                     enable_once.hello(store, body)
-                for (sid,) in store.q("SELECT id FROM submissions WHERE node_id=? AND status='assigned'",
-                                      (node,)):
-                    if sid not in held:
-                        store.q("UPDATE submissions SET status='queued', node_id=NULL WHERE id=?", (sid,))
+                if isinstance(held, list) and all(isinstance(sid, str) and re.fullmatch(r"[\w-]{1,128}", sid)
+                                                  for sid in held):
+                    # Check ownership and state in the write itself. Results,
+                    # takeovers and newer claims can arrive during this hello.
+                    store.q("UPDATE submissions SET status='queued', node_id=NULL "
+                            "WHERE node_id=? AND status='assigned' AND result IS NULL "
+                            "AND (assigned IS NULL OR assigned < ?) "
+                            "AND id NOT IN (SELECT value FROM json_each(?)) "
+                            "AND EXISTS (SELECT 1 FROM nodes WHERE id=? AND last_seen=?) AND "
+                            + scorer_drain.CAN_RECOVER,
+                            (node, self._seen_at, json.dumps(held), node, self._seen_at))
                 return self._send(200, {"ok": True, "versions": store.task_versions(node)})
             if p == "/v1/node/confidential":
                 # Where a sealed node's data lives (non-secret pointers), for launching it.
@@ -1945,17 +2078,30 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 signed = body.get("signing_key")
                 signed = ({"signing_key": signed} if isinstance(signed, str) and not isolation
                           and re.fullmatch(r"[A-Z0-9_]{1,40}:[0-9a-f]{64}", signed) else {})
-                store.q("UPDATE nodes SET confidential=? WHERE id=?",
-                        (json.dumps({**{k: body[k] for k in keys}, **signed}), node))
+                pointers = {**{k: body[k] for k in keys}, **signed}
+                if node == enable_shared.NODE:
+                    try:
+                        scorer_drain.record_reconnect(store, pointers, body.get("upload_attempt"))
+                    except ValueError:
+                        return self._err(409,"not_confirmed","Reconcile the original upload before continuing.")
+                    return self._send(200, {"ok": True, "upload_attempt":body["upload_attempt"]})
+                else:
+                    store.q("UPDATE nodes SET confidential=? WHERE id=?", (json.dumps(pointers), node))
                 return self._send(200, {"ok": True})
             if m := re.fullmatch(r"/v1/node/results/([\w-]{1,128})", p):
                 sid = m.group(1)
                 # Accept from a node that serves the task, even if the job was
                 # re-queued while its result was in flight.
-                binding = store.q("SELECT s.agent FROM submissions s JOIN node_tasks t ON t.task = s.task "
+                binding = store.q("SELECT s.agent,s.task FROM submissions s JOIN node_tasks t ON t.task = s.task "
                                   "WHERE s.id=? AND t.node_id=?", (sid, node), one=True)
                 if not binding:
                     return self._err(404, "not_found", "No such job.")
+                if binding[1] == enable_shared.TASK:
+                    # Neither stale peer bindings nor a missing generation may
+                    # divert a pooled SID into a generic or one-shot ACK.
+                    with store._conn() as db:
+                        if scorer_drain._pool_history(db):
+                            raise enable_lanes.Conflict()
                 if enable_once.reserved(binding[0]):
                     if not enable_once.complete(store, sid, node, body):
                         # The frozen node drops only this exact permanent error;
@@ -1964,8 +2110,10 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                     return self._send(200, {"ok": True})
                 # The first result stands: a job re-queued to another of the task's nodes
                 # while this one's result was in flight may report twice.
-                store.q("UPDATE submissions SET status='done', node_id=?, result=? "
-                        "WHERE id=? AND status<>'done'", (node, json.dumps(body), sid))
+                with store.tx() as db:
+                    accepted = scorer_drain.record_result(db, sid, node, body)
+                if not accepted:
+                    return self._err(409, "receipt_conflict", "Preserve the original result for reconciliation.")
                 return self._send(200, {"ok": True})
             self._err(404, "not_found", "No such endpoint.")
 
@@ -2366,20 +2514,21 @@ def main(argv=None) -> None:
         print("Validation launch recorded. Do not resubmit; check for the result.")
     elif args.cmd == "confidential-launch":
         from .sealed_launcher import launch, approved_image
-        row = store.q("SELECT confidential FROM nodes WHERE id=?", (args.node_id,), one=True)
-        if not row or not row[0]:
-            raise SystemExit(f"node {args.node_id} has no sealed data")
-        pointers = json.loads(row[0])
-        selected = approved_image(store, pointers, args.node_id)
-        prev = store.setting(f"sealed_launch:{args.node_id}") or {}
-        options = {}
-        if selected.get("shared_enable_v6"):
-            if prev.get("state") == "launching" or prev.get("cleanup_retry_after", 0) > time.time():
-                raise SystemExit("Enable launch or cleanup pending; let the Hub retry.")
-            options = {"start_at": prev.get("place", 0) + int(bool(prev.get("error"))),
-                       "enable_target": prev.get("enable_target")}
         with enable_once.placement(store, args.node_id):
-            res = launch(args.node_id, pointers, selected, network=store.setting("sealed_network"), **options)
+            row = store.q("SELECT confidential FROM nodes WHERE id=?", (args.node_id,), one=True)
+            if not row or not row[0]:
+                raise SystemExit(f"node {args.node_id} has no sealed data")
+            pointers = json.loads(row[0])
+            selected = approved_image(store, pointers, args.node_id)
+            prev = store.setting(f"sealed_launch:{args.node_id}") or {}
+            options = {}
+            if selected.get("shared_enable_v6"):
+                if prev.get("state") == "launching" or prev.get("cleanup_retry_after", 0) > time.time():
+                    raise SystemExit("Enable launch or cleanup pending; let the Hub retry.")
+                options = {"start_at": prev.get("place", 0) + int(bool(prev.get("error"))),
+                           "enable_target": prev.get("enable_target")}
+            res = launch(args.node_id, pointers, selected, network=store.setting("sealed_network"),
+                         **options, **scorer_drain.generation_options(store,args.node_id))
             store.set_setting(f"sealed_launch:{args.node_id}", {"at": time.time(), **res, "digest": selected["digest"],
                               **({"shared_enable_v6":True} if selected.get("shared_enable_v6") else {}),
                               **({"pilot_project":selected.get("pilot_project")} if selected.get("pilot_task") else {})})

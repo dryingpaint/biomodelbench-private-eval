@@ -179,7 +179,8 @@ class Runner:
                                     contract_mount],
                             env={}, limits=lim,
                             timeout_s=lim.predict_timeout_s,
-                            stdout_cap=lim.max_predictions_mb << 20, gpus=lim.gpus)
+                            stdout_cap=lim.max_predictions_mb << 20, gpus=lim.gpus,
+                            **({"predict_for": (t.id, split)} if self.cfg.compiler_tasks else {}))
         if r.stdout_overflow:
             raise EvalError("predictions_too_large")
         if r.timed_out:
@@ -265,6 +266,8 @@ class Runner:
         it: out of time or memory) and must run alone; nothing is recorded for it."""
         if not self.cfg.batch_families:
             raise PermissionError("this node doesn't batch families")
+        if any(task in self.cfg.compiler_tasks for _, task in jobs):
+            return {}  # Run separately; no batch may change a member's prediction image.
         members = []
         for run_id, task in jobs:
             t = self.cfg.tasks.get(task)

@@ -44,7 +44,7 @@ import re
 import secrets
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 
 from . import audit
@@ -154,7 +154,8 @@ def modal_dir(cfg) -> Path:
 
 def image_record(cfg) -> dict:
     try:
-        return json.loads((modal_dir(cfg) / "image.json").read_text())
+        rec = json.loads((modal_dir(cfg) / "image.json").read_text())
+        return rec if isinstance(rec, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -180,9 +181,10 @@ def _repo_root() -> Path | None:
                  if (d / "sandbox" / "modal" / "Dockerfile").is_file()), None)
 
 
-def stale_message(cfg) -> str | None:
+def stale_message(cfg, rec: dict | None = None) -> str | None:
     """Why this Modal node's image can't run its code, or None."""
-    rec = image_record(cfg)
+    if rec is None:
+        rec = image_record(cfg)
     if not rec.get("image_id"):
         return "the Modal sandbox image hasn't been built; run `bmb-eval modal-deploy`"
     root = _repo_root()
@@ -193,7 +195,24 @@ def stale_message(cfg) -> str | None:
     if rec.get("environment") != cfg.modal.environment:
         return (f"the Modal sandbox image was built in environment {rec.get('environment')!r}, "
                 f"not {cfg.modal.environment!r}; run `bmb-eval modal-deploy`")
+    if cfg.compiler_tasks:
+        alt = rec.get("vep_image_id")
+        if (rec.get("app") != cfg.modal.app or not want or
+                not all(isinstance(i, str) and re.fullmatch(r"im-[a-zA-Z0-9_-]+", i)
+                        for i in (rec["image_id"], alt)) or alt == rec["image_id"]):
+            return "missing or invalid VEP image pair; run `bmb-eval modal-deploy`"
+    elif "vep_image_id" in rec:
+        return "unexpected VEP image; check modal.vep_compiler_tasks and run `bmb-eval modal-deploy`"
     return None
+
+
+def checked_record(cfg) -> dict:
+    """Validate the complete pair before approval, including before any automatic sync."""
+    rec = image_record(cfg)
+    if cfg.compiler_tasks or "vep_image_id" in rec:
+        if problem := stale_message(cfg, rec):
+            raise SystemExit(problem)
+    return rec
 
 
 def _context_filter(root: Path):
@@ -216,16 +235,40 @@ def deploy(cfg, modal_mod=None, root: Path | None = None) -> dict:
     root = root or _repo_root()
     if root is None:
         raise SystemExit("cannot find sandbox/modal/Dockerfile")
+    stamp = image_stamp(root)
+    if cfg.compiler_tasks and not stamp:
+        raise SystemExit("cannot identify the VEP image source")
     s = cfg.modal
     app = m.App.lookup(s.app, create_if_missing=True, environment_name=s.environment)
     img = m.Image.from_dockerfile(root / "sandbox" / "modal" / "Dockerfile", context_dir=root,
                                   ignore=_context_filter(root))
     img = img.build(app) or img
-    rec = {"image_id": img.object_id, "stamp": image_stamp(root), "environment": s.environment,
+    rec = {"image_id": img.object_id, "stamp": stamp, "environment": s.environment,
            "app": s.app, "built": time.time()}
-    (modal_dir(cfg) / "image.json").write_text(json.dumps(rec, indent=2) + "\n")
+    if cfg.compiler_tasks:
+        # Inherit the *same* locked Python packages and Debian snapshot. Triton
+        # builds a Python extension even when PyTorch's native JIT is disabled.
+        if image_stamp(root) != stamp:
+            raise SystemExit("the Modal source changed during the build")
+        alt = img.run_commands(
+            "apt-get -o Acquire::Check-Valid-Until=false update"
+            " && apt-get install -y --no-install-recommends g++"
+            " && rm -rf /var/lib/apt/lists/*",
+            "printf '#include <Python.h>\\n' | cc -x c -I/usr/local/include/python3.12 -fsyntax-only -",
+            "g++ --version",
+        )
+        rec["vep_image_id"] = (alt.build(app) or alt).object_id
+        if img.object_id != rec["image_id"] or image_stamp(root) != stamp:
+            raise SystemExit("the Modal base image changed during the VEP build")
+        if problem := stale_message(cfg, rec):
+            raise SystemExit(problem)
+    # A failed second build must leave the complete previous release intact.
+    dest = modal_dir(cfg) / "image.json"
+    tmp = dest.with_suffix(f".{secrets.token_hex(8)}.tmp")
+    tmp.write_text(json.dumps(rec, indent=2) + "\n")
+    tmp.replace(dest)
     audit.record(cfg.state_dir, "modal_deploy", image_id=rec["image_id"], stamp=rec["stamp"],
-                 environment=s.environment)
+                 environment=s.environment, vep_image_id=rec.get("vep_image_id"))
     return rec
 
 
@@ -283,6 +326,7 @@ class ModalSandbox:
         self._m = modal_mod
         self._app = None
         self._image = None
+        self._vep_image = None
         self._lock = threading.Lock()
         self._blobs_known: dict[str, int] = {}     # sha -> size, on the shared blobs volume
         self._uploading: dict[str, threading.Event] = {}   # sha -> its batch's completion
@@ -315,13 +359,20 @@ class ModalSandbox:
                                               environment_name=self.s.environment)
             return self._app
 
-    def image(self):
+    def image(self, *, vep: bool = False):
         with self._lock:
             if self._image is None:
-                iid = image_record(self.cfg).get("image_id")
-                if not iid:
+                # The opt-in pair must never be picked up lazily from disk.
+                if self.cfg.compiler_tasks:
+                    raise SandboxRefused("VEP image pair isn't pinned")
+                rec = image_record(self.cfg)
+                if not rec.get("image_id"):
                     raise RuntimeError("no Modal image; run `bmb-eval modal-deploy`")
-                self._image = self.m.Image.from_id(iid)
+                self._load_images(rec)
+            if vep:
+                if self._vep_image is None:
+                    raise SandboxRefused("VEP prediction image isn't pinned")
+                return self._vep_image
             return self._image
 
     def volume(self, name: str, create: bool = False):
@@ -330,9 +381,15 @@ class ModalSandbox:
     def tags(self) -> dict:
         return {"bmb-eval": "1", "node": str(self.cfg.hub.get("node_id") or self.cfg.node_name)}
 
-    def pin_image(self) -> None:
-        """Keep the approved image this process started with, whatever is deployed later."""
-        self.image()
+    def _load_images(self, rec: dict) -> None:
+        base = self.m.Image.from_id(rec["image_id"])
+        alt = self.m.Image.from_id(rec["vep_image_id"]) if self.cfg.compiler_tasks else None
+        self._image, self._vep_image = base, alt
+
+    def pin_image(self, rec: dict) -> None:
+        """Pin exactly the snapshot checked against the approval lock, never a later write."""
+        with self._lock:
+            self._load_images(rec)
 
     # ------------------------------------------------------------- interface
 
@@ -359,10 +416,32 @@ class ModalSandbox:
                 pass
         return n
 
-    def plan(self, entry: str, mounts: list[Mount], batched: bool = False) -> Plan:
+    def _prediction_entries(self, entries: list[dict], predict_for: tuple[str, str] | None) -> list[dict]:
+        """The trusted task and split select the image, never a bundle name or a stale mount."""
+        if not predict_for or predict_for[0] not in self.cfg.tasks or predict_for[1] not in ("validation", "test"):
+            raise SandboxRefused("prediction has no approved task and split")
+        tid, split = predict_for
+        mine = [e for e in entries if e["task"] == tid]
+        if tid not in self.cfg.compiler_tasks:
+            return mine
+        # Reuse the upload planner to check the exact half, volume, path and
+        # shared-file bindings, even when two tasks share a local directory.
+        from . import modal_sync
+        t = self.cfg.tasks[tid]
+        kind = "inputs_test" if split == "test" else ("inputs_validation" if t.test_inputs_dir else "inputs")
+        _, expected, _ = modal_sync.plan(replace(self.cfg, tasks={tid: t}))
+        bound = [e for e in mine if e["kind"] == kind]
+        if len(bound) != 1 or bound != [e for e in expected if e["kind"] == kind]:
+            raise SandboxRefused("VEP prediction doesn't match the approved input binding")
+        return bound
+
+    def plan(self, entry: str, mounts: list[Mount], batched: bool = False, *,
+             predict_for: tuple[str, str] | None = None) -> Plan:
         """Where each mount comes from, checked against the stage's allowlist."""
         p = Plan(entry)
         entries = load_mounts(self.cfg)
+        if entry == "predict" and self.cfg.compiler_tasks and not batched:
+            entries = self._prediction_entries(entries, predict_for)
         bundle_roots = [self.cfg.blob_dir.parent / "bundles", self.cfg.state_dir / "runs"]
         tasks = set()
         indexed = set()                          # batched inputs: task index -> task
@@ -419,15 +498,19 @@ class ModalSandbox:
                 raise PermissionError(f"{entry}: a batch mounts one half of the data")
         elif len(halves) > 1 or len(tasks) > 1:
             raise PermissionError(f"{entry} mounts more than one task's or half's data")
+        if batched and tasks & self.cfg.compiler_tasks:
+            raise PermissionError("VEP compiler predictions must run separately")
         if entry == "predict" and "bundle" not in p.kinds:
             raise PermissionError("predict has no bundle")
         p.task = next(iter(tasks), None) if len(tasks) == 1 else None
+        if predict_for is not None and p.task != predict_for[0]:
+            raise SandboxRefused("prediction task doesn't match the approved input binding")
         return p
 
     def run(self, *, name: str, entry: str, mounts: list[Mount], env: dict[str, str],
             limits: Limits, timeout_s: int, stdout_cap: int, stdin: bytes = b"",
-            gpus: int = 0) -> Result:
-        plan = self.plan(entry, mounts, batched="BMB_BATCH" in env)   # PermissionError: never retried
+            gpus: int = 0, predict_for: tuple[str, str] | None = None) -> Result:
+        plan = self.plan(entry, mounts, batched="BMB_BATCH" in env, predict_for=predict_for)
         if gpus > self.s.max_gpus_per_job:
             raise PermissionError(f"{gpus} GPUs is more than one Modal container has")
         self.request(entry, limits, gpus)        # SandboxRefused before anything starts
@@ -489,9 +572,10 @@ class ModalSandbox:
             vols[MOUNT_AT["bundle"]] = self.volume(bundle_vol).read_only()
         cpus, mem_mib, mem_bytes = self.request(entry, limits, gpus)
         sb_timeout = timeout_s + COLD_START_S
+        image = self.image(vep=entry == "predict" and plan.task in self.cfg.compiler_tasks)
         try:
             sb = self.m.Sandbox.create(
-                "sleep", str(sb_timeout + 60), app=self.app(), image=self.image(), volumes=vols,
+                "sleep", str(sb_timeout + 60), app=self.app(), image=image, volumes=vols,
                 gpu=f"{self.s.gpu}:{gpus}" if gpus else None,
                 cpu=(cpus, cpus), memory=(mem_mib, mem_mib),
                 timeout=sb_timeout, block_network=True, tags={**self.tags(), "instance": self.instance})

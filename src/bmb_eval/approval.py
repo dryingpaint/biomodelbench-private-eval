@@ -99,26 +99,31 @@ def fingerprint_tasks(cfg: Config) -> dict:
     return tasks
 
 
-def fingerprint(cfg: Config, running: dict | None = None) -> dict:
-    """`running`: the node-wide part (code, sandbox) of the process that asks, when that isn't
-    what is on disk now (see blocks)."""
-    _seen.clear()
-    if running is not None:
-        out = {**running, "tasks": _task_parts(cfg)}
-        _save_hashes(cfg.state_dir)
-        return out
-    sb = {"backend": cfg.backend, "image_id": sandbox.make(cfg).image_id(), "runtime": cfg.runtime}
+def node_fingerprint(cfg: Config, record: dict | None = None) -> dict:
+    """Node-wide settings. Read the two Modal IDs from one deployment record."""
+    sb = {"backend": cfg.backend, "runtime": cfg.runtime}
     if cfg.backend == "modal":
+        from .modal_backend import image_record
+        rec = image_record(cfg) if record is None else record
+        sb["image_id"] = rec.get("image_id") or "missing"
         sb["modal"] = {"environment": cfg.modal.environment, "app": cfg.modal.app}
+        if cfg.compiler_tasks:
+            sb["modal"]["vep_compiler"] = {"tasks": sorted(cfg.compiler_tasks),
+                                           "image_id": rec.get("vep_image_id"), "stamp": rec.get("stamp")}
+    else:
+        sb["image_id"] = sandbox.make(cfg).image_id()
     if cfg.batch_families:
         # A batched model sees several tasks' inputs at once: turning it on is approved like
         # any other change to what a model sees. Absent when off, so existing locks still match.
         sb["batch_families"] = True
-    out = {
-        "node_code": _dir_hash(PKG, "*.py"),
-        "sandbox": sb,
-        "tasks": _task_parts(cfg),
-    }
+    return {"node_code": _dir_hash(PKG, "*.py"), "sandbox": sb}
+
+
+def fingerprint(cfg: Config, running: dict | None = None) -> dict:
+    """`running`: the node-wide part (code, sandbox) of the process that asks, when that isn't
+    what is on disk now (see blocks)."""
+    _seen.clear()
+    out = {**(node_fingerprint(cfg) if running is None else running), "tasks": _task_parts(cfg)}
     _save_hashes(cfg.state_dir)
     return out
 
@@ -138,9 +143,9 @@ def lock_path(cfg: Config) -> Path:
     return cfg.path.parent / "approved.lock.json"
 
 
-def diff(cfg: Config) -> list[str]:
+def diff(cfg: Config, running: dict | None = None) -> list[str]:
     """Return human-readable differences between live config and the lock."""
-    everywhere, tasks = blocks(cfg)
+    everywhere, tasks = blocks(cfg, running)
     return everywhere + [d for t in sorted(tasks) for d in tasks[t]]
 
 
@@ -173,8 +178,24 @@ def blocks(cfg: Config, running: dict | None = None) -> tuple[list[str], dict[st
     return walk(approved, live), tasks
 
 
-def approve(cfg: Config) -> dict:
-    fp = fingerprint(cfg)
+def approve(cfg: Config, *, reviewed: dict | None = None, enrolling: str | None = None) -> dict:
+    running = None
+    if cfg.backend == "modal":
+        from .modal_backend import checked_record
+        running = node_fingerprint(cfg, checked_record(cfg))
+    fp = fingerprint(cfg, running)
+    if cfg.compiler_tasks and reviewed is None:
+        raise SystemExit("review the VEP image pair explicitly before approval")
+    if reviewed is not None:
+        from . import handoff
+        if fp != reviewed or Config.load(cfg.path).raw != cfg.raw:
+            raise SystemExit("the reviewed Modal images or task settings changed; review again")
+        previous = json.loads(lock_path(cfg).read_text())["tasks"] if lock_path(cfg).exists() else {}
+        for tid in set(previous) | set(fp["tasks"]):
+            if tid != enrolling and previous.get(tid) != fp["tasks"].get(tid):
+                raise SystemExit("review changed task data separately from the VEP image pair")
+        if handoff.live(cfg.state_dir):
+            raise SystemExit("drain the Modal worker before approving the VEP pair")
     lock_path(cfg).write_text(json.dumps(fp, indent=2) + "\n")
     return fp
 

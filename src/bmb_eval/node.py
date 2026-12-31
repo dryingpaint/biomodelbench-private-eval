@@ -331,23 +331,30 @@ class Worker:
 
     def _gates(self) -> tuple[str | None, dict[str, str]]:
         """(why the whole node must not run anything, or None; task -> why it must not run)."""
-        if self._running_as is None and (stale := stale_image_message(self.cfg)):
+        candidate = self._running_as
+        rec = None
+        if candidate is None and self.cfg.backend == "modal":
+            from .modal_backend import image_record, stale_message
+            rec = image_record(self.cfg)
+            stale = stale_message(self.cfg, rec)
+        else:
+            stale = stale_image_message(self.cfg) if candidate is None else None
+        if stale:
             if not self._stale_alerted:
                 audit.record(self.cfg.state_dir, "sandbox_stale")
                 alerts.send(self.cfg, "infra", stale)
                 self._stale_alerted = True
             return stale, {}
         self._stale_alerted = False
-        everywhere, tasks = approval.blocks(self.cfg, self._running_as)
-        if self._running_as is None and not everywhere and self.cfg.backend == "modal":
-            self._running_as = {k: v for k, v in approval.fingerprint(self.cfg).items() if k != "tasks"}
-            self.runner.sandbox.pin_image()
+        if rec is not None:
+            candidate = approval.node_fingerprint(self.cfg, rec)
+        everywhere, tasks = approval.blocks(self.cfg, candidate)
         seen = tuple(p.stat().st_mtime_ns if p.exists() else 0
                      for p in (approval.lock_path(self.cfg), self.cfg.path))
         # A new approval may cover a changed contract, which this process read at start.
         if seen != self._config_seen and (everywhere or tasks or self._config_seen is not None):
             if self._reload_approved_tasks():
-                everywhere, tasks = approval.blocks(self.cfg, self._running_as)
+                everywhere, tasks = approval.blocks(self.cfg, candidate)
         self._config_seen = seen
         if everywhere:
             if self._running_as is not None and not approval.blocks(self.cfg)[0]:
@@ -357,6 +364,9 @@ class Worker:
                    for t in tasks if t in self.cfg.tasks}
         if self.cfg.backend == "modal":
             from .modal_sync import ALL
+            if rec is not None:
+                self.runner.sandbox.pin_image(rec)
+                self._running_as = candidate
             drift = self._modal_drift()
             if drift is None:
                 # Not checked successfully yet (Modal hasn't answered): no work, but no drift either.
@@ -555,7 +565,14 @@ class Worker:
         if self._draining is not None or not self._room_for_any():
             return did
         # Finish anything interrupted by a restart before taking new work.
-        local = self.store.next_queued(self._owner())
+        if self.cfg.backend == "modal":
+            # A recovered job also needs an approved, pinned runtime. Keep
+            # blocked jobs queued, without taking ownership or charging again.
+            if not accepting or self._running_as is None or paused_path(self.cfg).exists():
+                return did
+            local = self.store.next_queued(self._owner(), tasks=self._open_tasks())
+        else:
+            local = self.store.next_queued(self._owner())
         if local:
             # No download links: a file evicted since is fetched by handing the job back.
             self._dispatch(*local, self._need(local[0], local[1]), {})
@@ -568,6 +585,9 @@ class Worker:
         job = self.api.next(**({} if len(tasks) == len(self.cfg.tasks) else {"tasks": tasks}))
         self._deferred_files = []  # only a successful poll supersedes the last offer
         if job:
+            if self.cfg.compiler_tasks and job.get("task") not in tasks:
+                self._last_hello = 0.0  # unheld: let the Hub reconcile the unexpected reply
+                return did
             jobs = [job, *self._claim_siblings(job)]
             self._start([(j, need) for j in jobs if (need := self._take(j)) is not None])
             return True
@@ -635,11 +655,14 @@ class Worker:
         want = min(int(job.get("siblings") or 0), self.cfg.batch_max_tasks - 1)
         if not (self.cfg.batch_families and t and want > 0 and job.get("bundle_id") and _batchable(job)):
             return []
+        if t.id in self.cfg.compiler_tasks:
+            return []
         split = job.get("split", "validation")
 
         def gpu(b) -> bool:
             return bool(b.contract.limits_for(split, sealed=self.cfg.sealed).gpus)
-        tasks = [tid for tid in self._open_tasks() if tid != t.id and gpu(self.cfg.tasks[tid]) == gpu(t)]
+        tasks = [tid for tid in self._open_tasks() if tid != t.id and tid not in self.cfg.compiler_tasks
+                 and gpu(self.cfg.tasks[tid]) == gpu(t)]
         out: list[dict] = []
         while tasks and len(out) < want:
             try:
@@ -648,6 +671,9 @@ class Worker:
             except HubError:
                 break                    # run what we hold; the hub hands the rest out again
             if not j:
+                break
+            if self.cfg.compiler_tasks and j.get("task") not in tasks:
+                self._last_hello = 0.0
                 break
             out.append(j)
             if j.get("task") in tasks:
@@ -662,7 +688,8 @@ class Worker:
             return j.get("bundle_id"), j.get("split", "validation"), j["submitter"], bool(need[2])
         batch, alone, seen = [], [], set()
         for j, need in taken:
-            if self.cfg.batch_families and key(j, need) == key(*taken[0]) and j["task"] not in seen:
+            if (self.cfg.batch_families and j["task"] not in self.cfg.compiler_tasks
+                    and key(j, need) == key(*taken[0]) and j["task"] not in seen):
                 batch.append((j, need))
                 seen.add(j["task"])
             else:

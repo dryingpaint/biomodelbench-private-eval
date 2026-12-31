@@ -246,7 +246,8 @@ def _bind_task(cfg_path: Path, task: str, task_dir: Path, inputs: Path, answers:
     save_yaml(cfg_path, raw)
 
 
-def _selftest(cfg, task: str, verbose: bool, failures: list | None = None) -> int:
+def _selftest(cfg, task: str, verbose: bool, failures: list | None = None, *,
+              image_record: dict | None = None) -> int:
     """Run every attack; the number that weren't contained. `failures` collects each failed
     attack as '<name>: <outcome>' (fixed names and error codes, never data)."""
     from .redteam import ATTACKS, bundle_bytes
@@ -264,6 +265,11 @@ def _selftest(cfg, task: str, verbose: bool, failures: list | None = None) -> in
         return 0
     first_row = " ".join(map(str, rows.iloc[0].tolist()))
     runner = Runner(cfg, send_alerts=False)
+    if cfg.compiler_tasks:
+        # The operator's fixed self-tests run before approval. Never grant
+        # this exception to submitted bundles or to the local eval command.
+        from .modal_backend import checked_record
+        runner.sandbox.pin_image(image_record if image_record is not None else checked_record(cfg))
     local = cfg.backend == "local"
     failed = 0
     runs = []
@@ -569,6 +575,8 @@ def _connect(args, steps: SetupSteps) -> None:
     if stale := stale_image_message(cfg):
         raise SystemExit(f"\nCan't start: {stale}.\nIf the hub is still publishing a new image, "
                          "wait a few minutes and run the same command again.")
+    rec, reviewed = _review_images(cfg)
+    reviewed_settings = cfg.modal
     task_dir = root / "tasks" / task
     task_dir.mkdir(parents=True, exist_ok=True)
     write_task_files(pkg["files"], task_dir)
@@ -594,6 +602,8 @@ def _connect(args, steps: SetupSteps) -> None:
                    answers.parent / "answers_files" if (answers.parent / "answers_files").exists() else None,
                    test_dir)
         cfg = Config.load(cfg_path)
+        if (reviewed is not None or cfg.compiler_tasks) and cfg.modal != reviewed_settings:
+            raise SystemExit("the Modal prediction profile changed during enrollment; review again")
         if problems := data_problems(cfg.tasks[task]):
             raise DataError(problems)
     except DataError as e:
@@ -635,7 +645,9 @@ def _connect(args, steps: SetupSteps) -> None:
     steps.at("selftest")
     t0 = progress.step("Testing this machine's security: running known attacks against the sandbox",
                        "1-3 minutes")
-    if _selftest(cfg, task, verbose=False):
+    if reviewed is not None:
+        reviewed = approval.fingerprint(cfg, reviewed)
+    if _selftest(cfg, task, verbose=False, **({"image_record": rec} if rec else {})):
         raise SystemExit("\nThe security self-test failed, so nothing was started. "
                          "Please send the lines above to BioModelBench.")
     progress.done(t0, "Security self-test passed")
@@ -650,7 +662,7 @@ def _connect(args, steps: SetupSteps) -> None:
 
     # 6. Lock, activate, run.
     steps.at("activate")
-    fp = approval.approve(cfg)
+    fp = approval.approve(cfg, reviewed=reviewed, enrolling=task)
     audit.record(cfg.state_dir, "approved", fingerprint=fp)
     api = HubAPI(hub_url, (cfg.hub or {}).get("secret"))
     try:
@@ -1049,21 +1061,44 @@ def cmd_resume(args) -> None:
     print("Resumed.")
 
 
+def _review_images(cfg):
+    """Bind review and self-test to the same pair the operator is approving."""
+    if cfg.backend != "modal":
+        return None, None
+    from .modal_backend import checked_record
+    rec = checked_record(cfg)
+    if not cfg.compiler_tasks:
+        return None, None
+    from . import handoff
+    if _live(cfg) is not None or handoff.live(cfg.state_dir):
+        raise SystemExit("stop intake and drain the Modal worker before reviewing the VEP pair")
+    print(f"Modal base: {rec['image_id']}; VEP prediction only: {rec['vep_image_id']}; "
+          f"stamp: {rec['stamp']}; tasks: {', '.join(sorted(cfg.compiler_tasks))}")
+    return rec, approval.node_fingerprint(cfg, rec)
+
+
 def cmd_approve(args) -> None:
     cfg = _cfg(args)
+    _, images = _review_images(cfg)
+    reviewed = approval.fingerprint(cfg, images) if images is not None else None
     if cfg.backend == "modal":
         # What is approved is the data as uploaded. Approving a changed file that wasn't
         # uploaded left the node refusing all work for 33 minutes (2026-12-26).
         from .modal_sync import sync, unsynced
         if tasks := unsynced(cfg):
+            if reviewed is not None:
+                raise SystemExit("VEP image approval must not upload changed task data")
             print(f"  uploading the changed data of {', '.join(tasks)} to Modal")
             sync(cfg)
-    changed = approval.diff(cfg)
+    changed = approval.diff(cfg, images)
     for d in changed:
         print("  changed:", d)
-    fp = approval.approve(cfg)
+    fp = approval.approve(cfg, reviewed=reviewed)
     audit.record(cfg.state_dir, "approved", fingerprint=fp)
     print("Approved.")
+    if reviewed is not None:
+        print("VEP image pair recorded; no worker was reloaded.")
+        return
     if _live(cfg) is None:
         print("The node isn't running; it will use these settings when it starts.")
         return
@@ -1161,6 +1196,8 @@ def cmd_modal_deploy(args) -> None:
                        "a few minutes")
     rec = deploy(cfg)
     progress.done(t0, f"Modal image {rec['image_id']} (stamp {rec['stamp']})")
+    if cfg.compiler_tasks:
+        print(f"VEP prediction only: {rec['vep_image_id']} for {', '.join(sorted(cfg.compiler_tasks))}")
     print("Run `bmb-eval approve` (the image id is part of what you approve).")
 
 
@@ -1191,9 +1228,17 @@ def cmd_eval(args) -> None:
     from .bundle import pack_dir
     from .runner import Runner
     cfg = _cfg(args)
+    runner = Runner(cfg)
+    if cfg.compiler_tasks:
+        from .modal_backend import checked_record
+        rec = checked_record(cfg)
+        everywhere, tasks = approval.blocks(cfg, approval.node_fingerprint(cfg, rec))
+        if everywhere or args.task in tasks or args.task not in cfg.tasks:
+            raise SystemExit("the Modal prediction images and task must be approved first")
+        runner.sandbox.pin_image(rec)
     p = Path(args.bundle)
     data = pack_dir(p) if p.is_dir() else p.read_bytes()
-    print(json.dumps(Runner(cfg).evaluate(args.task, data, submitter="operator"), indent=2))
+    print(json.dumps(runner.evaluate(args.task, data, submitter="operator"), indent=2))
 
 
 def cmd_contract(args) -> None:

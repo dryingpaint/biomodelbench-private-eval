@@ -814,6 +814,66 @@ def test_provider_connect_uses_bounded_v3_scratch(tmp_path, cloud, monkeypatch, 
     assert cloud.manifest()[0]["has_test_split"]
 
 
+@pytest.mark.parametrize("large", [True, False])
+@pytest.mark.parametrize("fault", ["none", "validation_only", "test_only",
+                                   "missing_validation", "empty_test", "empty_source", "extra"])
+def test_enable_prepared_link_checks(tmp_path, cloud, monkeypatch, large, fault):
+    from bmb_eval import enable_shared, large_prepare, node, prepare
+
+    task = enable_shared.TASK
+    split = ["validation", "test"] if "_only" not in fault else [fault.split("_")[0]] * 2
+    d = _split_task(tmp_path, name=task)
+    contract = yaml.safe_load((d / "contract.yaml").read_text())
+    contract["data"] = {"samples": "table.parquet"}
+    contract["inputs"][1] = {"name": "image", "type": "file"}
+    contract["answers"].append({"name": "partition", "type": "string"})
+    contract["split"] = {"by_column": "partition"}
+    source = tmp_path / "synthetic"
+    source.mkdir()
+    (source / "shared.bin").write_bytes(b"" if fault == "empty_source" else b"synthetic")
+    pd.DataFrame({"variant_id": ["a", "b"], "image": "shared.bin", "partition": split,
+                  "fitness": [0.5, 0.6]}).to_parquet(source / "table.parquet", index=False)
+    calls = []
+    def request(method, path, body=None):
+        if method == "GET":
+            return dict(pilot_task=task, bundle_format=3, upload_only=True,
+                        workload_sa="fake", digest="approved")
+        calls.append(path)
+        return {"node_id": "n", "secret": "fake"}
+    pkg = {"task": task, "version": 7, "files": {"contract.yaml": yaml.safe_dump(contract)}}
+    api = SimpleNamespace(enrollment=lambda _: pkg, _req=request, report_setup=lambda *a: None)
+    monkeypatch.setattr(node, "HubAPI", lambda *a: api)
+    monkeypatch.setattr(cli, "_ask", lambda _: "yes")
+    monkeypatch.setattr(c, "check_gcloud", lambda _: None)
+    monkeypatch.setattr(c, "_enable_provider_apis", lambda _: None)
+    monkeypatch.setattr(c, "_exists", lambda *a, **kw: False)
+    monkeypatch.setattr(c, "setup_provider_cloud", lambda *a, **kw: ENV)
+    monkeypatch.setattr(c, "_gcloud", cloud.gcloud)
+    if not large:
+        monkeypatch.setattr(large_prepare, "supported", lambda *a: False)
+    module, attr = (large_prepare, "prepare_split") if large else (prepare, "apply_split")
+    original = getattr(module, attr)
+    def stage(*a, **kw):
+        val, test, nv, nt = original(*a, **kw)
+        if fault == "missing_validation":
+            (val / "files/shared.bin").rename(tmp_path / "missing")
+        if fault == "empty_test":
+            (test / "files/shared.bin").write_bytes(b"")
+        if fault == "extra":
+            (val / "files/undeclared.bin").write_bytes(b"unlisted")
+        return val, test, nv, nt
+    monkeypatch.setattr(module, attr, stage)
+    cmd = ["connect-confidential", "https://example.invalid/c/ABCD-EFGH-IJKL", "--project", "project",
+           "--dir", str(tmp_path / "provider"), "--data", str(source), "--require-streaming"]
+    if fault == "none":
+        cli.main(cmd)
+        assert calls[-1] == "/v1/node/confidential" and cloud.uploads
+    else:
+        with pytest.raises(SystemExit, match="inventory|Fix it"):
+            cli.main(cmd)
+        assert not cloud.keys and not cloud.uploads and not calls
+
+
 def test_lazy_verification_failure_can_retry(tmp_path, cloud, cohort):
     lazy = {}
     _, data, _ = restore(tmp_path, lazy_test=lazy)[TASK]

@@ -164,6 +164,41 @@ def _stamp(st):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
+class PreparedLinks:
+    """Remember unique declared file references during preparation, not a scan of leftovers."""
+
+    def __init__(self, root):
+        self.root = root
+        self.expected = {}
+        self.path_bytes = 0
+
+    def record(self, path):
+        from .prepare import DataError
+
+        name = "data/" + path.relative_to(self.root).as_posix()
+        if name in self.expected:
+            return
+        self.path_bytes += len(name.encode())
+        if len(self.expected) >= MAX_FILES or self.path_bytes > MAX_MANIFEST:
+            raise DataError(["Too many linked files for the sealed worker. Nothing was uploaded."])
+        try:
+            st = path.lstat()
+            if stat.S_ISREG(st.st_mode) and st.st_size:
+                # Reusing a hardlink in another split legitimately changes ctime.
+                self.expected[name] = _stamp(st)[:-1]
+                return
+        except OSError:
+            pass
+        raise DataError(["Missing or empty linked file. Nothing was uploaded."])
+
+    def check(self, inventory, tables):
+        if any(inventory.stamps.get(name, ())[:-1] != stamp for name, stamp in self.expected.items()):
+            raise ValueError("missing or changed linked file")
+        if any(name.startswith("data/") and name not in tables and name not in self.expected
+               for name in inventory.stamps):
+            raise ValueError("undeclared file in prepared split")
+
+
 def prepared_stamps(data_dir, tables):
     """Pin only the generated table headers/footers; never materialize rows here."""
     import pyarrow.parquet as pq

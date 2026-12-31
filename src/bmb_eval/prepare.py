@@ -202,7 +202,7 @@ def split_labels(answers: pd.DataFrame, column: str) -> pd.Series:
     return values
 
 
-def apply_split(c: Contract, dest: Path) -> tuple[Path, Path, int, int]:
+def apply_split(c: Contract, dest: Path, *, record_link=None) -> tuple[Path, Path, int, int]:
     """Split dest/inputs/ into dest/inputs_validation/ and dest/inputs_test/.
 
     Random, with a secret seed, on the provider's machine. The assignment is
@@ -245,6 +245,8 @@ def apply_split(c: Contract, dest: Path) -> tuple[Path, Path, int, int]:
         for col in file_cols:                      # only this half's files
             for rel in part[col].dropna():
                 _link(full / rel, d / rel)
+                if record_link is not None:
+                    record_link(d / rel)
         for inc in c.data.include:                 # pass-through files go to both
             if (full / inc["path"]).exists():
                 _link(full / inc["path"], d / inc["path"])

@@ -541,11 +541,21 @@ def _connect_with_scratch(args, steps, scratch) -> None:
         data_bytes = progress.size_of(source) if source.exists() else 0
         t0 = progress.step(f"Checking your data ({progress.human_bytes(data_bytes)}) and preparing it "
                            "on this computer", progress.transfer_estimate(data_bytes, mb_per_s=25))
-        from . import large_prepare
-        if isolated and large_prepare.supported(contract, source):
+        from . import enable_shared, large_prepare
+        enable_v7 = (isolated and conf.get("bundle_format") == 3
+                     and task == enable_shared.TASK and pkg.get("version") == 7)
+        large = isolated and large_prepare.supported(contract, source)
+        if large:
             data_dir.parent.mkdir(parents=True, exist_ok=True)
             data_dir = Path(scratch.enter_context(tempfile.TemporaryDirectory(dir=data_dir.parent)))
-            inputs_dir, test_dir, n_val, n_test = large_prepare.prepare_split(contract, source, data_dir)
+        link_checks = {}
+        if enable_v7:
+            from .sealed_shards import PreparedLinks
+            links = PreparedLinks(data_dir)
+            link_checks["record_link"] = links.record
+        if large:
+            inputs_dir, test_dir, n_val, n_test = large_prepare.prepare_split(
+                contract, source, data_dir, **link_checks)
             n_rows = n_val + n_test
         else:
             if atlas_mapping is not None:
@@ -553,13 +563,15 @@ def _connect_with_scratch(args, steps, scratch) -> None:
             inputs_dir, answers, n_rows = prepare(contract, source, data_dir)
             test_dir = None
             if contract.split:
-                inputs_dir, test_dir, n_val, n_test = apply_split(contract, data_dir)
+                inputs_dir, test_dir, n_val, n_test = apply_split(contract, data_dir, **link_checks)
             binding = TaskBinding(task, task_dir, inputs_dir / "samples.parquet", answers, contract,
                                   inputs_dir, data_dir / "answers_files"
                                   if (data_dir / "answers_files").exists() else None, test_dir)
             if problems := data_problems(binding):
                 raise DataError(problems)
         if isolated:
+            if enable_v7 and (not contract.split or not n_val or not n_test):
+                raise DataError(["Enable needs both validation and test rows. Nothing was uploaded."])
             # A vector needs one float64 per label in canonical predictions,
             # irrespective of how small the predictions parquet compresses.
             vector_bytes = sum(8*f.length for f in contract.outputs if f.type=="vector")
@@ -583,6 +595,8 @@ def _connect_with_scratch(args, steps, scratch) -> None:
                         tables.append((test_dir / "samples.parquet", n_test, contract.inputs))
                     required = prepared_stamps(data_dir, tables)
                     inventory = upload_inventory(task_dir, data_dir, pkg["files"])
+                    if enable_v7:
+                        links.check(inventory, required)
                     if any(inventory.stamps.get(name) != stamp for name, stamp in required.items()):
                         raise ValueError("incomplete or changed prepared data")
                 except (OSError, ValueError):

@@ -9,7 +9,7 @@ import hashlib
 import json
 import time
 
-from . import enable_flex, enable_shared as e
+from . import enable_flex, enable_shared as e, scorer_drain
 from .blobs import manifest_id
 
 PREFIX = "enable-once-"
@@ -43,6 +43,14 @@ def _put(db, key, value):
 @contextlib.contextmanager
 def placement(store, node, *, reconciling=False):
     """Serialize the CLI, scheduler and one-shot start, not unrelated nodes or HTTP requests."""
+    with scorer_drain.placement_lock(store, node):
+        require(not scorer_drain.placement_blocked(store, node))
+        with _placement(store, node, reconciling=reconciling):
+            yield
+
+
+@contextlib.contextmanager
+def _placement(store, node, *, reconciling=False):
     if node != e.NODE:
         yield
         return
@@ -65,6 +73,9 @@ def check_upload(db, agent, key, mid, tasks, family, final):
 
 
 def _eligible(db):
+    # A one-off pilot is not an approved replacement for a transitioned fleet.
+    if db.execute("SELECT 1 FROM settings WHERE key=?", (scorer_drain.GENERATION + e.NODE,)).fetchone():
+        return False
     if (_setting(db, e.SETTING) != e.ACTIVE or _setting(db, e.HISTORY) != e.INTAKE
             or _setting(db, "sealed_isolation:" + e.NODE) != e.ISOLATION):
         return False

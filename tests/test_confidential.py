@@ -176,6 +176,8 @@ def test_bwrap_sandbox_command(tmp_path):
     cmd = BwrapSandbox().cmd(entry="predict", mounts=[Mount("BMB_BUNDLE", tmp_path / "bundle", "/bundle")],
                              env={}, limits=Limits(), gpus=0)
     assert "--unshare-net" in cmd and "--clearenv" in cmd
+    assert ["--setenv", "TORCH_DISABLE_NATIVE_JIT", "1"] == cmd[cmd.index("TORCH_DISABLE_NATIVE_JIT") - 1:
+                                                                cmd.index("TORCH_DISABLE_NATIVE_JIT") + 2]
     assert ["--ro-bind", str((tmp_path / "bundle").resolve()), "/bundle"] == cmd[cmd.index("/bundle") - 2:
                                                                                cmd.index("/bundle") + 1]
     assert not any("nvidia" in c for c in cmd)

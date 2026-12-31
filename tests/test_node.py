@@ -1596,6 +1596,7 @@ def test_container_caps_math_thread_pools_to_the_cpu_limit():
                         limits=Limits(cpus=2))
     for v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
         assert f"{v}=2" in cmd
+    assert "TORCH_DISABLE_NATIVE_JIT=1" in cmd
 
 
 def test_flood_output_accepts_truncated_delivery():

@@ -17,7 +17,7 @@ as_bmb "mkdir -p $STATE"
 # Sandbox image providers download (rebuilt only when its inputs change).
 # Only what goes into the sandbox: contract checks, the three entry points, and the lock
 # that pins its packages. The same list as sandbox.SANDBOX_FILES (a test keeps them equal).
-SANDBOX_FILES="sandbox/Dockerfile sandbox/requirements.txt sandbox/requirements.lock src/bmb_eval/__init__.py src/bmb_eval/contract.py src/bmb_eval/errors.py src/bmb_eval/sandbox_entry/__init__.py src/bmb_eval/sandbox_entry/predict.py src/bmb_eval/sandbox_entry/validate.py src/bmb_eval/sandbox_entry/score.py"
+SANDBOX_FILES="sandbox/Dockerfile sandbox/requirements.txt sandbox/requirements.lock src/bmb_eval/__init__.py src/bmb_eval/compiler_smoke.py src/bmb_eval/contract.py src/bmb_eval/errors.py src/bmb_eval/sandbox_entry/__init__.py src/bmb_eval/sandbox_entry/predict.py src/bmb_eval/sandbox_entry/validate.py src/bmb_eval/sandbox_entry/score.py"
 STAMP="$(cd "$CODE" && cat $SANDBOX_FILES | sha256sum | cut -c1-16)"
 # Built as root: a boot script has no user login session, which rootless
 # Podman needs. The image is only exported as a file for providers.

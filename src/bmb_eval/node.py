@@ -568,7 +568,9 @@ class Worker:
         if self.cfg.backend == "modal":
             # A recovered job also needs an approved, pinned runtime. Keep
             # blocked jobs queued, without taking ownership or charging again.
-            if not accepting or self._running_as is None or paused_path(self.cfg).exists():
+            if not accepting or paused_path(self.cfg).exists():
+                return did
+            if self.cfg.compiler_tasks and self._running_as is None:
                 return did
             local = self.store.next_queued(self._owner(), tasks=self._open_tasks())
         else:

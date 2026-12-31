@@ -1877,7 +1877,7 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
             return node
 
         def _lane_empty(self):
-            with store._conn() as db:
+            with store.tx() as db:
                 busy = enable_lanes.busy(db, self._lane)
             return self._send(204, lane_busy=busy)
 

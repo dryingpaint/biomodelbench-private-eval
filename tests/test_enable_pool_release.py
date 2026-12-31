@@ -479,6 +479,7 @@ def test_empty_lane_inventory_does_not_retire_or_reissue_a_job(store):
         lanes.hello(db, route, {"held": [], "accepting": True}, 20, 120)
         assert lanes.claim(db, route, 21, TURNS) is None
         assert not lanes.reconciled(db)
+        assert not cut.pool_parked(db)
         assert not db.execute("SELECT id FROM submissions WHERE " + cut.CAN_RECOVER).fetchone()
     with pytest.raises(ValueError):
         install(s, successor, lambda *_: pytest.fail("empty inventory is not a receipt"))
@@ -487,12 +488,69 @@ def test_empty_lane_inventory_does_not_retire_or_reissue_a_job(store):
         ack = lanes.result(db, route, job[0], receipt)
         assert lanes.result(db, route, job[0], receipt) == ack
         assert lanes.reconciled(db)
+        assert cut.pool_parked(db)
     before = preserved(s)
     claims = s.q("SELECT * FROM enable_lane_claims")
     install(s, successor)
     assert preserved(s) == before and s.q("SELECT * FROM enable_lane_claims") == claims
     with s.tx() as db, pytest.raises(lanes.Conflict):
         lanes.result(db, route, job[0], receipt)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing-task",
+        "missing-record",
+        "wrong-ticket",
+        "invalid-record",
+        "paused",
+        "one-shot",
+        "upload",
+        "refused",
+        "unknown-upload",
+        "lost-job",
+        "lost-dispatch",
+        "unknown-agent",
+    ],
+)
+def test_idle_hint_requires_a_proven_drain_and_never_changes_the_queue(store, fault):
+    route, job, receipt = live_lane(store)
+    insert(store, "parked-test", split="test")
+    with store.tx() as db:
+        lanes.result(db, route, job[0], receipt)
+        assert not cut.pool_parked(db)
+    ticket = cut.prepare_enable_pool(store)
+    with store.tx() as db:
+        assert cut.pool_parked(db)
+    if fault == "missing-task":
+        store.q("DELETE FROM settings WHERE key=?", (cut.TASK + e.TASK,))
+    elif fault == "missing-record":
+        store.q("DELETE FROM settings WHERE key=?", (cut.CUT + ticket,))
+    elif fault == "wrong-ticket":
+        store.set_setting(cut.NODE + e.NODE, "f" * 32)
+    elif fault == "invalid-record":
+        store.q("UPDATE settings SET value='{' WHERE key=?", (cut.CUT + ticket,))
+    elif fault == "paused":
+        store.set_setting(e.SETTING, e.INTAKE)
+    elif fault == "one-shot":
+        store.set_setting(enable_once.LEASE, None)
+    elif fault == "upload":
+        store.set_setting(cut.UPLOAD, False)
+    elif fault == "refused":
+        store.q("UPDATE enable_lane_hello SET accepting=0")
+    elif fault == "unknown-upload":
+        insert(store, "late-upload", "uploading")
+    elif fault == "lost-job":
+        store.q("DELETE FROM submissions WHERE id='parked-test'")
+    elif fault == "lost-dispatch":
+        store.q("DELETE FROM enable_lane_claims")
+    elif fault == "unknown-agent":
+        insert(store, "invalid-job", agent="a\x00b")
+    before = preserved(store)
+    with store.tx() as db:
+        assert not cut.pool_parked(db)
+    assert preserved(store) == before
 
 
 @pytest.mark.parametrize("refused", [False, True])

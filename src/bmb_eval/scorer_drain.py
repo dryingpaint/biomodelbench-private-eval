@@ -11,6 +11,7 @@ import functools
 import hashlib
 import json
 import secrets
+import sqlite3
 
 from . import enable_pool_config, enable_shared as e
 
@@ -832,13 +833,7 @@ def _pool_origin(db):
     return _digest([gen, previous, launch, identity, enrollment, pins.hexdigest()]), previous
 
 
-def _pool_proof(db, ticket, record, drained_hash, target):
-    """Local evidence only. Retirement and the provider ledger need independent proof."""
-    from . import enable_lanes
-
-    _require(record["tasks"] == [e.TASK] and record["nodes"] == [e.NODE])
-    origin, previous = _pool_origin(db)
-    _require(record.get("pool_origin") == origin)
+def _pool_target(db, ticket, previous, target):
     candidate = json.loads(target)
     _require(
         enable_pool_config.canonical(candidate) == target and candidate["generation"] == ticket
@@ -859,7 +854,6 @@ def _pool_proof(db, ticket, record, drained_hash, target):
             and candidate["seed_sha256"] == previous["seed_sha256"]
             and set(candidate["boots"]).isdisjoint(previous["boots"])
         )
-    _require(enable_lanes.reconciled(db) is True)
     _require(
         not db.execute(
             "SELECT 1 FROM enable_lane_claims WHERE generation=? "
@@ -867,6 +861,20 @@ def _pool_proof(db, ticket, record, drained_hash, target):
             (ticket, json.dumps(candidate["boots"])),
         ).fetchone()
     )
+
+
+def _pool_proof(db, ticket, record, drained_hash, target):
+    """Local evidence only. Retirement and the provider ledger need independent proof."""
+    from . import enable_lanes
+
+    _require(record["tasks"] == [e.TASK] and record["nodes"] == [e.NODE])
+    origin, previous = _pool_origin(db)
+    _require(record.get("pool_origin") == origin)
+    if target is None:  # Idle hint for an incumbent only, never a release.
+        _require(previous and previous["slots"] == 5 and previous["generation"] != ticket)
+    else:
+        _pool_target(db, ticket, previous, target)
+    _require(enable_lanes.reconciled(db) is True)
     _pool_obligations(db)
     _retired_launch(db)
     # A heartbeat, including an empty inventory or a pause, invalidates
@@ -890,6 +898,30 @@ def _pool_proof(db, ticket, record, drained_hash, target):
     return _digest([POOL, drained_hash, target, seen, lanes])
 
 
+def pool_parked(db):
+    """Only a reconciled five-lane drain can leave queued rows for the successor.
+
+    Called within the poll transaction. Silence, pause and empty inventory are
+    not drains. Never grant release or provider retirement on this hint.
+    """
+    from . import enable_lanes
+
+    row = db.execute("SELECT value FROM settings WHERE key=?", (NODE + e.NODE,)).fetchone()
+    if not row:
+        return False
+    try:
+        ticket = enable_lanes._loads(row[0])
+        _require(_valid_ticket(ticket))
+        proof = drained(db, ticket)
+        record = enable_lanes._loads(
+            db.execute("SELECT value FROM settings WHERE key=?", (CUT + ticket,)).fetchone()[0]
+        )
+        _pool_proof(db, ticket, record, proof, None)
+        return True
+    except (ValueError, TypeError, KeyError, IndexError, RecursionError, sqlite3.Error):
+        return False
+
+
 def _pool_obligations(db):
     """Do not strand transfers or reserved work. Keep the original serial obligations."""
     from . import enable_once
@@ -898,7 +930,7 @@ def _pool_obligations(db):
         not db.execute(
             "SELECT 1 FROM submissions WHERE task=? AND ("
             "status IN ('uploading','uploading_final') OR "
-            "(status='queued' AND (agent GLOB ? OR split NOT IN ('validation','test') "
+            "(status='queued' AND (agent GLOB ? OR instr(agent,char(0))>0 OR split NOT IN ('validation','test') "
             "OR kind NOT IN ('agent','baseline'))) OR "
             "(status='done' AND CASE WHEN json_valid(result) "
             "THEN json_type(result)<>'object' ELSE 1 END)) LIMIT 1",

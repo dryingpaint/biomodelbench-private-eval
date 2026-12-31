@@ -49,6 +49,12 @@ The one-lane target is a pool-aware fallback, not the original worker.
    pending transfers or outstanding delivery. An offline clock, empty hello,
    missing VM name, or zero queued jobs is not retirement evidence. Preserve
    the existing launcher record with confirmed removal if it existed.
+   During a five-to-one drain, `pool_parked(db)` lets an idle worker leave
+   untouched queued jobs for its successor only after matching both holds,
+   the exact cut, predecessor and every outstanding receipt. A pause, any
+   lane's refusal or an uncertain handout is not a clean drain. A placement
+   lock returns a retry, not an idle signal. Neither the idle hint nor a
+   successful poll grants approval to release the replacement.
 4. Independently reconcile the provider's original charges, reservations,
    receipts and all prior writers. Freeze one shared ledger in the original
    Enable-only bucket under generation preconditions. Bind its exact generation

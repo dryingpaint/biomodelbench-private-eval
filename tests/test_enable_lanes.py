@@ -675,3 +675,38 @@ def test_204_reports_busy_before_provider_reserve_and_through_exclusive_drain(po
     token = s.add_agent("peer")
     submit(pool.url, pool.blobs, token, "other", "unrelated")
     assert request(pool, 0, busy=False) == (204, None)
+
+
+def test_busy_allows_proven_cut_only_after_all_claims_and_receipts_settle(pool):
+    from test_enable_pool_release import candidate, install
+
+    s = pool.s
+    first, second = queue(pool, "v0"), queue(pool, "v1")
+    assert request(pool, 3)[1]["submission_id"] == first
+    ticket = cut.prepare_enable_pool(s)
+    assert request(pool, 0, busy=True) == (204, None)
+    receipt = _receipt(s, first)
+    ack(pool, 3, first, receipt)
+    assert request(pool, 0, busy=False) == (204, None)
+    late = queue(pool, "v2")
+    assert request(pool, 4, busy=False) == (204, None)
+    for key in (cut.TASK + e.TASK, cut.NODE + e.NODE, cut.CUT + ticket):
+        saved = s.setting(key)
+        s.set_setting(key, "e" * 32)
+        assert request(pool, 2, busy=True) == (204, None)
+        s.set_setting(key, saved)
+    s.q("UPDATE enable_lane_claims SET receipt=NULL")
+    assert request(pool, 0, busy=True) == (204, None)
+    s.q("UPDATE enable_lane_claims SET receipt=?", ("0" * 64,))
+    assert request(pool, 0, busy=True) == (204, None)
+    s.q("UPDATE enable_lane_claims SET receipt=?", (lanes.digest(receipt),))
+    assert request(pool, 0, busy=False) == (204, None)
+    assert s.q("SELECT id FROM submissions WHERE status='queued' ORDER BY id") == [(second,), (late,)]
+    fallback = candidate(ticket, 1, 8)
+    fallback.update(seed_generation=pool.cfg["seed_generation"], seed_sha256=pool.cfg["seed_sha256"])
+    install(s, fallback)
+    assert request(pool, 0)[0] == 409
+    pool.cfg = fallback
+    assert request(pool, 0)[1]["submission_id"] == second
+    ack(pool, 0, second, _receipt(s, second))
+    assert request(pool, 0)[1]["submission_id"] == late

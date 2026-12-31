@@ -14,7 +14,7 @@ import re
 import sqlite3
 from dataclasses import dataclass
 
-from . import enable_once, enable_shared as e, scorer_drain
+from . import enable_once, enable_pool_config, enable_shared as e, scorer_drain
 from .contract import Contract, gate_metrics
 from .enable_pool_config import SETTING, validate as validate_config
 from .errors import EvalError
@@ -169,9 +169,35 @@ def _current(db, route):
     return cfg
 
 
+def _roster(db, cfg):
+    """Validate retired identities before reserving or signing a new job.
+
+    Do not place this gate on result delivery: a worker already handed a
+    job must still be able to settle its exact receipt under the active plan.
+    """
+    try:
+        history = [entry["plan"] for entry in scorer_drain._retired_plans(db)]
+        plans = history + ([cfg] if cfg else [])
+        if plans:
+            _require(cfg)
+            enable_pool_config.lineage(plans)
+        owners = {plan["generation"]: (digest(plan), plan["boots"]) for plan in plans}
+        for generation, fingerprint, lane, boot in db.execute(
+            "SELECT DISTINCT generation,config_sha256,lane,boot FROM enable_lane_claims"
+        ):
+            signed, boots = owners[generation]
+            _require(type(lane) is int and 0 <= lane < len(boots)
+                     and fingerprint == signed and boot == boots[lane])
+    except (KeyError, TypeError, ValueError, RecursionError, sqlite3.Error):
+        raise Conflict() from None
+
+
 def _ready(db, route):
     cfg = _current(db, route)
+    _roster(db, cfg)
     _require(scorer_drain._valid_ticket(route.poll))
+    if not scorer_drain.renewal_open(db, cfg):
+        return False
     if db.execute("SELECT 1 FROM settings WHERE key IN (?,?,?,?,?)",
                   (scorer_drain.NODE + e.NODE, scorer_drain.TASK + e.TASK,
                    enable_once.LEASE, scorer_drain.UPLOAD, scorer_drain.NOTIFIED)).fetchone():
@@ -266,7 +292,9 @@ def busy(db, route):
     A different VM may be between the Hub commit and provider reservation;
     the provider's inventory alone therefore cannot tell lane zero to exit.
     """
-    _current(db, route)
+    cfg = _current(db, route)
+    if not scorer_drain.renewal_open(db, cfg) and not scorer_drain.pool_parked(db):
+        return True
     if db.execute(
         "SELECT 1 FROM enable_lane_claims WHERE receipt IS NULL UNION ALL "
         "SELECT 1 FROM submissions WHERE (task=? OR node_id=?) "
@@ -422,6 +450,7 @@ def reconciled(db):
     """Cutover gate: a result without its matching committed dispatch is not a drain."""
     try:
         cfg = _config(db)
+        _roster(db, cfg)
         _require(not db.execute(
             "SELECT 1 FROM submissions WHERE (task=? OR node_id=?) AND (status='assigned'"
             " OR (status='queued' AND (assigned IS NOT NULL OR node_id IS NOT NULL))) LIMIT 1",

@@ -198,6 +198,14 @@ def test_invalid_authority_scope_even_with_fresh_fingerprint(s, fault):
         cfg["seed_sha256"] = "0" * 64
     if fault in ("ticket", "boot"):
         cfg["boots"][0] = args["ticket"] if fault == "ticket" else "0" * 32
+    if fault == "ticket":
+        # Collision is now refused at the lower-level history gate too.
+        with pytest.raises(ValueError, match="Reused Enable identity"):
+            cut.enable_pool_fingerprint(s, args["ticket"], cfg)
+        with pytest.raises(ValueError):
+            op.arm(s, **args)
+        assert cut.is_held(s, e.NODE)
+        return
     args.update(fingerprint=cut.enable_pool_fingerprint(s, args["ticket"], cfg),
                 manifest_sha256=sha(pool.canonical(cfg).encode()))
     with pytest.raises(ValueError):

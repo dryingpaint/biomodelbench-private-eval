@@ -329,6 +329,100 @@ def test_interrupted_upload_keeps_previous_manifest(tmp_path, cloud, cohort):
     restore(tmp_path)
 
 
+@pytest.mark.parametrize("change", ["files", "bytes", "duplicate"])
+def test_invalid_replacement_stops_before_first_upload(tmp_path, cloud, cohort, monkeypatch, change):
+    before = dict(cloud.objects)
+    previous = len(cloud.keys), len(cloud.uploads)
+    files = ["ref/small", "ref/empty", "score.py"]
+    monkeypatch.setattr(ss, "MAX_FILES", len(cohort))
+    monkeypatch.setattr(ss, "MAX_TOTAL_BYTES", sum(map(len, cohort.values())))
+    # The reader counts even the test inputs deferred until a final.
+    if change == "files":
+        (tmp_path / "data/inputs_test/new").touch()
+    elif change == "bytes":
+        (tmp_path / "data/inputs_test/samples.parquet").write_bytes(b"held out!")
+    else:
+        files[0] = "score.py"
+    with pytest.raises(ValueError, match="inventory"):
+        upload(cloud, tmp_path / "task", tmp_path / "data", files)
+    assert previous == (len(cloud.keys), len(cloud.uploads))
+    assert cloud.objects == before
+    restore(tmp_path)
+
+
+@pytest.mark.parametrize("change", ["added", "missing", "resized", "over_limit"])
+def test_inventory_drift_cannot_publish_manifest(tmp_path, cloud, cohort, monkeypatch, change):
+    prior = cloud.objects[MANIFEST]
+    original = cloud.gcloud
+    n = len(cloud.uploads)
+    def drift(*args, **kw):
+        original(*args, **kw)
+        if args[:2] == ("kms", "encrypt"):
+            folder = tmp_path / "data/inputs_test"
+            if change == "added":
+                (folder / "another").touch()
+            elif change == "missing":
+                (folder / "samples.parquet").unlink()
+            else:
+                (folder / "samples.parquet").write_bytes(b"held out!")
+    if change == "over_limit":
+        monkeypatch.setattr(ss, "MAX_TOTAL_BYTES", sum(map(len, cohort.values())))
+    cloud.gcloud = drift
+    with pytest.raises(ValueError, match="inventory"):
+        upload(cloud, tmp_path / "task", tmp_path / "data", ["ref/small", "ref/empty", "score.py"])
+    assert all(name != MANIFEST for name, _ in cloud.uploads[n:])
+    assert cloud.objects[MANIFEST] == prior
+    _, restored, _ = restore(tmp_path)[TASK]
+    assert (restored / "inputs_test/samples.parquet").read_bytes() == b"held out"
+
+
+def test_exact_inventory_limits_accept_replacement(tmp_path, cloud, cohort, monkeypatch):
+    prior = cloud.objects[MANIFEST]
+    monkeypatch.setattr(ss, "MAX_FILES", len(cohort))
+    monkeypatch.setattr(ss, "MAX_TOTAL_BYTES", sum(map(len, cohort.values())))
+    upload(cloud, tmp_path / "task", tmp_path / "data", iter(["ref/small", "ref/empty", "score.py"]))
+    assert cloud.objects[MANIFEST] != prior
+    task, _, _ = restore(tmp_path)[TASK]
+    assert (task / "score.py").read_bytes() == b"# approved"
+
+
+@pytest.mark.parametrize("mutation", ["same_size_data", "same_size_task", "during_read", "package"])
+def test_changed_content_does_not_replace_manifest(tmp_path, cloud, cohort, monkeypatch, mutation):
+    task, data = tmp_path / "task", tmp_path / "data"
+    files = {"score.py": "# approved", "ref/small": {"base64": "cmVmZXJlbmNl"}}
+    prior = cloud.objects[MANIFEST]
+    original = cloud.gcloud
+    if mutation == "package":
+        files["score.py"] = "# replaced"
+    if mutation == "during_read":
+        opened = ss._source_file
+        def mutating(base, rel):
+            stream = opened(base, rel)
+            if rel == "answers.parquet" and len(cloud.keys) > 1:
+                read = stream.read
+                def change(n):
+                    result = read(n)
+                    if result:
+                        (data / rel).write_bytes(b"mutated")
+                    return result
+                stream.read = change
+            return stream
+        monkeypatch.setattr(ss, "_source_file", mutating)
+
+    def change_after_check(*args, **kw):
+        original(*args, **kw)
+        if args[:2] == ("kms", "encrypt"):
+            if mutation == "same_size_task":
+                (task / "ref/small").write_bytes(b"different")
+            elif mutation == "same_size_data":
+                (data / "answers.parquet").write_bytes(b"mutated")
+    cloud.gcloud = change_after_check
+    with pytest.raises(ValueError):
+        upload(cloud, task, data, files)
+    assert cloud.objects[MANIFEST] == prior
+    restore(tmp_path)
+
+
 def test_parallel_and_seeded_hashes(tmp_path, monkeypatch):
     folder = tmp_path / "tree"
     (folder / "sub").mkdir(parents=True)
@@ -648,7 +742,26 @@ def test_hub_publish_and_atlas_verify_format_three(tmp_path, monkeypatch):
     assert calls == [True]
 
 
-def test_provider_connect_uses_bounded_v3_scratch(tmp_path, cloud, monkeypatch):
+@pytest.mark.parametrize("damage", ["empty", "malformed", "header", "footer", "wrong_rows", "wrong_columns"])
+def test_prepared_table_metadata_checked(tmp_path, damage):
+    table = tmp_path / "answers.parquet"
+    if damage in ("empty", "malformed"):
+        table.write_bytes(b"" if damage == "empty" else b"invalid PAR1")
+    else:
+        pq.write_table(pa.table({"a": [1]}), table)
+        if damage == "header":
+            table.write_bytes(b"oops" + table.read_bytes()[4:])
+        if damage == "footer":
+            table.write_bytes(table.read_bytes()[:-8] + b"\xff" * 4 + b"PAR1")
+    rows = 2 if damage == "wrong_rows" else 1
+    col = "b" if damage == "wrong_columns" else "a"
+    with pytest.raises((ValueError, OSError)):
+        ss.prepared_stamps(tmp_path, [(table, rows, [SimpleNamespace(name=col)])])
+
+
+@pytest.mark.parametrize("over_limit", [False, True, "answers.parquet",
+                                        "inputs_validation/samples.parquet", "inputs_test/samples.parquet"])
+def test_provider_connect_uses_bounded_v3_scratch(tmp_path, cloud, monkeypatch, over_limit):
     from bmb_eval import node
 
     task = _split_task(tmp_path, name=TASK)
@@ -656,17 +769,19 @@ def test_provider_connect_uses_bounded_v3_scratch(tmp_path, cloud, monkeypatch):
     pd.DataFrame({"variant_id": [f"r{i}" for i in range(50)], "sequence": "AAA",
                   "fitness": range(50)}).to_csv(source, index=False)
     files = {p.name: p.read_text() for p in (task / "score.py", task / "contract.yaml")}
-    notifications = []
+    notifications, reports = [], []
     def request(method, path, body=None):
         if method == "GET":
             assert path == "/v1/confidential?task=demo"
             return {"bundle_format": 3, "pilot_task": TASK, "workload_sa": "fake", "digest": "approved"}
+        assert not over_limit, "no activation or notify for a rejected inventory"
         if path.startswith("/v1/enroll/"):
             assert body["isolated"]
             return {"node_id": "n", "secret": "fake"}
         assert path == "/v1/node/confidential" and cloud.uploads[-1][0] == MANIFEST
         notifications.append(body)
-    api = SimpleNamespace(enrollment=lambda _: {"task": TASK, "files": files}, _req=request)
+    api = SimpleNamespace(enrollment=lambda _: {"task": TASK, "files": files}, _req=request,
+                          report_setup=lambda *args: reports.append(args[1:]))
     monkeypatch.setattr(node, "HubAPI", lambda *args: api)
     monkeypatch.setattr(c, "check_gcloud", lambda _: None)
     monkeypatch.setattr(c, "_enable_provider_apis", lambda _: None)
@@ -676,10 +791,87 @@ def test_provider_connect_uses_bounded_v3_scratch(tmp_path, cloud, monkeypatch):
     size_of = c.progress.size_of
     monkeypatch.setattr(c.progress, "size_of", lambda p: 57 << 30 if p.name == "answers.parquet" else size_of(p))
     monkeypatch.setattr(c.shutil, "disk_usage", lambda _: SimpleNamespace(free=2 << 30))
-    cli.main(["connect-confidential", "https://example.invalid/c/ABCD-EFGH-IJKL", "--project", "project",
-              "--dir", str(tmp_path / "provider"), "--data", str(source), "--require-streaming", "--yes"])
+    cmd = ["connect-confidential", "https://example.invalid/c/ABCD-EFGH-IJKL", "--project", "project",
+           "--dir", str(tmp_path / "provider"), "--data", str(source), "--require-streaming", "--yes"]
+    if over_limit:
+        if over_limit is True:
+            monkeypatch.setattr(ss, "MAX_FILES", 1)
+        else:
+            inventory = ss.upload_inventory
+            def interrupted(task, data, files):
+                (data / over_limit).rename(tmp_path / "missing")
+                return inventory(task, data, files)
+            monkeypatch.setattr(ss, "upload_inventory", interrupted)
+        monkeypatch.setattr(c, "setup_provider_cloud", lambda *a, **kw: pytest.fail("cloud setup"))
+        monkeypatch.setattr(c, "_enable_provider_apis", lambda _: pytest.fail("API enable"))
+        with pytest.raises(SystemExit, match="inventory"):
+            cli.main(cmd)
+        assert not notifications and not cloud.keys and not cloud.uploads
+        assert reports == [("data_check", "data_problem", "")]
+        return
+    cli.main(cmd)
     assert notifications == [{**ENV, "digest": "approved"}]
     assert cloud.manifest()[0]["has_test_split"]
+
+
+@pytest.mark.parametrize("large", [True, False])
+@pytest.mark.parametrize("fault", ["none", "validation_only", "test_only",
+                                   "missing_validation", "empty_test", "empty_source", "extra"])
+def test_enable_prepared_link_checks(tmp_path, cloud, monkeypatch, large, fault):
+    from bmb_eval import enable_shared, large_prepare, node, prepare
+
+    task = enable_shared.TASK
+    split = ["validation", "test"] if "_only" not in fault else [fault.split("_")[0]] * 2
+    d = _split_task(tmp_path, name=task)
+    contract = yaml.safe_load((d / "contract.yaml").read_text())
+    contract["data"] = {"samples": "table.parquet"}
+    contract["inputs"][1] = {"name": "image", "type": "file"}
+    contract["answers"].append({"name": "partition", "type": "string"})
+    contract["split"] = {"by_column": "partition"}
+    source = tmp_path / "synthetic"
+    source.mkdir()
+    (source / "shared.bin").write_bytes(b"" if fault == "empty_source" else b"synthetic")
+    pd.DataFrame({"variant_id": ["a", "b"], "image": "shared.bin", "partition": split,
+                  "fitness": [0.5, 0.6]}).to_parquet(source / "table.parquet", index=False)
+    calls = []
+    def request(method, path, body=None):
+        if method == "GET":
+            return dict(pilot_task=task, bundle_format=3, upload_only=True,
+                        workload_sa="fake", digest="approved")
+        calls.append(path)
+        return {"node_id": "n", "secret": "fake"}
+    pkg = {"task": task, "version": 7, "files": {"contract.yaml": yaml.safe_dump(contract)}}
+    api = SimpleNamespace(enrollment=lambda _: pkg, _req=request, report_setup=lambda *a: None)
+    monkeypatch.setattr(node, "HubAPI", lambda *a: api)
+    monkeypatch.setattr(cli, "_ask", lambda _: "yes")
+    monkeypatch.setattr(c, "check_gcloud", lambda _: None)
+    monkeypatch.setattr(c, "_enable_provider_apis", lambda _: None)
+    monkeypatch.setattr(c, "_exists", lambda *a, **kw: False)
+    monkeypatch.setattr(c, "setup_provider_cloud", lambda *a, **kw: ENV)
+    monkeypatch.setattr(c, "_gcloud", cloud.gcloud)
+    if not large:
+        monkeypatch.setattr(large_prepare, "supported", lambda *a: False)
+    module, attr = (large_prepare, "prepare_split") if large else (prepare, "apply_split")
+    original = getattr(module, attr)
+    def stage(*a, **kw):
+        val, test, nv, nt = original(*a, **kw)
+        if fault == "missing_validation":
+            (val / "files/shared.bin").rename(tmp_path / "missing")
+        if fault == "empty_test":
+            (test / "files/shared.bin").write_bytes(b"")
+        if fault == "extra":
+            (val / "files/undeclared.bin").write_bytes(b"unlisted")
+        return val, test, nv, nt
+    monkeypatch.setattr(module, attr, stage)
+    cmd = ["connect-confidential", "https://example.invalid/c/ABCD-EFGH-IJKL", "--project", "project",
+           "--dir", str(tmp_path / "provider"), "--data", str(source), "--require-streaming"]
+    if fault == "none":
+        cli.main(cmd)
+        assert calls[-1] == "/v1/node/confidential" and cloud.uploads
+    else:
+        with pytest.raises(SystemExit, match="inventory|Fix it"):
+            cli.main(cmd)
+        assert not cloud.keys and not cloud.uploads and not calls
 
 
 def test_lazy_verification_failure_can_retry(tmp_path, cloud, cohort):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import errno
 import hashlib
 import io
@@ -15,6 +16,7 @@ import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from itertools import groupby
 from pathlib import Path
+from typing import NamedTuple
 
 import pyarrow as pa
 from nacl import bindings as sodium
@@ -152,15 +154,35 @@ def _manifest_inventory(files):
     return _inventory((e["path"], e["size"]) for entries in files.values() for e in entries)
 
 
+class _UploadInventory(NamedTuple):
+    sizes: dict[str, int]
+    stamps: dict[str, tuple[int, ...]]
+    package: dict[str, str]
+
+
+def _stamp(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
 def upload_inventory(task_dir, data_dir, task_files):
-    """Inspect size metadata only, using the same protected opens as the actual upload."""
+    """Pin the reviewed package and detect data changes without a second full data read."""
+    stamps, package = {}, {}
+
     def entries():
         for split, base, rel in _sources(task_dir, data_dir, task_files):
             path = _source_path(split, rel)
             with _source_file(base, rel) as src:
-                size = os.fstat(src.fileno()).st_size
-            yield path, size
-    return _inventory(entries())
+                st = os.fstat(src.fileno())
+                stamps[path] = _stamp(st)
+                if split == "meta" and isinstance(task_files, dict):
+                    body = task_files[rel]
+                    expected = (base64.b64decode(body["base64"], validate=True)
+                                if isinstance(body, dict) else body.encode())
+                    if st.st_size != len(expected) or src.read(len(expected) + 1) != expected:
+                        raise ValueError("sealed inventory differs from task package")
+                    package[path] = hashlib.sha256(expected).hexdigest()
+            yield path, st.st_size
+    return _UploadInventory(_inventory(entries()), stamps, package)
 
 
 def _raw_shards(split, sources, files, inventory):
@@ -172,8 +194,9 @@ def _raw_shards(split, sources, files, inventory):
         overhead = len(header) + SLICE.size
         digest = hashlib.sha256()
         with _source_file(base, rel) as src:
-            size = os.fstat(src.fileno()).st_size
-            if inventory.get(path) != size:
+            st = os.fstat(src.fileno())
+            size = st.st_size
+            if inventory.stamps.get(path) != _stamp(st):
                 raise ValueError("sealed inventory changed before upload")
             min_record = overhead + min(size, 1)
             if min_record > SHARD_RAW_LIMIT:
@@ -196,6 +219,10 @@ def _raw_shards(split, sources, files, inventory):
                     break
             if src.read(1):
                 raise ValueError("sealed source grew during upload")
+            if _stamp(os.fstat(src.fileno())) != _stamp(st):
+                raise ValueError("sealed inventory changed during read")
+            if path in inventory.package and digest.hexdigest() != inventory.package[path]:
+                raise ValueError("sealed inventory differs from task package")
         files.append({"path": path, "size": size, "sha256": digest.hexdigest()})
     if raw:
         yield raw
@@ -208,7 +235,8 @@ def upload_shards(project, key, bucket, task_dir, data_dir, node, task_files, gc
     if "/" in task:
         raise ValueError("invalid sealed task")
     if inventory is None:
-        task_files = tuple(task_files)
+        if not isinstance(task_files, dict):
+            task_files = tuple(task_files)
         inventory = upload_inventory(task_dir, data_dir, task_files)
     dek = os.urandom(32)
     upload_id = uuid.uuid4().hex
@@ -254,7 +282,7 @@ def upload_shards(project, key, bucket, task_dir, data_dir, node, task_files, gc
                 collect()
         # Only the manifest replaces the prior release. Never publish an incomplete
         # inventory or one the reader would refuse, even if sources changed mid-upload.
-        if _manifest_inventory(files) != inventory:
+        if _manifest_inventory(files) != inventory.sizes:
             raise ValueError("sealed inventory changed during upload")
         for entries in splits.values():
             entries.sort(key=lambda e: e["index"])

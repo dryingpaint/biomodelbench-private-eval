@@ -386,6 +386,43 @@ def test_exact_inventory_limits_accept_replacement(tmp_path, cloud, cohort, monk
     assert (task / "score.py").read_bytes() == b"# approved"
 
 
+@pytest.mark.parametrize("mutation", ["same_size_data", "same_size_task", "during_read", "package"])
+def test_changed_content_does_not_replace_manifest(tmp_path, cloud, cohort, monkeypatch, mutation):
+    task, data = tmp_path / "task", tmp_path / "data"
+    files = {"score.py": "# approved", "ref/small": {"base64": "cmVmZXJlbmNl"}}
+    prior = cloud.objects[MANIFEST]
+    original = cloud.gcloud
+    if mutation == "package":
+        files["score.py"] = "# replaced"
+    if mutation == "during_read":
+        opened = ss._source_file
+        def mutating(base, rel):
+            stream = opened(base, rel)
+            if rel == "answers.parquet" and len(cloud.keys) > 1:
+                read = stream.read
+                def change(n):
+                    result = read(n)
+                    if result:
+                        (data / rel).write_bytes(b"mutated")
+                    return result
+                stream.read = change
+            return stream
+        monkeypatch.setattr(ss, "_source_file", mutating)
+
+    def change_after_check(*args, **kw):
+        original(*args, **kw)
+        if args[:2] == ("kms", "encrypt"):
+            if mutation == "same_size_task":
+                (task / "ref/small").write_bytes(b"different")
+            elif mutation == "same_size_data":
+                (data / "answers.parquet").write_bytes(b"mutated")
+    cloud.gcloud = change_after_check
+    with pytest.raises(ValueError):
+        upload(cloud, task, data, files)
+    assert cloud.objects[MANIFEST] == prior
+    restore(tmp_path)
+
+
 def test_parallel_and_seeded_hashes(tmp_path, monkeypatch):
     folder = tmp_path / "tree"
     (folder / "sub").mkdir(parents=True)
@@ -705,7 +742,8 @@ def test_hub_publish_and_atlas_verify_format_three(tmp_path, monkeypatch):
     assert calls == [True]
 
 
-@pytest.mark.parametrize("over_limit", [False, True])
+@pytest.mark.parametrize("over_limit", [False, True, "answers.parquet",
+                                        "inputs_validation/samples.parquet", "inputs_test/samples.parquet"])
 def test_provider_connect_uses_bounded_v3_scratch(tmp_path, cloud, monkeypatch, over_limit):
     from bmb_eval import node
 
@@ -739,7 +777,14 @@ def test_provider_connect_uses_bounded_v3_scratch(tmp_path, cloud, monkeypatch, 
     cmd = ["connect-confidential", "https://example.invalid/c/ABCD-EFGH-IJKL", "--project", "project",
            "--dir", str(tmp_path / "provider"), "--data", str(source), "--require-streaming", "--yes"]
     if over_limit:
-        monkeypatch.setattr(ss, "MAX_FILES", 1)
+        if over_limit is True:
+            monkeypatch.setattr(ss, "MAX_FILES", 1)
+        else:
+            inventory = ss.upload_inventory
+            def interrupted(task, data, files):
+                (data / over_limit).rename(tmp_path / "missing")
+                return inventory(task, data, files)
+            monkeypatch.setattr(ss, "upload_inventory", interrupted)
         monkeypatch.setattr(c, "setup_provider_cloud", lambda *a, **kw: pytest.fail("cloud setup"))
         monkeypatch.setattr(c, "_enable_provider_apis", lambda _: pytest.fail("API enable"))
         with pytest.raises(SystemExit, match="inventory"):

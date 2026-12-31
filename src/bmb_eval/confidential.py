@@ -578,6 +578,11 @@ def _connect_with_scratch(args, steps, scratch) -> None:
                 from .sealed_shards import upload_inventory
                 try:
                     inventory = upload_inventory(task_dir, data_dir, pkg["files"])
+                    required = {"data/answers.parquet"}
+                    for prepared in ((inputs_dir, test_dir) if contract.split else (inputs_dir,)):
+                        required.add("data/" + (prepared / "samples.parquet").relative_to(data_dir).as_posix())
+                    if not required <= inventory.sizes.keys():
+                        raise ValueError("incomplete prepared data")
                 except (OSError, ValueError):
                     raise SystemExit("Unable to confirm the sealed file inventory within worker limits. "
                                      "Contact the operator; nothing was uploaded.") from None

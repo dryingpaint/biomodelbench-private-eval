@@ -38,7 +38,7 @@ def supported(c, data):
     return all(f.name in names for f in c.inputs + c.answers)
 
 
-def prepare_split(c, data, dest):
+def prepare_split(c, data, dest, *, record_link=None):
     """dest is a new, private scratch directory whose owner cleans it on any failure."""
     src = _inside(data, c.data.samples)
     pf = pq.ParquetFile(src)
@@ -97,6 +97,8 @@ def prepare_split(c, data, dest):
                         ):
                             raise DataError(["Missing, protected or unsafe file reference."])
                         _link(origin, side / "files" / rel)
+                        if record_link is not None:
+                            record_link(side / "files" / rel)
                     part = part.set_column(
                         part.schema.get_field_index(col),
                         col,

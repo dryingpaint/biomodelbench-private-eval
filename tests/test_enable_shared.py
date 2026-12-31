@@ -126,6 +126,26 @@ def test_other_providers_waiting_work_does_not_hold_up_launch(store):
     assert {nid for nid, _ in vm.due(store)} == {e.NODE,"sealed_other"}
 
 
+@pytest.mark.parametrize("changed", ["heartbeat", "completed", "disabled", "binding"])
+def test_stale_launch_list_is_rechecked_under_placement(store, monkeypatch, changed):
+    import time
+    e.set_mode(store, "activate")
+    store.q("INSERT INTO submissions(id,agent,task,created,status,manifest_id) "
+            "VALUES ('s','a',?,1,'queued','m')", (e.TASK,))
+    [(node, ptr)] = vm.due(store)
+    monkeypatch.setattr(vm, "launch", lambda *a, **kw: pytest.fail("stale launch"))
+    if changed == "heartbeat":
+        store.q("UPDATE nodes SET last_seen=? WHERE id=?", (time.time(), node))
+    elif changed == "disabled":
+        store.q("DELETE FROM settings WHERE key='confidential'")
+    elif changed == "binding":
+        store.q("UPDATE nodes SET confidential='{}' WHERE id=?", (node,))
+    else:
+        store.q("UPDATE submissions SET status='done', result='{}' WHERE id='s'")
+    vm._launch_due(store, node, ptr)
+    assert store.setting("sealed_launch:" + node) is None
+
+
 @pytest.mark.parametrize("configured,expected", [
     (None, 2700), ("", 2700), ("0", 2700), ("1800", 2700), ("2700", 2700),
     ("-1", 2700), (" 3600", 2700), ("１２０００", 2700), ("1.5", 2700),

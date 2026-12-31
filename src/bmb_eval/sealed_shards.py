@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import errno
 import hashlib
 import io
@@ -15,6 +16,7 @@ import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from itertools import groupby
 from pathlib import Path
+from typing import NamedTuple
 
 import pyarrow as pa
 from nacl import bindings as sodium
@@ -126,17 +128,136 @@ def _source_file(base, rel):
     return os.fdopen(fd, "rb")
 
 
-def _raw_shards(split, sources, files):
+def _source_path(split, rel):
+    path = ("task/" if split == "meta" else "data/") + rel
+    _check_path(split, path)
+    return path
+
+
+def _inventory(entries):
+    """One set of limits for the provider and reader, including deferred test files."""
+    sizes = {}
+    total = 0
+    for path, size in entries:
+        if not isinstance(path, str) or path in sizes or type(size) is not int or size < 0:
+            raise ValueError("invalid sealed file inventory")
+        if len(sizes) >= MAX_FILES:
+            raise ValueError("sealed inventory exceeds file limit")
+        total += size
+        if total > MAX_TOTAL_BYTES:
+            raise ValueError("sealed inventory exceeds byte limit")
+        sizes[path] = size
+    return sizes
+
+
+def _manifest_inventory(files):
+    return _inventory((e["path"], e["size"]) for entries in files.values() for e in entries)
+
+
+class _UploadInventory(NamedTuple):
+    sizes: dict[str, int]
+    stamps: dict[str, tuple[int, ...]]
+    package: dict[str, str]
+
+
+def _stamp(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+class PreparedLinks:
+    """Remember unique declared file references during preparation, not a scan of leftovers."""
+
+    def __init__(self, root):
+        self.root = root
+        self.expected = {}
+        self.path_bytes = 0
+
+    def record(self, path):
+        from .prepare import DataError
+
+        name = "data/" + path.relative_to(self.root).as_posix()
+        if name in self.expected:
+            return
+        self.path_bytes += len(name.encode())
+        if len(self.expected) >= MAX_FILES or self.path_bytes > MAX_MANIFEST:
+            raise DataError(["Too many linked files for the sealed worker. Nothing was uploaded."])
+        try:
+            st = path.lstat()
+            if stat.S_ISREG(st.st_mode) and st.st_size:
+                # Reusing a hardlink in another split legitimately changes ctime.
+                self.expected[name] = _stamp(st)[:-1]
+                return
+        except OSError:
+            pass
+        raise DataError(["Missing or empty linked file. Nothing was uploaded."])
+
+    def check(self, inventory, tables):
+        if any(inventory.stamps.get(name, ())[:-1] != stamp for name, stamp in self.expected.items()):
+            raise ValueError("missing or changed linked file")
+        if any(name.startswith("data/") and name not in tables and name not in self.expected
+               for name in inventory.stamps):
+            raise ValueError("undeclared file in prepared split")
+
+
+def prepared_stamps(data_dir, tables):
+    """Pin only the generated table headers/footers; never materialize rows here."""
+    import pyarrow.parquet as pq
+
+    stamps = {}
+    for table, count, fields in tables:
+        rel = table.relative_to(data_dir).as_posix()
+        with _source_file(data_dir, rel) as src:
+            before = _stamp(os.fstat(src.fileno()))
+            if before[2] < 12 or src.read(4) != b"PAR1":
+                raise ValueError("invalid prepared table header")
+            src.seek(-8, os.SEEK_END)
+            tail = src.read(8)
+            length = int.from_bytes(tail[:4], "little")
+            if tail[4:] != b"PAR1" or not 0 < length <= min(before[2] - 12, MAX_MANIFEST):
+                raise ValueError("invalid prepared table footer")
+            src.seek(0)
+            pf = pq.ParquetFile(src)
+            if (pf.metadata.num_rows != count or pf.schema_arrow.names != [f.name for f in fields]
+                    or _stamp(os.fstat(src.fileno())) != before):
+                raise ValueError("invalid prepared table")
+            stamps["data/" + rel] = before
+    return stamps
+
+
+def upload_inventory(task_dir, data_dir, task_files):
+    """Pin the reviewed package and detect data changes without a second full data read."""
+    stamps, package = {}, {}
+
+    def entries():
+        for split, base, rel in _sources(task_dir, data_dir, task_files):
+            path = _source_path(split, rel)
+            with _source_file(base, rel) as src:
+                st = os.fstat(src.fileno())
+                stamps[path] = _stamp(st)
+                if split == "meta" and isinstance(task_files, dict):
+                    body = task_files[rel]
+                    expected = (base64.b64decode(body["base64"], validate=True)
+                                if isinstance(body, dict) else body.encode())
+                    if st.st_size != len(expected) or src.read(len(expected) + 1) != expected:
+                        raise ValueError("sealed inventory differs from task package")
+                    package[path] = hashlib.sha256(expected).hexdigest()
+            yield path, st.st_size
+    return _UploadInventory(_inventory(entries()), stamps, package)
+
+
+def _raw_shards(split, sources, files, inventory):
     raw = bytearray()
     for _, base, rel in sources:
-        path = ("task/" if split == "meta" else "data/") + rel
-        _check_path(split, path)
+        path = _source_path(split, rel)
         encoded = path.encode()
         header = PATH_LEN.pack(len(encoded)) + encoded
         overhead = len(header) + SLICE.size
         digest = hashlib.sha256()
         with _source_file(base, rel) as src:
-            size = os.fstat(src.fileno()).st_size
+            st = os.fstat(src.fileno())
+            size = st.st_size
+            if inventory.stamps.get(path) != _stamp(st):
+                raise ValueError("sealed inventory changed before upload")
             min_record = overhead + min(size, 1)
             if min_record > SHARD_RAW_LIMIT:
                 raise ValueError("record header exceeds shard limit")
@@ -158,17 +279,29 @@ def _raw_shards(split, sources, files):
                     break
             if src.read(1):
                 raise ValueError("sealed source grew during upload")
+            if _stamp(os.fstat(src.fileno())) != _stamp(st):
+                raise ValueError("sealed inventory changed during read")
+            if path in inventory.package and digest.hexdigest() != inventory.package[path]:
+                raise ValueError("sealed inventory differs from task package")
         files.append({"path": path, "size": size, "sha256": digest.hexdigest()})
     if raw:
         yield raw
 
 
 def upload_shards(project, key, bucket, task_dir, data_dir, node, task_files, gcloud_fn,
-                  prefix="bmb", workers=6) -> None:
+                  prefix="bmb", workers=6, *, inventory=None, publication=None) -> tuple[int, str] | None:
+    from .enable_shared import TASK
     task = node["task"]
+    if task == TASK and node.get("package_version") == 7:
+        if not publication or publication.project != project or publication.bucket != bucket:
+            raise ValueError("Enable v7 requires conditional publication")
     _safe_path(task)
     if "/" in task:
         raise ValueError("invalid sealed task")
+    if inventory is None:
+        if not isinstance(task_files, dict):
+            task_files = tuple(task_files)
+        inventory = upload_inventory(task_dir, data_dir, task_files)
     dek = os.urandom(32)
     upload_id = uuid.uuid4().hex
     splits = {s: [] for s in SPLIT_PREFIXES}
@@ -204,13 +337,17 @@ def upload_shards(project, key, bucket, task_dir, data_dir, node, task_files, gc
         with ThreadPoolExecutor(max_workers=workers) as pool:
             sources = _sources(task_dir, data_dir, task_files)
             for split, group in groupby(sources, key=lambda item: item[0]):
-                for index, raw in enumerate(_raw_shards(split, group, files[split])):
+                for index, raw in enumerate(_raw_shards(split, group, files[split], inventory)):
                     pending.add(pool.submit(upload, split, index, raw))
                     # Even a caller with more upload threads cannot spool a whole cohort.
                     if len(pending) >= min(workers, 8):
                         collect()
             while pending:
                 collect()
+        # Only the manifest replaces the prior release. Never publish an incomplete
+        # inventory or one the reader would refuse, even if sources changed mid-upload.
+        if _manifest_inventory(files) != inventory.sizes:
+            raise ValueError("sealed inventory changed during upload")
         for entries in splits.values():
             entries.sort(key=lambda e: e["index"])
         manifest = {"version": 3, "task": task, "upload_id": upload_id, "node": node,
@@ -221,7 +358,11 @@ def upload_shards(project, key, bucket, task_dir, data_dir, node, task_files, gc
         path = Path(tmp) / "manifest.enc"
         path.write_bytes(MAGIC + struct.pack(">I", len(wrapped)) + wrapped
                          + _seal(plain, MAGIC + b"manifest:" + task.encode(), dek))
-        gcloud_fn("storage", "cp", str(path), f"{bucket}/{prefix}/{task}{MANIFEST_SUFFIX}", project=project)
+        uri = f"{bucket}/{prefix}/{task}{MANIFEST_SUFFIX}"
+        if publication:
+            return publication.publish(path, uri)
+        else:
+            gcloud_fn("storage", "cp", str(path), uri, project=project)
 
 
 def read_manifest(blob, task, unwrap) -> tuple[dict, bytes]:
@@ -289,18 +430,7 @@ def extract_splits(bucket, manifest, dek, splits, task_dest, data_dest, workers=
     """Extract into the caller's fresh staging directories. Return verified staging paths."""
     from .confidential import _is_tmpfs
 
-    # A deferred test split belongs to the same cohort and counts at boot.
-    total_bytes = 0
-    if sum(len(files) for files in manifest["files"].values()) > MAX_FILES:
-        raise ValueError("sealed inventory exceeds file limit")
-    for files in manifest["files"].values():
-        for entry in files:
-            size = entry["size"]
-            if type(size) is not int or size < 0:
-                raise ValueError("invalid sealed file inventory")
-            total_bytes += size
-    if total_bytes > MAX_TOTAL_BYTES:
-        raise ValueError("sealed inventory exceeds byte limit")
+    _manifest_inventory(manifest["files"])
 
     outputs = {}
     ranges = {}

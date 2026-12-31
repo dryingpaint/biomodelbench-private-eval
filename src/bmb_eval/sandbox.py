@@ -221,12 +221,12 @@ def container_cmd(engine: str, image: str, runtime: str | None, *, name: str, en
     return cmd
 
 
-def gpus_here() -> list[int]:
+def gpus_here(*, timeout: int | None = None) -> list[int]:
     """Memory (GB) of each NVIDIA GPU on this machine; [] if none."""
     if not shutil.which("nvidia-smi"):
         return []
     r = subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, timeout=timeout)
     return [int(x) // 1024 for x in r.stdout.split()] if r.returncode == 0 else []
 
 
@@ -347,9 +347,11 @@ class BwrapSandbox:
 
     SYSTEM = ["/usr", "/etc", "/opt/bmb"]       # read-only; /usr holds python and the GPU driver
 
-    def __init__(self, image_id: str = "bwrap", seccomp: Path | None = None):
+    def __init__(self, image_id: str = "bwrap", seccomp: Path | None = None,
+                 *, gpu_timeout_s: int | None = None):
         self._image_id = image_id
         self.seccomp = seccomp          # BPF file from seccomp_filter(); None = no filter
+        self.gpu_timeout_s = gpu_timeout_s
 
     def cmd(self, *, entry: str, mounts: list[Mount], env: dict[str, str], limits: Limits,
             gpus: int = 0, seccomp_fd: int | None = None) -> list[str]:
@@ -440,7 +442,12 @@ class BwrapSandbox:
                                   capture_output=True).returncode == 0)
 
     def gpus_available(self) -> list[int]:
-        return gpus_here()
+        if self.gpu_timeout_s is None:
+            return gpus_here()
+        try:
+            return gpus_here(timeout=self.gpu_timeout_s)
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            return []   # unknown: no admission; continue delivering finished results
 
     def image_id(self) -> str:
         return self._image_id
@@ -562,8 +569,10 @@ def make(cfg):
     if cfg.backend in ENGINES:
         return ContainerSandbox(cfg.backend, cfg.image, cfg.runtime)
     if cfg.backend == "bwrap":
+        from . import enable_shared
         bpf = cfg.state_dir / "sandbox.seccomp.bpf"
         if not bpf.exists():
             seccomp_filter(bpf)
-        return BwrapSandbox(cfg.image, seccomp=bpf)
+        timeout = 10 if enable_shared.validation_gpu_key(cfg) else None
+        return BwrapSandbox(cfg.image, seccomp=bpf, gpu_timeout_s=timeout)
     return LocalSandbox()

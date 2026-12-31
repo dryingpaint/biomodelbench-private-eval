@@ -615,6 +615,187 @@ def _row(store, sid):
     return store.q("SELECT status, node_id, result FROM submissions WHERE id=?", (sid,), one=True)
 
 
+def test_receipt_during_takeover_signing_cancels_the_handout(stranded, monkeypatch):
+    store, url, _ = stranded
+    real_sign = hub_mod.sign_all
+
+    def finish_during_sign(*args, **kwargs):
+        links = real_sign(*args, **kwargs)
+        assert _req(url, "/v1/node/results/f1", NODE_SECRET, {"status": "ok"})[0] == 200
+        return links
+
+    monkeypatch.setattr(hub_mod, "sign_all", finish_during_sign)
+    assert _req(url, "/v1/node/next", "bmbn_2")[0] == 204
+    assert _row(store, "f1")[:2] == ("done", "node_1")
+
+
+def test_claim_delayed_after_authentication_is_not_already_abandoned(hub, monkeypatch):
+    from types import SimpleNamespace
+    from bmb_eval import sealed_launcher as vm
+
+    store, url, *_ = hub
+    _serve_tasks(store, "t")
+    store.add_agent("a1")
+    store.q("UPDATE nodes SET confidential='{}' WHERE id='node_1'")
+    _queue(store, "job")
+    start = time.time()
+    claimed = start + vm.OFFLINE_S + 3
+    times = iter([start])
+    monkeypatch.setattr(hub_mod, "time", SimpleNamespace(time=lambda: next(times, claimed)))
+    _take(url, NODE_SECRET, "job")
+    assert store.q("SELECT assigned FROM submissions WHERE id='job'", one=True) == (claimed,)
+    assert vm.reclaim(store, claimed + 1) == 0
+    assert vm.reclaim(store, claimed + vm.OFFLINE_S) == 0
+    assert vm.reclaim(store, claimed + vm.OFFLINE_S + 1) == 1
+
+
+@pytest.mark.parametrize("rewind", [0, 1])
+def test_clock_reversal_during_signing_cannot_duplicate_a_handout(hub, monkeypatch, rewind):
+    from types import SimpleNamespace
+
+    store, url, *_ = hub
+    _serve_tasks(store, "t")
+    store.add_agent("a1")
+    _queue(store, "job")
+    _queue(store, "other")
+    now = t = time.time()
+    monkeypatch.setattr(hub_mod, "time", SimpleNamespace(time=lambda: now))
+    sign = hub_mod.sign_all
+    events = []
+
+    def stalled(*args, **kwargs):
+        nonlocal now
+        links = sign(*args, **kwargs)
+        if not events:
+            events.append("stalled")
+            now = t + 1
+            _hello(url, NODE_SECRET)
+            assert _row(store, "job") == ("queued", None, None)
+            now = t - rewind
+            # A repeated or older clock tick cannot recycle the original
+            # assignment, but it must not block another eligible submission.
+            events.append(_req(url, "/v1/node/next", NODE_SECRET)[1]["submission_id"])
+            events.append(_req(url, "/v1/node/next", NODE_SECRET)[0])
+        return links
+
+    monkeypatch.setattr(hub_mod, "sign_all", stalled)
+    assert _req(url, "/v1/node/next", NODE_SECRET)[0] == 204
+    assert events == ["stalled", "other", 204]
+    now = t + 2
+    _take(url, NODE_SECRET, "job")
+    assert _req(url, "/v1/node/next", NODE_SECRET)[0] == 204
+
+
+def test_delayed_empty_inventory_cannot_release_a_new_job_after_clock_reversal(hub, monkeypatch):
+    from types import SimpleNamespace
+
+    store, url, *_ = hub
+    _serve_tasks(store, "t")
+    store.add_agent("a1")
+    _queue(store, "fresh")
+    t = time.time()
+    now = t + 2
+    monkeypatch.setattr(hub_mod, "time", SimpleNamespace(time=lambda: now))
+    send, events = store.q, []
+
+    def interleave(sql, args=(), one=False):
+        nonlocal now
+        if sql.startswith("UPDATE submissions SET status='queued'") and not events:
+            now = t + 1
+            events.append(_take(url, NODE_SECRET, "fresh"))
+        return send(sql, args, one)
+
+    monkeypatch.setattr(store, "q", interleave)
+    _hello(url, NODE_SECRET, held=[])
+    assert len(events) == 1
+    now = t + 4
+    assert _req(url, "/v1/node/next", NODE_SECRET)[0] == 204
+    assert _row(store, "fresh") == ("assigned", "node_1", None)
+    _hello(url, NODE_SECRET, held=["fresh"])
+    assert _row(store, "fresh") == ("assigned", "node_1", None)
+
+
+def test_a_recorded_result_is_not_work_even_if_pre_upgrade_state_says_queued(hub):
+    from bmb_eval import sealed_launcher
+
+    store, url, *_ = hub
+    _serve_tasks(store, "t")
+    store.add_agent("a1")
+    _queue(store, "old")
+    store.q("UPDATE nodes SET confidential='{}', last_seen=0 WHERE id='node_1'")
+    old = json.dumps({"status": "ok", "from": 1})
+    store.q("UPDATE submissions SET result=? WHERE id='old'", (old,))
+    assert not sealed_launcher.due(store)
+    assert _req(url, "/v1/node/next", NODE_SECRET)[0] == 204
+    _req(url, "/v1/node/results/old", NODE_SECRET, {"status": "ok", "from": 2})
+    assert _row(store, "old") == ("queued", None, old)  # operator reconciliation, not automatic repair
+    _queue(store, "new")
+    _take(url, NODE_SECRET, "new")
+
+
+def test_hello_only_requeues_confirmed_missing_assignments(hub):
+    store, url, *_ = hub
+    _serve_tasks(store, "t")
+    store.add_agent("a1")
+    for sid in ("held", "lost"):
+        _queue(store, sid)
+        _take(url, NODE_SECRET, sid)
+    for bad in ({}, {"held": None}, {"held": "held"}, {"held": ["held", 1]}, {"held": [""]},
+                {"held": [" "]}, {"held": ["bad/id"]}, {"held": ["x" * 129]}):
+        assert _req(url, "/v1/node/hello", NODE_SECRET, {"accepting": True, **bad})[0] == 200
+        assert _row(store, "lost") == ("assigned", "node_1", None)
+    # A large inventory cannot rely on the SQLite host-parameter limit.
+    held = ["held"] + [f"job-{i}" for i in range(2000)]
+    _hello(url, NODE_SECRET, held=held)
+    assert _row(store, "held") == ("assigned", "node_1", None)
+    assert _row(store, "lost") == ("queued", None, None)
+    _take(url, NODE_SECRET, "lost")
+    assert _req(url, "/v1/node/next", NODE_SECRET)[0] == 204
+
+
+@pytest.mark.parametrize("event", ["result", "new_node", "new_claim", "heartbeat", "new_inventory"])
+def test_recovery_cannot_undo_a_newer_event(hub, monkeypatch, event):
+    """Commit another handler's write just before the recovery write."""
+    from bmb_eval import sealed_launcher
+
+    store, url, *_ = hub
+    _serve_tasks(store, "t")
+    _second_node(store)
+    store.add_agent("a1")
+    _queue(store, "job")
+    _take(url, NODE_SECRET, "job")
+    if event == "heartbeat":
+        store.q("UPDATE nodes SET confidential='{}', last_seen=0 WHERE id='node_1'")
+    write, events = store.q, []
+
+    def interleave(sql, args=(), one=False):
+        if "UPDATE submissions SET status='queued'" in sql and not events:
+            events.append(event)
+            if event == "result":
+                assert _req(url, "/v1/node/results/job", NODE_SECRET, {"status": "ok"})[0] == 200
+            elif event == "new_node":
+                write("UPDATE submissions SET node_id='node_2' WHERE id='job'")
+            elif event == "new_claim":
+                write("UPDATE submissions SET assigned=? WHERE id='job'", (time.time() + 1,))
+            else:
+                _hello(url, NODE_SECRET, held=["job"])
+        return write(sql, args, one)
+
+    monkeypatch.setattr(store, "q", interleave)
+    if event == "heartbeat":
+        assert sealed_launcher.reclaim(store) == 0
+    else:
+        _hello(url, NODE_SECRET)
+    assert events == [event]
+    state, owner, result = _row(store, "job")
+    assert owner == ("node_2" if event == "new_node" else "node_1")
+    if event == "result":
+        assert state == "done" and json.loads(result) == {"status": "ok"}
+    else:
+        assert state == "assigned" and result is None
+    assert _req(url, "/v1/node/next", NODE_SECRET)[0] == 204
+
+
 def test_a_dead_nodes_job_moves_and_its_late_result_is_ignored(stranded):
     store, url, _ = stranded
     assert _take(url, "bmbn_2", "f1") == (0, 0, 0)          # no longer counted on node_1

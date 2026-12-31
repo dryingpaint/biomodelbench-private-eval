@@ -1,0 +1,121 @@
+# Enable v7: releasing a drained pool
+
+**Review-only operator library. No rollout permission, default verifier, HTTP
+switch, VM operation, provider write or automatic recovery.** Preparation
+pauses new scorer assignments, so even preparation on a real Hub requires an
+approved change window. It does not stop a worker or an agent. Clients can
+continue submitting and checking results; feedback can wait during the drain.
+Do not use this procedure as evidence of capacity, throughput or model parity.
+
+## Scope
+
+Keep the one reviewed Enable enrollment, task, node secret, VPC, encrypted
+data pointers, active pilot setting and original intake history. Never create
+five provider identities or five quota stores. Only ordinary validation can
+fan out. A final/test, baseline or `:score` stays serial and exclusive on lane
+zero. A registered final candidate is not a request to run a test. A cancelled
+job stays cancelled. No one-shot pilot may overlap the switch or run in the
+pool. All Hub processes must share one database and file-lock domain and
+understand the pool protocol before an operator starts.
+
+| From | Permitted target |
+| --- | --- |
+| Original enrollment, no pool | Five or one lane |
+| Five lanes | One lane, same seed generation **and** SHA-256 |
+| One lane | None in this protocol |
+
+There is no five-to-five refresh, one-to-one replacement, one-to-five expansion
+or replay of an old placement plan. A five-to-one change must preserve the
+entire shared charge and result history, not initialize from the old seed again.
+The one-lane target is a pool-aware fallback, not the original worker.
+
+## Order of operations
+
+1. Obtain independent change, scope, isolation, spend and capacity clearance
+   first. Qualify the exact replacement image and a pool-aware **one-lane**
+   fallback. Confirm all routes, including the launcher, signer, legacy
+   reconnect and result handlers, use this release. Keep the original worker
+   available. Do not start a cut for an upload-only, refused or blocked node.
+2. The operator calls `scorer_drain.prepare_enable_pool(store)` once. It uses
+   the standard [scorer drain](scorer-drain.md) on exactly the Enable edge,
+   records the predecessor and returns a fresh 32-hex ticket. Preserve it.
+   Already handed jobs can report through their original route. A poll
+   reserved but not handed needs reconciliation **before** a cut. Never
+   clear an assignment, drop a submission, cancel a client or synthesize a
+   receipt to make a drain pass.
+3. Wait for original results and matching lane receipts. Resolve all uploads,
+   one-shot state, uncertain responses and pending cleanup. Have the authorized
+   owner independently confirm retirement of every old worker and absence of
+   pending transfers or outstanding delivery. An offline clock, empty hello,
+   missing VM name, or zero queued jobs is not retirement evidence. Preserve
+   the existing launcher record with confirmed removal if it existed.
+4. Independently reconcile the provider's original charges, reservations,
+   receipts and all prior writers. Freeze one shared ledger in the original
+   Enable-only bucket under generation preconditions. Bind its exact generation
+   and SHA-256 to the plan. Resolve any unknown ownership or lost commit
+   before proceeding. The Hub does not examine private data, reseed the
+   ledger, re-upload the export or confer attestation rights.
+   For fallback the verifier must independently confirm all five prior
+   sessions are closed, all five slots have no job, every prior submission
+   is terminal and posted, and the latest shared ledger and its commit
+   confirmation agree. Neither a Hub receipt nor a worker hello proves this.
+5. Build the exact nonsecret configuration below. Obtain
+   `scorer_drain.enable_pool_fingerprint(store, ticket, config)`. It returns a
+   commitment, **not** an approval. Have the independent authority bind this
+   fingerprint, ticket and canonical configuration to the retirement,
+   readiness, provenance and provider approval evidence. The approved provider
+   configuration must be the same canonical bytes, not a renamed or reordered
+   lane list.
+6. The authorized operator supplies
+   `release_enable_pool(store, ticket, config, verify_retirement_and_readiness=verifier)`
+   from `scorer_drain`. The verifier is called as
+   `verifier(ticket, fingerprint, config_copy)` outside Hub locks. It must
+   validate the independent evidence against **all three** arguments,
+   including scope, current authority, expiry, revocation, actual retired
+   identities, protected provider ledger and successor eligibility. Require
+   authorization to stay valid through commit. Only literal `True` passes;
+   a test verifier or a check of field shapes is not authorization.
+7. The Hub excludes placement and in-flight worker requests, recomputes the
+   proof under its write lock, and atomically commits `enable_pool:v1`, the
+   original node's scorer generation and removal of this cut's holds. No
+   enrollment, submission, receipt, charge, pointer or approval is rewritten.
+   Independently confirm both settings before any separately authorized
+   placement. A placement plan is not a launch approval.
+
+## Exact configuration
+
+Use `enable_pool_config.canonical(config)` (sorted keys, compact JSON,
+UTF-8, no trailing newline), with exactly these members:
+
+| Member | Meaning |
+| --- | --- |
+| `generation` | Exact ticket, 32 lowercase hex digits |
+| `slots` | Integer 5 or 1; never a boolean |
+| `boots` | Ordered, distinct, fresh 32-lowercase-hex identities, one per lane |
+| `digest` | New approved pool-aware image, `sha256:` plus 64 lowercase hex digits |
+| `source` | Exact reviewed 40-lowercase-hex source revision |
+| `seed_generation` | Pinned provider ledger generation, canonical positive decimal string |
+| `seed_sha256` | Ledger seed SHA-256, 64 lowercase hex digits |
+
+The ticket and lane identifiers are not credentials. Keep independent proof
+files and approvals outside Hub settings. A retry must not use a new job ID or
+reset a principal's daily or lifetime allowance.
+
+## If anything changes
+
+An exception, stale proof, in-flight request, changed binding, mutated queue
+entry, missing poll or disputed receipt blocks release. Recheck the exact
+state; keep the hold and original evidence. Fresh queued validations may arrive
+during verification. A new upload in progress, changed parked candidate,
+late heartbeat or changed launch record requires a fresh check. After an
+ambiguous operator response read both settings and the cut before deciding
+anything; never assume the commit failed. No stock generation-only release
+can replace an installed pool. Only five-to-one fallback is supported once
+the pool is installed. It requires a fresh drain, independent approval,
+ticket and boot identity. A generic emergency hold cannot override this rule.
+A further fleet or restart needs a separately reviewed protocol with fresh
+identities and authority. Never delete the overlay, reactivate the legacy
+image or clone a local worker database.
+
+See `tests/test_enable_pool_release.py` for isolated, synthetic Hub transactions.
+They are not cloud, attestation, cost or live-worker tests.

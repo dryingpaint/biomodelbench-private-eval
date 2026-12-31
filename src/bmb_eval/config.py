@@ -119,6 +119,8 @@ class Config:
     batch_max_predict_s: int = 6 * 3600
     tasks: dict[str, TaskBinding] = field(default_factory=dict)
     raw: dict = field(default_factory=dict)
+    # Runtime evidence only: never loaded from the config or restored node database.
+    validation_gpu_checked: tuple | None = field(default=None, init=False, repr=False, compare=False)
 
     @classmethod
     def load(cls, path: Path | str = "config.yaml") -> "Config":

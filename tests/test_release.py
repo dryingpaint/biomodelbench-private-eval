@@ -103,12 +103,16 @@ def test_hub_publishes_the_release_with_the_hash_of_each_download(hub):
     rel = json.loads(_get(f"{url}/release"))
     assert {"version": rel["version"], "commit": rel["commit"]} == release.info(REPO)
     assert rel["sandbox_stamp"] == sandbox_stamp(REPO)
-    for name in ("install.sh", "bmb-eval.tar.gz"):
+    for name in ("install.sh", "confidential.sh", "bmb-eval.tar.gz"):
         body = _get(f"{url}/{name}")
         assert rel["files"][name] == {"sha256": hashlib.sha256(body).hexdigest(), "bytes": len(body)}
     assert rel["files"]["sandbox-image.tar"] is None            # none published on this hub
     sums = _get(f"{url}/SHA256SUMS").decode()
     assert f"{rel['files']['install.sh']['sha256']}  install.sh\n" in sums
+    installer = _get(f"{url}/confidential.sh")
+    assert rel["files"]["bmb-eval.tar.gz"]["sha256"].encode() in installer
+    assert b"__BMB_CLIENT_SHA256__" not in installer
+    assert f"{rel['files']['confidential.sh']['sha256']}  confidential.sh\n" in sums
     assert f"{rel['files']['bmb-eval.tar.gz']['sha256']}  bmb-eval.tar.gz\n" in sums
     assert "sandbox-image.tar" not in sums
     # hub-deploy.sh publishes the image with its checksum and the stamp it was built with.

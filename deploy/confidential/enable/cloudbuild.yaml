@@ -1,0 +1,13 @@
+# Only an immutable, explicitly reviewed source revision may be used.
+# Publish a uniquely tagged candidate; do NOT publish a new Hub default.
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: [build, -f, deploy/confidential/Dockerfile, -t, "bmb-enable-base:local", .]
+  - name: gcr.io/cloud-builders/docker
+    args: [build, -f, deploy/confidential/enable/Dockerfile, -t,
+           "us-central1-docker.pkg.dev/$PROJECT_ID/bmb/sealed-node:enable-five-${_TAG}", .]
+images: ["us-central1-docker.pkg.dev/$PROJECT_ID/bmb/sealed-node:enable-five-${_TAG}"]
+options:
+  diskSizeGb: 100
+  requestedVerifyOption: VERIFIED
+timeout: 1800s

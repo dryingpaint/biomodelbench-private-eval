@@ -44,7 +44,7 @@ def _put(db, key, value):
 def placement(store, node, *, reconciling=False):
     """Serialize the CLI, scheduler and one-shot start, not unrelated nodes or HTTP requests."""
     with scorer_drain.placement_lock(store, node):
-        require(not scorer_drain.is_held(store, node))
+        require(not scorer_drain.placement_blocked(store, node))
         with _placement(store, node, reconciling=reconciling):
             yield
 

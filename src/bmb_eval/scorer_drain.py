@@ -17,13 +17,24 @@ from . import enable_shared as e
 TASK = "scoring_cut:task:"
 NODE = "scoring_cut:node:"
 CUT = "scoring_cut:id:"
+GENERATION = "scoring_cut:generation:"
+HEADER = "X-BMB-Scorer-Generation"
+
+# A generation identifies a release, not a specific dispatch. Once Enable has
+# switched, neither an empty inventory nor a stale heartbeat proves the first
+# worker stopped. Preserve the assignment for its original result, or explicit
+# reconciliation. SQL literals below come only from fixed module constants.
+_SWITCHED = f"EXISTS (SELECT 1 FROM settings WHERE key='{GENERATION}{e.NODE}')"
 # Both ordinary and filtered/sibling claims use this predicate in their
 # assignment transaction. Recovery must not reissue held work either.
-CAN_CLAIM = """NOT EXISTS (SELECT 1 FROM settings g
-    WHERE g.key IN ('scoring_cut:task:' || s.task, 'scoring_cut:node:' || t.node_id))"""
-CAN_RECOVER = """NOT EXISTS (SELECT 1 FROM settings g
+CAN_CLAIM = f"""NOT EXISTS (SELECT 1 FROM settings g
+    WHERE g.key IN ('scoring_cut:task:' || s.task, 'scoring_cut:node:' || t.node_id))
+    AND (s.task <> '{e.TASK}' OR NOT {_SWITCHED} OR
+         (t.node_id = '{e.NODE}' AND s.node_id IS NULL AND s.assigned IS NULL))"""
+CAN_RECOVER = f"""NOT EXISTS (SELECT 1 FROM settings g
     WHERE g.key IN ('scoring_cut:task:' || submissions.task,
-                    'scoring_cut:node:' || submissions.node_id))"""
+                    'scoring_cut:node:' || submissions.node_id))
+    AND NOT (submissions.task = '{e.TASK}' AND {_SWITCHED})"""
 
 
 def _require(condition):
@@ -31,10 +42,6 @@ def _require(condition):
         raise ValueError(
             "Scorer handoff blocked; reconcile original claims, approvals and bindings."
         )
-
-
-GENERATION = "scoring_cut:generation:"
-HEADER = "X-BMB-Scorer-Generation"
 
 
 @contextlib.contextmanager
@@ -69,7 +76,7 @@ def generation_options(store, node):
     return {"scorer_generation": value} if value is not None else {}
 
 
-def current_worker(store):
+def current_worker(store, *, claim=False):
     """Fence late traffic. Generation is not a credential or attestation.
 
     Never auto-learn it on an existing worker. Agent APIs are not affected.
@@ -86,6 +93,13 @@ def current_worker(store):
                 supplied = handler.headers.get_all(HEADER, [])
                 if supplied != ([] if expected is None else [expected]):
                     return handler._err(409, "stale_generation", "Check the worker generation.")
+                if claim and node == e.NODE and expected is not None:
+                    # A late poll must not issue work between the operator's
+                    # last placement check and launch. Results stay available.
+                    with placement_lock(store, node, poll=True) as ready:
+                        if not ready:
+                            return handler._send(204)
+                        return fn(handler, *args, **kwargs)
                 return fn(handler, *args, **kwargs)
 
         return checked
@@ -94,17 +108,20 @@ def current_worker(store):
 
 
 @contextlib.contextmanager
-def placement_lock(store, node):
-    """Serialize a placement already past due() with installation of the fence."""
+def placement_lock(store, node, *, poll=False):
+    """Exclude placement and transitions from each other and switched Enable polls."""
     import fcntl
 
     name = "scoring-cut-" + hashlib.sha256(node.encode()).hexdigest() + ".lock"
     with (store.state / name).open("a") as fp:
         try:
-            fcntl.flock(fp, fcntl.LOCK_NB | fcntl.LOCK_EX)
+            fcntl.flock(fp, fcntl.LOCK_NB | (fcntl.LOCK_SH if poll else fcntl.LOCK_EX))
         except BlockingIOError:
+            if poll:
+                yield False
+                return
             raise ValueError("Scorer placement or transition already in progress.") from None
-        yield
+        yield True
 
 
 def is_held(store, node):
@@ -113,6 +130,26 @@ def is_held(store, node):
             "SELECT 1 FROM settings WHERE key=? OR key IN "
             "(SELECT ? || task FROM node_tasks WHERE node_id=?) LIMIT 1",
             (NODE + node, TASK, node),
+            one=True,
+        )
+    )
+
+
+def placement_blocked(store, node):
+    """A replacement VM can restore pending jobs even without a new /next.
+
+    Leave the existing worker free to report. An operator must reconcile
+    uncertain work before a new worker can safely take over its state.
+    """
+    if is_held(store, node):
+        return True
+    return node == e.NODE and bool(
+        store.q(
+            "SELECT 1 FROM submissions WHERE task=? AND "
+            "(status='assigned' OR (status='queued' AND "
+            "(assigned IS NOT NULL OR node_id IS NOT NULL))) "
+            "AND EXISTS (SELECT 1 FROM settings WHERE key=?) LIMIT 1",
+            (e.TASK, GENERATION + node),
             one=True,
         )
     )
@@ -150,16 +187,21 @@ def _claims(db, tasks, nodes):
         "node_id IN (SELECT value FROM json_each(?))) AND status <> 'done' ORDER BY id",
         (json.dumps(tasks), json.dumps(nodes)),
     ).fetchall()
-    active = []
+    active, parked = [], []
     for sid, status, stamp, owner, task, mid, agent, split, kind, gid, created, has_result in rows:
         _require(not has_result and task in tasks)
-        if status in ("queued", "uploading", "uploading_final"):
+        if task == e.TASK and status in ("registered", "cancelled"):
+            # Final candidates are registered, not evaluated on validation.
+            # Never turn cancelled work into a new submission during handoff.
+            _require(split == "validation" and stamp is None and owner is None)
+            parked.append(_digest([sid, status, task, mid, agent, split, kind, gid, created]))
+        elif status in ("queued", "uploading", "uploading_final"):
             # A previously assigned job isn't evidence it was never run.
             _require(stamp is None and owner is None)
         else:
             _require(status == "assigned" and stamp is not None and owner in nodes)
             active.append([sid, stamp, owner, task, mid, agent, split, kind, gid, created])
-    return active
+    return active, parked
 
 
 def _done(db, tasks, wanted):
@@ -209,7 +251,7 @@ def begin(store, *, tasks, nodes):
             locks.enter_context(placement_lock(store, node))
         with store.tx() as db:
             edges = _scope(db, tasks, nodes)
-            original = _claims(db, tasks, nodes)
+            original, parked = _claims(db, tasks, nodes)
             _require(all([r[3], r[2]] in edges for r in original))
             ticket = secrets.token_hex(16)
             for key in _keys(tasks, nodes):
@@ -222,6 +264,7 @@ def begin(store, *, tasks, nodes):
                 "edges": edges,
                 "prior": _done(db, tasks, set())[0],
                 "waiting": sorted(_queued(db, tasks)),
+                "parked": parked,
                 "original": [_digest(r) for r in original],
             }
             db.execute("INSERT INTO settings VALUES (?,?)", (CUT + ticket, json.dumps(record)))
@@ -315,21 +358,38 @@ def drained(db, ticket):
             db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
             == (json.dumps(ticket),)
         )
-    _require(not _claims(db, tasks, nodes))
+    active, parked = _claims(db, tasks, nodes)
+    _require(not active)
+    # Clients may register new candidates during a drain. Every previously
+    # parked row must remain unchanged, including during the verifier call.
+    if e.TASK in tasks:
+        _require("parked" in record and set(record["parked"]).issubset(parked))
     prior, receipts = _done(db, tasks, set(record["original"]))
     _require(prior == record["prior"] and len(receipts) == len(record["original"]))
     _require(set(record["waiting"]).issubset(_queued(db, tasks)))
-    return _digest([ticket, record, receipts, _binding(db, tasks, nodes)])
+    return _digest([ticket, record, receipts, parked, _binding(db, tasks, nodes)])
 
 
 def record_result(db, sid, node, body):
     """While draining, only finish the original owner's claim or ACK the identical receipt."""
     row = db.execute(
-        "SELECT task,node_id,status,result FROM submissions WHERE id=?", (sid,)
+        "SELECT task,node_id,status,result,assigned FROM submissions WHERE id=?", (sid,)
     ).fetchone()
     if not row:
         return False
-    task, owner, status, result = row
+    task, owner, status, result, stamp = row
+    if task == e.TASK:
+        if status not in ("assigned", "queued", "done"):
+            return False
+        if (
+            node != e.NODE
+            and db.execute("SELECT 1 FROM settings WHERE key=?", (GENERATION + e.NODE,)).fetchone()
+        ):
+            return False
+        # An unswitched legacy worker can deliver a delayed result after
+        # reclaim, but only for work the Hub actually dispatched.
+        if status != "done" and stamp is None:
+            return False
     protected = db.execute(
         "SELECT 1 FROM settings WHERE key IN (?,?,?)", (NODE + node, TASK + task, GENERATION + node)
     ).fetchone()

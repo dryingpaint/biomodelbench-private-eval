@@ -1835,8 +1835,11 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                         (self._seen_at, self._seen_at, node, self._seen_at))
             return node
 
-        @scorer_drain.current_worker(store)
+        @scorer_drain.current_worker(store, claim=True)
         def _node_get(self, p: str, qs: dict) -> None:
+            # A HEAD probe cannot receive a handout or prove worker liveness.
+            if self._head and p == "/v1/node/next":
+                return self._send(204)
             node = self._node()
             if node is None:
                 return

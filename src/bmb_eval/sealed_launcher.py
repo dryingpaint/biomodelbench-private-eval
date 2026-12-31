@@ -532,7 +532,7 @@ def due(store, now: float | None = None, digest: str | None = None, *,
     sql = "SELECT id, last_seen, confidential, status FROM nodes WHERE confidential IS NOT NULL"
     rows = store.q(sql) if only is None else store.q(sql + " AND id=?", (only,))
     for nid, seen, ptr, st in rows:
-        if scorer_drain.is_held(store, nid):
+        if scorer_drain.placement_blocked(store, nid):
             continue
         queued = store.q("SELECT COUNT(*) FROM submissions s JOIN node_tasks t ON t.task = s.task "
                          "WHERE t.node_id=? AND s.status='queued' AND s.result IS NULL", (nid,), one=True)[0]

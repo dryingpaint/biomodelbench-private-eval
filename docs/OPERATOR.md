@@ -405,10 +405,41 @@ and approves:
 ./bmb-eval modal-sync --verify                 # volumes match the approved manifest
 ```
 
-After a code update: `./bmb-eval modal-deploy && ./bmb-eval approve`, which also puts a
+After a code update **on the default profile**: `./bmb-eval modal-deploy && ./bmb-eval approve`, which also puts a
 worker on the new code in place of the running one, without a gap (below). After a data change: `./bmb-eval approve`,
 which uploads what changed, then waits until the running node has taken it up and
 prints what it accepts.
+
+**Optional VEP prediction image (off by default).** Direct Triton kernels need
+a C compiler even with PyTorch's own native JIT disabled. Set
+`modal.vep_compiler_tasks` only in the operator's local configuration to the
+reviewed list of exact VEP task IDs for this node (up to three; no wildcards).
+The operator must verify membership; a matching name alone does not establish
+provider consent. Do not add other families or change the client dry run.
+The second image derives from the same pinned base. It is used only to predict
+for these tasks, separately, on both validation and test. Staging, validation
+of prediction files, scoring, and all other tasks keep the base image.
+
+- **Before enabling:** confirm eligibility and compiler support on every
+  validation and final route, including independent provider nodes. Verify
+  the workspace, restricted environment and app. Build in an authorized
+  isolated setup. Record both image IDs and stamp from `modal-deploy`.
+  With generated inputs, qualify the exact pair on the real GPU launcher:
+  direct Triton under the ordinary unprivileged, offline stage must match
+  the reference output. Check a non-VEP control, both splits, the ordinary
+  isolation tests and unchanged scoring. A build or a pinned ID is not proof.
+- **Cutover:** only after operator approval. Hold intake across all equivalent
+  nodes, drain existing work and verify receipts before changing code. No
+  active workers, concurrent edits, new enrollments, task changes or data
+  uploads during the switch. Keep the old code, config, lock and image record
+  together. Compare both IDs, role list, stamp and unchanged task fingerprints
+  against the qualified release. With this option enabled `approve` will not
+  sync new data or reload a running service. Confirm the approved pair and
+  normal volume checks on every node before releasing intake.
+- **If a check fails:** keep intake held. Once idle restore the previous
+  matching release as a unit and recheck it. Never replace the queue, quota
+  database or receipts; do not use `bmb-eval stop` or retry a failed model
+  submission as part of this operation.
 
 **What stops what.** A change in one task's own files (contract, scorer, data, or its
 volumes on Modal) stops only that task; a change of the node's code or sandbox stops

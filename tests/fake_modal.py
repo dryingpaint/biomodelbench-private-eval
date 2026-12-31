@@ -135,9 +135,15 @@ class FakeImage:
     def __init__(self, path, context_dir, ignore):
         self.path, self.context_dir, self.ignore = Path(path), context_dir, ignore
         self.object_id = None
+        self.commands = ()
+
+    def run_commands(self, *commands):
+        derived = FakeImage(self.path, self.context_dir, self.ignore)
+        derived.commands = commands
+        return derived
 
     def build(self, app):
-        self.object_id = "im-fake0001"
+        self.object_id = "im-fake0002" if self.commands else "im-fake0001"
         return self
 
 

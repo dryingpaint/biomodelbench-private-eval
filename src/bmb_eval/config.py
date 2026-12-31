@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -68,6 +69,8 @@ class ModalSettings:
     # and 344064 MiB on a CPU-only sandbox. GPU sandboxes took up to 2,000,000 MiB (H100:8).
     max_cpus: float = 64
     cpu_max_memory_mib: int = 344064
+    # Operator-supplied exact bindings, never a prefix, a family or a bundle flag.
+    vep_compiler_tasks: list[str] = field(default_factory=list)
 
     @classmethod
     def parse(cls, raw: dict | None, node_name: str) -> "ModalSettings":
@@ -76,6 +79,11 @@ class ModalSettings:
         if bad := set(raw) - known:
             raise SystemExit(f"modal: unknown setting(s) {sorted(bad)}")
         s = cls(**raw)
+        ids = s.vep_compiler_tasks
+        if (not isinstance(ids, list) or len(ids) > 3
+                or any(not isinstance(t, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", t) for t in ids)
+                or len(set(ids)) != len(ids)):
+            raise SystemExit("modal.vep_compiler_tasks must list at most three distinct exact task IDs")
         if not s.volume_prefix:
             s.volume_prefix = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in node_name)[:24]
         return s
@@ -191,6 +199,12 @@ class Config:
     def sealed(self) -> bool:
         """The confidential-computing node (Confidential Space, one H100)."""
         return self.backend == "bwrap"
+
+    @property
+    def compiler_tasks(self) -> frozenset[str]:
+        if self.backend == "modal":
+            return frozenset(self.modal.vep_compiler_tasks)
+        return frozenset()
 
     def save_raw(self) -> None:
         save_yaml(self.path, self.raw)

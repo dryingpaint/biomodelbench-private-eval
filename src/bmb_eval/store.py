@@ -82,13 +82,16 @@ class Store:
                 f"SELECT COUNT(*) FROM submissions WHERE task=? AND split='test' AND kind {op} 'baseline'",
                 (task,)).fetchone()[0]
 
-    def next_queued(self, owner: str | None = None) -> tuple[str, str, str] | None:
+    def next_queued(self, owner: str | None = None, *, tasks: list[str] | None = None) -> tuple[str, str, str] | None:
         """Claim the oldest queued job, in one statement: two workers never get one job."""
+        if tasks == []:
+            return None
+        eligible = "" if tasks is None else " AND task IN (" + ",".join("?" for _ in tasks) + ")"
         with self.lock, self.db:
             return next(iter(self.db.execute(
                 "UPDATE submissions SET status='running', owner=? WHERE id = (SELECT id FROM submissions "
-                "WHERE status='queued' ORDER BY created LIMIT 1) RETURNING id, task, submitter",
-                (owner,)).fetchall()), None)
+                f"WHERE status='queued'{eligible} ORDER BY created LIMIT 1) RETURNING id, task, submitter",
+                (owner, *(tasks or []))).fetchall()), None)
 
     def start(self, sid: str, owner: str | None = None) -> None:
         """`owner`: the worker process that runs it (handoff.Instance)."""

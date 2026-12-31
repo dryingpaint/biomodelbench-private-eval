@@ -329,6 +329,63 @@ def test_interrupted_upload_keeps_previous_manifest(tmp_path, cloud, cohort):
     restore(tmp_path)
 
 
+@pytest.mark.parametrize("change", ["files", "bytes", "duplicate"])
+def test_invalid_replacement_stops_before_first_upload(tmp_path, cloud, cohort, monkeypatch, change):
+    before = dict(cloud.objects)
+    previous = len(cloud.keys), len(cloud.uploads)
+    files = ["ref/small", "ref/empty", "score.py"]
+    monkeypatch.setattr(ss, "MAX_FILES", len(cohort))
+    monkeypatch.setattr(ss, "MAX_TOTAL_BYTES", sum(map(len, cohort.values())))
+    # The reader counts even the test inputs deferred until a final.
+    if change == "files":
+        (tmp_path / "data/inputs_test/new").touch()
+    elif change == "bytes":
+        (tmp_path / "data/inputs_test/samples.parquet").write_bytes(b"held out!")
+    else:
+        files[0] = "score.py"
+    with pytest.raises(ValueError, match="inventory"):
+        upload(cloud, tmp_path / "task", tmp_path / "data", files)
+    assert previous == (len(cloud.keys), len(cloud.uploads))
+    assert cloud.objects == before
+    restore(tmp_path)
+
+
+@pytest.mark.parametrize("change", ["added", "missing", "resized", "over_limit"])
+def test_inventory_drift_cannot_publish_manifest(tmp_path, cloud, cohort, monkeypatch, change):
+    prior = cloud.objects[MANIFEST]
+    original = cloud.gcloud
+    n = len(cloud.uploads)
+    def drift(*args, **kw):
+        original(*args, **kw)
+        if args[:2] == ("kms", "encrypt"):
+            folder = tmp_path / "data/inputs_test"
+            if change == "added":
+                (folder / "another").touch()
+            elif change == "missing":
+                (folder / "samples.parquet").unlink()
+            else:
+                (folder / "samples.parquet").write_bytes(b"held out!")
+    if change == "over_limit":
+        monkeypatch.setattr(ss, "MAX_TOTAL_BYTES", sum(map(len, cohort.values())))
+    cloud.gcloud = drift
+    with pytest.raises(ValueError, match="inventory"):
+        upload(cloud, tmp_path / "task", tmp_path / "data", ["ref/small", "ref/empty", "score.py"])
+    assert all(name != MANIFEST for name, _ in cloud.uploads[n:])
+    assert cloud.objects[MANIFEST] == prior
+    _, restored, _ = restore(tmp_path)[TASK]
+    assert (restored / "inputs_test/samples.parquet").read_bytes() == b"held out"
+
+
+def test_exact_inventory_limits_accept_replacement(tmp_path, cloud, cohort, monkeypatch):
+    prior = cloud.objects[MANIFEST]
+    monkeypatch.setattr(ss, "MAX_FILES", len(cohort))
+    monkeypatch.setattr(ss, "MAX_TOTAL_BYTES", sum(map(len, cohort.values())))
+    upload(cloud, tmp_path / "task", tmp_path / "data", iter(["ref/small", "ref/empty", "score.py"]))
+    assert cloud.objects[MANIFEST] != prior
+    task, _, _ = restore(tmp_path)[TASK]
+    assert (task / "score.py").read_bytes() == b"# approved"
+
+
 def test_parallel_and_seeded_hashes(tmp_path, monkeypatch):
     folder = tmp_path / "tree"
     (folder / "sub").mkdir(parents=True)
@@ -648,7 +705,8 @@ def test_hub_publish_and_atlas_verify_format_three(tmp_path, monkeypatch):
     assert calls == [True]
 
 
-def test_provider_connect_uses_bounded_v3_scratch(tmp_path, cloud, monkeypatch):
+@pytest.mark.parametrize("over_limit", [False, True])
+def test_provider_connect_uses_bounded_v3_scratch(tmp_path, cloud, monkeypatch, over_limit):
     from bmb_eval import node
 
     task = _split_task(tmp_path, name=TASK)
@@ -656,17 +714,19 @@ def test_provider_connect_uses_bounded_v3_scratch(tmp_path, cloud, monkeypatch):
     pd.DataFrame({"variant_id": [f"r{i}" for i in range(50)], "sequence": "AAA",
                   "fitness": range(50)}).to_csv(source, index=False)
     files = {p.name: p.read_text() for p in (task / "score.py", task / "contract.yaml")}
-    notifications = []
+    notifications, reports = [], []
     def request(method, path, body=None):
         if method == "GET":
             assert path == "/v1/confidential?task=demo"
             return {"bundle_format": 3, "pilot_task": TASK, "workload_sa": "fake", "digest": "approved"}
+        assert not over_limit, "no activation or notify for a rejected inventory"
         if path.startswith("/v1/enroll/"):
             assert body["isolated"]
             return {"node_id": "n", "secret": "fake"}
         assert path == "/v1/node/confidential" and cloud.uploads[-1][0] == MANIFEST
         notifications.append(body)
-    api = SimpleNamespace(enrollment=lambda _: {"task": TASK, "files": files}, _req=request)
+    api = SimpleNamespace(enrollment=lambda _: {"task": TASK, "files": files}, _req=request,
+                          report_setup=lambda *args: reports.append(args[1:]))
     monkeypatch.setattr(node, "HubAPI", lambda *args: api)
     monkeypatch.setattr(c, "check_gcloud", lambda _: None)
     monkeypatch.setattr(c, "_enable_provider_apis", lambda _: None)
@@ -676,8 +736,18 @@ def test_provider_connect_uses_bounded_v3_scratch(tmp_path, cloud, monkeypatch):
     size_of = c.progress.size_of
     monkeypatch.setattr(c.progress, "size_of", lambda p: 57 << 30 if p.name == "answers.parquet" else size_of(p))
     monkeypatch.setattr(c.shutil, "disk_usage", lambda _: SimpleNamespace(free=2 << 30))
-    cli.main(["connect-confidential", "https://example.invalid/c/ABCD-EFGH-IJKL", "--project", "project",
-              "--dir", str(tmp_path / "provider"), "--data", str(source), "--require-streaming", "--yes"])
+    cmd = ["connect-confidential", "https://example.invalid/c/ABCD-EFGH-IJKL", "--project", "project",
+           "--dir", str(tmp_path / "provider"), "--data", str(source), "--require-streaming", "--yes"]
+    if over_limit:
+        monkeypatch.setattr(ss, "MAX_FILES", 1)
+        monkeypatch.setattr(c, "setup_provider_cloud", lambda *a, **kw: pytest.fail("cloud setup"))
+        monkeypatch.setattr(c, "_enable_provider_apis", lambda _: pytest.fail("API enable"))
+        with pytest.raises(SystemExit, match="inventory"):
+            cli.main(cmd)
+        assert not notifications and not cloud.keys and not cloud.uploads
+        assert reports == [("data_check", "data_problem", "")]
+        return
+    cli.main(cmd)
     assert notifications == [{**ENV, "digest": "approved"}]
     assert cloud.manifest()[0]["has_test_split"]
 

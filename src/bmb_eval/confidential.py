@@ -574,6 +574,13 @@ def _connect_with_scratch(args, steps, scratch) -> None:
             if footprint > 88 << 30:
                 raise DataError(["Cohort exceeds the streamed worker's plaintext capacity. "
                                  "Contact the operator; nothing was uploaded."])
+            if conf.get("bundle_format") == 3:
+                from .sealed_shards import upload_inventory
+                try:
+                    inventory = upload_inventory(task_dir, data_dir, pkg["files"])
+                except (OSError, ValueError):
+                    raise SystemExit("Unable to confirm the sealed file inventory within worker limits. "
+                                     "Contact the operator; nothing was uploaded.") from None
             scratch_bytes = min(footprint, 1 << 30) if conf.get("bundle_format") == 3 else footprint
             if shutil.disk_usage(tempfile.gettempdir()).free < scratch_bytes + (128 << 20):
                 raise DataError(["Insufficient local scratch space for the encrypted upload. "
@@ -679,7 +686,8 @@ def _connect_with_scratch(args, steps, scratch) -> None:
         t0 = progress.step("Encrypting the cohort in chunks, then uploading to your bucket")
         if conf.get("bundle_format") == 3:
             from .sealed_shards import upload_shards
-            upload_shards(project, ptr["KEY"], ptr["BUCKET"], task_dir, data_dir, node, pkg["files"], _gcloud)
+            upload_shards(project, ptr["KEY"], ptr["BUCKET"], task_dir, data_dir, node, pkg["files"],
+                          _gcloud, inventory=inventory)
         else:
             upload_stream(project, ptr["KEY"], ptr["BUCKET"], task_dir, data_dir, node, pkg["files"])
     else:

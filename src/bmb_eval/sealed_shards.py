@@ -126,17 +126,55 @@ def _source_file(base, rel):
     return os.fdopen(fd, "rb")
 
 
-def _raw_shards(split, sources, files):
+def _source_path(split, rel):
+    path = ("task/" if split == "meta" else "data/") + rel
+    _check_path(split, path)
+    return path
+
+
+def _inventory(entries):
+    """One set of limits for the provider and reader, including deferred test files."""
+    sizes = {}
+    total = 0
+    for path, size in entries:
+        if not isinstance(path, str) or path in sizes or type(size) is not int or size < 0:
+            raise ValueError("invalid sealed file inventory")
+        if len(sizes) >= MAX_FILES:
+            raise ValueError("sealed inventory exceeds file limit")
+        total += size
+        if total > MAX_TOTAL_BYTES:
+            raise ValueError("sealed inventory exceeds byte limit")
+        sizes[path] = size
+    return sizes
+
+
+def _manifest_inventory(files):
+    return _inventory((e["path"], e["size"]) for entries in files.values() for e in entries)
+
+
+def upload_inventory(task_dir, data_dir, task_files):
+    """Inspect size metadata only, using the same protected opens as the actual upload."""
+    def entries():
+        for split, base, rel in _sources(task_dir, data_dir, task_files):
+            path = _source_path(split, rel)
+            with _source_file(base, rel) as src:
+                size = os.fstat(src.fileno()).st_size
+            yield path, size
+    return _inventory(entries())
+
+
+def _raw_shards(split, sources, files, inventory):
     raw = bytearray()
     for _, base, rel in sources:
-        path = ("task/" if split == "meta" else "data/") + rel
-        _check_path(split, path)
+        path = _source_path(split, rel)
         encoded = path.encode()
         header = PATH_LEN.pack(len(encoded)) + encoded
         overhead = len(header) + SLICE.size
         digest = hashlib.sha256()
         with _source_file(base, rel) as src:
             size = os.fstat(src.fileno()).st_size
+            if inventory.get(path) != size:
+                raise ValueError("sealed inventory changed before upload")
             min_record = overhead + min(size, 1)
             if min_record > SHARD_RAW_LIMIT:
                 raise ValueError("record header exceeds shard limit")
@@ -164,11 +202,14 @@ def _raw_shards(split, sources, files):
 
 
 def upload_shards(project, key, bucket, task_dir, data_dir, node, task_files, gcloud_fn,
-                  prefix="bmb", workers=6) -> None:
+                  prefix="bmb", workers=6, *, inventory=None) -> None:
     task = node["task"]
     _safe_path(task)
     if "/" in task:
         raise ValueError("invalid sealed task")
+    if inventory is None:
+        task_files = tuple(task_files)
+        inventory = upload_inventory(task_dir, data_dir, task_files)
     dek = os.urandom(32)
     upload_id = uuid.uuid4().hex
     splits = {s: [] for s in SPLIT_PREFIXES}
@@ -204,13 +245,17 @@ def upload_shards(project, key, bucket, task_dir, data_dir, node, task_files, gc
         with ThreadPoolExecutor(max_workers=workers) as pool:
             sources = _sources(task_dir, data_dir, task_files)
             for split, group in groupby(sources, key=lambda item: item[0]):
-                for index, raw in enumerate(_raw_shards(split, group, files[split])):
+                for index, raw in enumerate(_raw_shards(split, group, files[split], inventory)):
                     pending.add(pool.submit(upload, split, index, raw))
                     # Even a caller with more upload threads cannot spool a whole cohort.
                     if len(pending) >= min(workers, 8):
                         collect()
             while pending:
                 collect()
+        # Only the manifest replaces the prior release. Never publish an incomplete
+        # inventory or one the reader would refuse, even if sources changed mid-upload.
+        if _manifest_inventory(files) != inventory:
+            raise ValueError("sealed inventory changed during upload")
         for entries in splits.values():
             entries.sort(key=lambda e: e["index"])
         manifest = {"version": 3, "task": task, "upload_id": upload_id, "node": node,
@@ -289,18 +334,7 @@ def extract_splits(bucket, manifest, dek, splits, task_dest, data_dest, workers=
     """Extract into the caller's fresh staging directories. Return verified staging paths."""
     from .confidential import _is_tmpfs
 
-    # A deferred test split belongs to the same cohort and counts at boot.
-    total_bytes = 0
-    if sum(len(files) for files in manifest["files"].values()) > MAX_FILES:
-        raise ValueError("sealed inventory exceeds file limit")
-    for files in manifest["files"].values():
-        for entry in files:
-            size = entry["size"]
-            if type(size) is not int or size < 0:
-                raise ValueError("invalid sealed file inventory")
-            total_bytes += size
-    if total_bytes > MAX_TOTAL_BYTES:
-        raise ValueError("sealed inventory exceeds byte limit")
+    _manifest_inventory(manifest["files"])
 
     outputs = {}
     ranges = {}

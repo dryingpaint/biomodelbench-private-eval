@@ -12,6 +12,7 @@ import pytest
 from bmb_eval import cli, confidential, enable_shared, node, redteam, runner, sandbox
 from bmb_eval.config import Config
 from bmb_eval.contract import Contract, Field, Limits
+from bmb_eval.store import Store
 
 TASK = enable_shared.TASK
 GPU = next(a for a in redteam.ATTACKS if a.name == "gpu_visible")
@@ -314,3 +315,83 @@ def test_inventory_changed_while_waiting_for_a_claim(rig, monkeypatch, after):
         assert not api.hello.call_args.args[1] and api.hello.call_args.args[2] == []
         api.next.assert_called_once()
     worker.store.db.close()
+
+
+@pytest.fixture
+def refusal(rig, monkeypatch):
+    cfg, _, _ = rig
+    api = Mock()
+    monkeypatch.setattr(node, "HubAPI", lambda *a: api)
+    monkeypatch.setattr(confidential, "STATUS", {"unsealed": {"state_restored": True, "tasks": [TASK]}})
+    return cfg, api, cfg.state_dir / "node.db"
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_refusal_reports_only_verified_held_ids(refusal, empty):
+    cfg, api, path = refusal
+    store = Store(cfg.state_dir)
+    if not empty:
+        for sid in ("queued", "running", "done", "posted"):
+            store.add(sid, TASK, "fake", 0)
+        store.start("running")
+        store.finish("done", {"status": "ok"})
+        store.finish("posted", {"status": "ok"})
+        store.mark_posted("posted")
+        queue = cfg.state_dir / "queue"
+        queue.mkdir()
+        (queue / "local.json").write_bytes(b"{}")
+    store.db.close()
+    before = path.read_bytes()
+    confidential._report(cfg)
+    held = [] if empty else ["done", "local", "queued", "running"]
+    api.hello.assert_called_once_with({}, False, held, confidential.STATUS)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("fault", ["absent", "corrupt", "not_restored", "unknown", "foreign", "bad_id",
+                                   "bad_status", "bad_posted", "queue_not_dir", "symlink",
+                                   "wrong_boot", "not_a_table", "queue_link"])
+def test_ambiguous_refusal_never_reports_nothing_held(refusal, fault):
+    # A hello without an inventory requeues *all* assigned jobs immediately.
+    # Silence avoids that write; it cannot prevent the launcher's independent
+    # reclaim after >180s offline or prove that a restored snapshot is current.
+    cfg, api, path = refusal
+    if fault == "corrupt":
+        path.write_bytes(b"invalid")
+    elif fault == "symlink":
+        path.symlink_to(path.with_suffix(".invalid"))
+    elif fault != "absent":
+        store = Store(cfg.state_dir)
+        store.add("bad id" if fault == "bad_id" else "queued",
+                  "foreign" if fault == "foreign" else TASK, "fake", 0)
+        if fault == "bad_status":
+            store.db.execute("UPDATE submissions SET status='unknown'")
+            store.db.commit()
+        if fault == "bad_posted":
+            store.mark_posted("queued")
+        if fault == "not_a_table":
+            store.db.execute("ALTER TABLE submissions RENAME TO archived")
+            store.db.execute("CREATE VIEW submissions AS SELECT * FROM archived WHERE 0")
+            store.db.commit()
+        store.db.close()
+        if fault == "not_restored":
+            confidential.STATUS["unsealed"]["state_restored"] = False
+        if fault == "unknown":
+            confidential.STATUS.clear()
+        if fault == "wrong_boot":
+            confidential.STATUS["unsealed"]["tasks"] = ["another"]
+        if fault == "queue_not_dir":
+            (cfg.state_dir / "queue").write_bytes(b"invalid")
+        if fault == "queue_link":
+            (cfg.state_dir / "queue").symlink_to(cfg.state_dir)
+    confidential._report(cfg)
+    api.hello.assert_not_called()
+    if fault in ("absent", "symlink"):
+        assert not path.exists()
+
+
+def test_other_tasks_report_refusal_unchanged(refusal):
+    cfg, api, _ = refusal
+    cfg.tasks["other"] = cfg.tasks.pop(TASK)
+    confidential._report(cfg)
+    api.hello.assert_called_once_with({}, False, [], confidential.STATUS)

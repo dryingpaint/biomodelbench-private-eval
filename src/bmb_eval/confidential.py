@@ -757,11 +757,65 @@ def say(**kv) -> None:
     print("BMB " + json.dumps(kv), flush=True)
 
 
+def _refusal_held(cfg) -> list[str] | None:
+    """Return Enable's restored inventory without creating or migrating a store.
+
+    Hello doubles as reconciliation: even an omitted inventory means 'nothing
+    held'. Never turn an unreadable snapshot into an immediate mass requeue.
+    This is not a lease: the launcher can still reclaim after node silence.
+    """
+    import sqlite3
+    from . import enable_shared
+
+    if not cfg.sealed or enable_shared.TASK not in cfg.tasks:
+        return []
+    boot = STATUS.get("unsealed")
+    if (not isinstance(boot, dict) or boot.get("state_restored") is not True
+            or boot.get("tasks") != sorted(cfg.tasks)):
+        return None
+    held = set()
+    try:
+        path = cfg.state_dir / "node.db"
+        if not stat.S_ISDIR(cfg.state_dir.lstat().st_mode) or not stat.S_ISREG(path.lstat().st_mode):
+            return None
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            db.execute("BEGIN")
+            if (db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",)
+                    or db.execute("SELECT type FROM sqlite_master WHERE name='submissions'").fetchone()
+                    != ("table",)):
+                return None
+            for sid, task, status, posted in db.execute("SELECT id, task, status, posted FROM submissions"):
+                if (task not in cfg.tasks or not isinstance(sid, str) or not re.fullmatch(r"[\w-]{1,128}", sid)
+                        or status not in ("queued", "running", "done") or posted not in (0, 1)
+                        or (posted and status != "done")):
+                    return None
+                if not posted:
+                    held.add(sid)
+        # As in Worker.step, include queue files written just before store.add.
+        queue = cfg.state_dir / "queue"
+        try:
+            mode = queue.lstat().st_mode
+        except FileNotFoundError:
+            return sorted(held)
+        if not stat.S_ISDIR(mode):
+            return None
+        for job in queue.iterdir():
+            if not stat.S_ISREG(job.lstat().st_mode) or not re.fullmatch(r"[\w-]{1,128}\.json", job.name):
+                return None
+            held.add(job.stem)
+    except (OSError, sqlite3.Error, ValueError):
+        return None
+    return sorted(held)
+
+
 def _report(cfg) -> None:
     """Send STATUS to the hub now (e.g. before refusing work and exiting)."""
     from .node import HubAPI, HubError
+    held = _refusal_held(cfg)
+    if held is None:
+        return
     try:
-        HubAPI(cfg.hub["url"], cfg.hub["secret"]).hello({}, False, [], STATUS)
+        HubAPI(cfg.hub["url"], cfg.hub["secret"]).hello({}, False, held, STATUS)
     except (HubError, KeyError):
         pass
 

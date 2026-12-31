@@ -370,22 +370,107 @@ def drained(db, ticket):
     return _digest([ticket, record, receipts, parked, _binding(db, tasks, nodes)])
 
 
+def _enable_validation(body, sid, mid):
+    """Validate the v7 wire receipt, not the private prediction or score.
+
+    Errors can precede model download and carry only a run id and public
+    error. Successes have the full binding and only the two validation metrics.
+    """
+    from .errors import ERRORS, PREDICTION_REASONS
+
+    if not isinstance(body, dict) or body.get("run_id") != sid:
+        return False
+    binding = dict(task=e.TASK, split="validation", contract_version=7, bundle_sha256=mid)
+    if any(
+        k in body and (type(body[k]) is not type(v) or body[k] != v) for k, v in binding.items()
+    ):
+        return False
+    common = {"run_id", "node", "status", "counted", *binding}
+    if body.get("node", "sealed") != "sealed":
+        return False
+    if body.get("status") == "error":
+        err = body.get("error")
+        if not isinstance(err, dict):
+            return False
+        if "detail" in err:
+            detail = err["detail"]
+            # Same public names and reasons as the v7 validation gate.
+            columns = (
+                "*",
+                "cell_key",
+                "field_key",
+                "he_rgb",
+                "x_px",
+                "y_px",
+                "panel_id",
+                "expression",
+            )
+            if not (
+                err.get("code") == "predictions_invalid"
+                and isinstance(detail, dict)
+                and detail.keys() == {"column", "reason"}
+                and detail["column"] in columns
+                and isinstance(detail["reason"], str)
+                and detail["reason"] in PREDICTION_REASONS
+            ):
+                return False
+        return (
+            type(body.get("counted", True)) is bool
+            and body.keys() <= common | {"error"}
+            and isinstance(err.get("code"), str)
+            and err["code"] in ERRORS
+            and err.get("message") == ERRORS[err["code"]][0]
+            and (body.get("counted", True) or err["code"] == "infra_error")
+            and err.keys() <= {"code", "message", "detail"}
+        )
+    metrics = body.get("metrics")
+    if not (
+        body.get("status") == "ok"
+        and body.get("node") == "sealed"
+        and binding.keys() <= body.keys() <= common | {"headline", "metrics", "improved"}
+        and body.get("headline") == "cell_rank_r"
+        and body.get("counted", True) is True
+        and body.get("improved", True) is True
+        and isinstance(metrics, dict)
+        and metrics.keys() == {"cell_rank_r", "cell_mae"}
+    ):
+        return False
+    rank, mae = metrics["cell_rank_r"], metrics["cell_mae"]
+    return (
+        (
+            rank is None
+            or (type(rank) in (int, float) and -1 <= rank <= 1 and rank == round(rank, 3))
+        )
+        and type(mae) in (int, float)
+        and 0 <= mae <= 255
+        and mae == round(mae, 3)
+    )
+
+
 def record_result(db, sid, node, body):
     """While draining, only finish the original owner's claim or ACK the identical receipt."""
     row = db.execute(
-        "SELECT task,node_id,status,result,assigned FROM submissions WHERE id=?", (sid,)
+        "SELECT task,node_id,status,result,assigned,manifest_id,split FROM submissions WHERE id=?",
+        (sid,),
     ).fetchone()
     if not row:
         return False
-    task, owner, status, result, stamp = row
+    task, owner, status, result, stamp, mid, split = row
     if task == e.TASK:
         if status not in ("assigned", "queued", "done"):
             return False
-        if (
-            node != e.NODE
-            and db.execute("SELECT 1 FROM settings WHERE key=?", (GENERATION + e.NODE,)).fetchone()
-        ):
-            return False
+        switched = db.execute(
+            "SELECT 1 FROM settings WHERE key=?", (GENERATION + e.NODE,)
+        ).fetchone()
+        if switched:
+            if node != e.NODE:
+                return False
+            if (
+                status == "assigned"
+                and split == "validation"
+                and not _enable_validation(body, sid, mid)
+            ):
+                return False
         # An unswitched legacy worker can deliver a delayed result after
         # reclaim, but only for work the Hub actually dispatched.
         if status != "done" and stamp is None:

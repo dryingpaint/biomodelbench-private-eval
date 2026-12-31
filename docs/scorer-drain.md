@@ -8,6 +8,8 @@ a tested recovery path, and a controlled change window are required first.
 A generation label orders traffic; it does not establish trust or identify a
 particular evaluation. All participating Hub processes must share the same
 transaction and file-lock domain. Mixing old Hub code with this protocol is unsafe.
+Reconcile existing transitions on their original code before upgrading: this
+version refuses an unfinished Enable ticket without a parked-record inventory.
 
 ## What the Hub protects
 
@@ -28,6 +30,11 @@ transaction and file-lock domain. Mixing old Hub code with this protocol is unsa
   placement must wait for unresolved work, including a handout whose response
   may have been lost. During placement new requests for work wait, while intake,
   polling by clients and result delivery remain open.
+- First results for switched Enable validation jobs must match the submitted
+  identity and v7 release format, including the nullable rank and the two
+  validation-only fields. Worker errors can arrive before bundle loading.
+  Compact typed errors and uncounted refusals are preserved, not scores.
+  This check does not reinterpret prior receipts or provide worker attestation.
 
 ## If a handout is uncertain
 

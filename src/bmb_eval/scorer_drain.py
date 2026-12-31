@@ -1,0 +1,379 @@
+"""Private operator library: stop *new scorer claims*, not agent submissions.
+
+No HTTP switch, timer, deployment, receipt synthesis or automatic release. The
+operator supplies an exact closed routing component and an independent verifier
+of retirement, committed results and approved replacement readiness. The Hub
+cannot decide any of those by inspecting an empty queue or a stale heartbeat.
+"""
+
+import contextlib
+import functools
+import hashlib
+import json
+import secrets
+
+from . import enable_shared as e
+
+TASK = "scoring_cut:task:"
+NODE = "scoring_cut:node:"
+CUT = "scoring_cut:id:"
+# Both ordinary and filtered/sibling claims use this predicate in their
+# assignment transaction. Recovery must not reissue held work either.
+CAN_CLAIM = """NOT EXISTS (SELECT 1 FROM settings g
+    WHERE g.key IN ('scoring_cut:task:' || s.task, 'scoring_cut:node:' || t.node_id))"""
+CAN_RECOVER = """NOT EXISTS (SELECT 1 FROM settings g
+    WHERE g.key IN ('scoring_cut:task:' || submissions.task,
+                    'scoring_cut:node:' || submissions.node_id))"""
+
+
+def _require(condition):
+    if not condition:
+        raise ValueError(
+            "Scorer handoff blocked; reconcile original claims, approvals and bindings."
+        )
+
+
+GENERATION = "scoring_cut:generation:"
+HEADER = "X-BMB-Scorer-Generation"
+
+
+@contextlib.contextmanager
+def _request_lock(store, node, *, exclusive):
+    """An old request in flight blocks the switch, not the scoring response."""
+    import fcntl
+
+    suffix = hashlib.sha256(node.encode()).hexdigest()
+    with (store.state / ("scoring-handler-" + suffix + ".lock")).open("a") as fp:
+        try:
+            fcntl.flock(fp, (fcntl.LOCK_EX | fcntl.LOCK_NB) if exclusive else fcntl.LOCK_SH)
+        except BlockingIOError:
+            raise ValueError("Scorer requests still in flight.") from None
+        yield
+
+
+def generation(store, node):
+    row = store.q("SELECT value FROM settings WHERE key=?", (GENERATION + node,), one=True)
+    if not row:
+        return None
+    value = json.loads(row[0])
+    _require(
+        isinstance(value, str)
+        and len(value) == 32
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+    return value
+
+
+def generation_options(store, node):
+    value = generation(store, node)
+    return {"scorer_generation": value} if value is not None else {}
+
+
+def current_worker(store):
+    """Fence late traffic. Generation is not a credential or attestation.
+
+    Never auto-learn it on an existing worker. Agent APIs are not affected.
+    """
+
+    def decorate(fn):
+        @functools.wraps(fn)
+        def checked(handler, *args, **kwargs):
+            node = store.node(handler._bearer())
+            if not node:
+                return handler._err(401, "unauthorized", "Missing or invalid node secret.")
+            with _request_lock(store, node, exclusive=False):
+                expected = generation(store, node)
+                supplied = handler.headers.get_all(HEADER, [])
+                if supplied != ([] if expected is None else [expected]):
+                    return handler._err(409, "stale_generation", "Check the worker generation.")
+                return fn(handler, *args, **kwargs)
+
+        return checked
+
+    return decorate
+
+
+@contextlib.contextmanager
+def placement_lock(store, node):
+    """Serialize a placement already past due() with installation of the fence."""
+    import fcntl
+
+    name = "scoring-cut-" + hashlib.sha256(node.encode()).hexdigest() + ".lock"
+    with (store.state / name).open("a") as fp:
+        try:
+            fcntl.flock(fp, fcntl.LOCK_NB | fcntl.LOCK_EX)
+        except BlockingIOError:
+            raise ValueError("Scorer placement or transition already in progress.") from None
+        yield
+
+
+def is_held(store, node):
+    return bool(
+        store.q(
+            "SELECT 1 FROM settings WHERE key=? OR key IN "
+            "(SELECT ? || task FROM node_tasks WHERE node_id=?) LIMIT 1",
+            (NODE + node, TASK, node),
+            one=True,
+        )
+    )
+
+
+def _scope(db, tasks, nodes):
+    edges = db.execute(
+        "SELECT task,node_id FROM node_tasks WHERE "
+        "task IN (SELECT value FROM json_each(?)) OR "
+        "node_id IN (SELECT value FROM json_each(?)) ORDER BY task,node_id",
+        (json.dumps(tasks), json.dumps(nodes)),
+    ).fetchall()
+    _require(sorted({a for a, _ in edges}) == tasks and sorted({b for _, b in edges}) == nodes)
+    _require(
+        db.execute(
+            "SELECT COUNT(*) FROM nodes WHERE id IN (SELECT value FROM json_each(?))",
+            (json.dumps(nodes),),
+        ).fetchone()[0]
+        == len(nodes)
+    )
+    if e.NODE in nodes or e.TASK in tasks:
+        from . import enable_once
+
+        _require(edges == [(e.TASK, e.NODE)])
+        _require(
+            not db.execute("SELECT 1 FROM settings WHERE key=?", (enable_once.LEASE,)).fetchone()
+        )
+    return [list(row) for row in edges]
+
+
+def _claims(db, tasks, nodes):
+    rows = db.execute(
+        "SELECT id,status,assigned,node_id,task,manifest_id,agent,split,kind,group_id,created,result IS NOT NULL "
+        "FROM submissions WHERE (task IN (SELECT value FROM json_each(?)) OR "
+        "node_id IN (SELECT value FROM json_each(?))) AND status <> 'done' ORDER BY id",
+        (json.dumps(tasks), json.dumps(nodes)),
+    ).fetchall()
+    active = []
+    for sid, status, stamp, owner, task, mid, agent, split, kind, gid, created, has_result in rows:
+        _require(not has_result and task in tasks)
+        if status in ("queued", "uploading", "uploading_final"):
+            # A previously assigned job isn't evidence it was never run.
+            _require(stamp is None and owner is None)
+        else:
+            _require(status == "assigned" and stamp is not None and owner in nodes)
+            active.append([sid, stamp, owner, task, mid, agent, split, kind, gid, created])
+    return active
+
+
+def _done(db, tasks, wanted):
+    past, receipts = hashlib.sha256(), {}
+    for row in db.execute(
+        "SELECT id,assigned,node_id,task,manifest_id,agent,split,kind,group_id,created,result "
+        "FROM submissions WHERE task IN (SELECT value FROM json_each(?)) "
+        "AND status='done' ORDER BY id",
+        (json.dumps(tasks),),
+    ):
+        key = _digest(row[:-1])
+        if key in wanted:
+            _require(row[-1] is not None)
+            receipts[key] = _digest(row[-1])
+        else:
+            past.update(_digest(row).encode())
+    return past.hexdigest(), sorted(receipts.items())
+
+
+def _queued(db, tasks):
+    return {
+        _digest(row)
+        for row in db.execute(
+            "SELECT id,task,manifest_id,agent,split,kind,group_id,created FROM submissions "
+            "WHERE task IN (SELECT value FROM json_each(?)) AND status='queued'",
+            (json.dumps(tasks),),
+        )
+    }
+
+
+def _keys(tasks, nodes):
+    return [TASK + t for t in tasks] + [NODE + n for n in nodes]
+
+
+def begin(store, *, tasks, nodes):
+    """Atomic boundary with /next. Already authorized handouts must drain."""
+    for seq in (tasks, nodes):
+        _require(
+            isinstance(seq, (tuple, list))
+            and seq
+            and all(isinstance(s, str) and s for s in seq)
+            and len(set(seq)) == len(seq)
+        )
+    tasks, nodes = sorted(tasks), sorted(nodes)
+    with contextlib.ExitStack() as locks:
+        for node in nodes:
+            locks.enter_context(placement_lock(store, node))
+        with store.tx() as db:
+            edges = _scope(db, tasks, nodes)
+            original = _claims(db, tasks, nodes)
+            _require(all([r[3], r[2]] in edges for r in original))
+            ticket = secrets.token_hex(16)
+            for key in _keys(tasks, nodes):
+                _require(not db.execute("SELECT 1 FROM settings WHERE key=?", (key,)).fetchone())
+                db.execute("INSERT INTO settings VALUES (?,?)", (key, json.dumps(ticket)))
+            # Do not persist agent or submission details in general settings.
+            record = {
+                "tasks": tasks,
+                "nodes": nodes,
+                "edges": edges,
+                "prior": _done(db, tasks, set())[0],
+                "waiting": sorted(_queued(db, tasks)),
+                "original": [_digest(r) for r in original],
+            }
+            db.execute("INSERT INTO settings VALUES (?,?)", (CUT + ticket, json.dumps(record)))
+    return ticket
+
+
+def _digest(row):
+    return hashlib.sha256(json.dumps(row, separators=(",", ":")).encode()).hexdigest()
+
+
+def _binding(db, tasks, nodes):
+    """Bind the verifier to current approvals; never put raw configuration in the ticket."""
+    snapshot = []
+    for node in nodes:
+        ident = db.execute(
+            "SELECT secret_sha256,name,created,confidential,accepting,blocked,status "
+            "FROM nodes WHERE id=?",
+            (node,),
+        ).fetchone()
+        _require(ident)
+        status = json.loads(ident[6] or "{}")
+        _require(isinstance(status, dict) and not status.get("refused"))
+        snapshot.append(_digest(ident))
+        contracts = db.execute(
+            "SELECT task,contract FROM node_tasks WHERE node_id=? ORDER BY task", (node,)
+        ).fetchall()
+        snapshot.append(_digest(contracts))
+        for task, contract in contracts:
+            files = db.execute(
+                "SELECT version,files,extra,activated,code,created FROM enrollments "
+                "WHERE task=? AND used_by=? ORDER BY version,code",
+                (task, node),
+            ).fetchall()
+            snapshot.append(_digest(files))
+        for name in ("sealed_launch:" + node, "sealed_isolation:" + node, GENERATION + node):
+            row = db.execute("SELECT value FROM settings WHERE key=?", (name,)).fetchone()
+            snapshot.append(_digest([name, row]))
+            if row and name.startswith("sealed_launch:"):
+                launch = json.loads(row[0])
+                _require(
+                    launch.get("state") != "launching" and not launch.get("cleanup_retry_after")
+                )
+    for key, value in db.execute(
+        "SELECT key,value FROM settings WHERE key GLOB 'confidential*' "
+        "OR key GLOB 'sealed_pilot*' OR key='sealed_network' ORDER BY key"
+    ):
+        snapshot.append(_digest([key, value]))
+    if e.NODE in nodes:
+
+        def setting(key):
+            row = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+        _require(tasks == [e.TASK] and nodes == [e.NODE])
+        from . import enable_once
+
+        for key, expected in (
+            (e.SETTING, e.ACTIVE),
+            (e.HISTORY, e.INTAKE),
+            ("sealed_isolation:" + e.NODE, e.ISOLATION),
+            ("sealed_network", enable_once.NETWORK),
+        ):
+            _require(
+                json.dumps(setting(key), sort_keys=True) == json.dumps(expected, sort_keys=True)
+            )
+        _require(json.loads(ident[3] or "null") == e.POINTERS)
+        _require(
+            db.execute("SELECT COUNT(*) FROM enrollments WHERE used_by=?", (e.NODE,)).fetchone()
+            == (1,)
+        )
+        blocked = json.loads(ident[5] or "{}")
+        _require(ident[4] == 1 and not blocked.get("tasks") and not blocked.get("why"))
+        _require(len(files) == 1 and files[0][0] == 7 and files[0][2] == 0)
+        _require(e.reviewed_enrollment([files[0][:2]]))
+        contract = json.dumps(
+            json.loads(contracts[0][1] or "null"), sort_keys=True, separators=(",", ":")
+        )
+        _require(hashlib.sha256(contract.encode()).hexdigest() == enable_once.CONTRACT)
+    return snapshot
+
+
+def drained(db, ticket):
+    """Within the writer transaction, reconcile each previously owned result."""
+    row = db.execute("SELECT value FROM settings WHERE key=?", (CUT + ticket,)).fetchone()
+    _require(row)
+    record = json.loads(row[0])
+    tasks, nodes = record["tasks"], record["nodes"]
+    _require(record["edges"] == _scope(db, tasks, nodes))
+    for key in _keys(tasks, nodes):
+        _require(
+            db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            == (json.dumps(ticket),)
+        )
+    _require(not _claims(db, tasks, nodes))
+    prior, receipts = _done(db, tasks, set(record["original"]))
+    _require(prior == record["prior"] and len(receipts) == len(record["original"]))
+    _require(set(record["waiting"]).issubset(_queued(db, tasks)))
+    return _digest([ticket, record, receipts, _binding(db, tasks, nodes)])
+
+
+def record_result(db, sid, node, body):
+    """While draining, only finish the original owner's claim or ACK the identical receipt."""
+    row = db.execute(
+        "SELECT task,node_id,status,result FROM submissions WHERE id=?", (sid,)
+    ).fetchone()
+    if not row:
+        return False
+    task, owner, status, result = row
+    protected = db.execute(
+        "SELECT 1 FROM settings WHERE key IN (?,?,?)", (NODE + node, TASK + task, GENERATION + node)
+    ).fetchone()
+    if protected:
+        if owner != node:
+            return False
+        if status == "done":
+            return result is not None and json.dumps(
+                json.loads(result), sort_keys=True
+            ) == json.dumps(body, sort_keys=True)
+        if status != "assigned" or result is not None:
+            return False
+    db.execute(
+        "UPDATE submissions SET status='done', node_id=?, result=? "
+        "WHERE id=? AND status<>'done' AND result IS NULL",
+        (node, json.dumps(body), sid),
+    )
+    return True
+
+
+def release(store, ticket, *, verify_retirement_and_readiness):
+    """Require a trusted local verifier; this module supplies none.
+
+    Bind its decision to this cut and the drained result fingerprint. Verification
+    must not contact a cloud service while holding a Hub database lock.
+    """
+    with store.tx() as db:
+        fingerprint = drained(db, ticket)
+        nodes = json.loads(
+            db.execute("SELECT value FROM settings WHERE key=?", (CUT + ticket,)).fetchone()[0]
+        )["nodes"]
+    _require(verify_retirement_and_readiness(ticket, fingerprint) is True)
+    with contextlib.ExitStack() as locks:
+        for node in nodes:
+            locks.enter_context(_request_lock(store, node, exclusive=True))
+        db = locks.enter_context(store.tx())
+        _require(drained(db, ticket) == fingerprint)
+        for node in nodes:
+            db.execute(
+                "INSERT OR REPLACE INTO settings VALUES (?,?)",
+                (GENERATION + node, json.dumps(ticket)),
+            )
+        record = json.loads(
+            db.execute("SELECT value FROM settings WHERE key=?", (CUT + ticket,)).fetchone()[0]
+        )
+        for key in _keys(record["tasks"], record["nodes"]) + [CUT + ticket]:
+            _require(db.execute("DELETE FROM settings WHERE key=?", (key,)).rowcount == 1)

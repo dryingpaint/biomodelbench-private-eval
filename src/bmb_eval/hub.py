@@ -47,7 +47,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import enable_once, enable_shared, finish_reuse, release
+from . import enable_once, enable_shared, finish_reuse, release, scorer_drain
 from .blobs import BlobCache, check_manifest, manifest_id
 from .contract import Contract
 from .errors import ERRORS, EvalError
@@ -89,7 +89,7 @@ STALL_S = 3600          # a code used this long ago whose setup never finished i
 # An ordinary assignment retains its timestamp on requeue. It is also
 # checked after link signing. Don't reuse that claim on a tied or rewound
 # clock; let other jobs proceed without inventing a new quota timestamp.
-CLAIMABLE = """s.result IS NULL AND (s.assigned IS NULL OR s.assigned < ?)
+CLAIMABLE = scorer_drain.CAN_CLAIM + """ AND s.result IS NULL AND (s.assigned IS NULL OR s.assigned < ?)
     AND (s.status='queued' OR (s.status='assigned' AND s.node_id <> t.node_id
     AND s.node_id IN (SELECT d.node_id FROM node_tasks d JOIN nodes n ON n.id = d.node_id
                       WHERE d.task = s.task AND n.last_seen < ?)
@@ -1835,6 +1835,7 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                         (self._seen_at, self._seen_at, node, self._seen_at))
             return node
 
+        @scorer_drain.current_worker(store)
         def _node_get(self, p: str, qs: dict) -> None:
             node = self._node()
             if node is None:
@@ -1877,7 +1878,9 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                     where += " AND s.task=? AND ?"
                     args.extend((enable_shared.TASK, bool(row and json.loads(row[0]) == enable_shared.ACTIVE)))
                 lease = enable_once._setting(db, enable_once.LEASE) if node == enable_shared.NODE else None
-                if lease != observed:
+                if db.execute("SELECT 1 FROM settings WHERE key=?", (scorer_drain.NODE+node,)).fetchone():
+                    rows = []
+                elif lease != observed:
                     rows = []
                 elif lease is not None:
                     rows = enable_once.claim(db, lease, only, now)
@@ -1922,6 +1925,7 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                              "group_id": gid, "siblings": siblings, "used_elsewhere": elsewhere,
                              "downloads": downloads})
 
+        @scorer_drain.current_worker(store)
         def _node_post(self, p: str) -> None:
             node = self._node()
             if node is None:
@@ -1954,7 +1958,8 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                             "WHERE node_id=? AND status='assigned' AND result IS NULL "
                             "AND (assigned IS NULL OR assigned < ?) "
                             "AND id NOT IN (SELECT value FROM json_each(?)) "
-                            "AND EXISTS (SELECT 1 FROM nodes WHERE id=? AND last_seen=?)",
+                            "AND EXISTS (SELECT 1 FROM nodes WHERE id=? AND last_seen=?) AND "
+                            + scorer_drain.CAN_RECOVER,
                             (node, self._seen_at, json.dumps(held), node, self._seen_at))
                 return self._send(200, {"ok": True, "versions": store.task_versions(node)})
             if p == "/v1/node/confidential":
@@ -1994,8 +1999,10 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                     return self._send(200, {"ok": True})
                 # The first result stands: a job re-queued to another of the task's nodes
                 # while this one's result was in flight may report twice.
-                store.q("UPDATE submissions SET status='done', node_id=?, result=? "
-                        "WHERE id=? AND status<>'done' AND result IS NULL", (node, json.dumps(body), sid))
+                with store.tx() as db:
+                    accepted = scorer_drain.record_result(db, sid, node, body)
+                if not accepted:
+                    return self._err(409, "receipt_conflict", "Preserve the original result for reconciliation.")
                 return self._send(200, {"ok": True})
             self._err(404, "not_found", "No such endpoint.")
 
@@ -2396,20 +2403,21 @@ def main(argv=None) -> None:
         print("Validation launch recorded. Do not resubmit; check for the result.")
     elif args.cmd == "confidential-launch":
         from .sealed_launcher import launch, approved_image
-        row = store.q("SELECT confidential FROM nodes WHERE id=?", (args.node_id,), one=True)
-        if not row or not row[0]:
-            raise SystemExit(f"node {args.node_id} has no sealed data")
-        pointers = json.loads(row[0])
-        selected = approved_image(store, pointers, args.node_id)
-        prev = store.setting(f"sealed_launch:{args.node_id}") or {}
-        options = {}
-        if selected.get("shared_enable_v6"):
-            if prev.get("state") == "launching" or prev.get("cleanup_retry_after", 0) > time.time():
-                raise SystemExit("Enable launch or cleanup pending; let the Hub retry.")
-            options = {"start_at": prev.get("place", 0) + int(bool(prev.get("error"))),
-                       "enable_target": prev.get("enable_target")}
         with enable_once.placement(store, args.node_id):
-            res = launch(args.node_id, pointers, selected, network=store.setting("sealed_network"), **options)
+            row = store.q("SELECT confidential FROM nodes WHERE id=?", (args.node_id,), one=True)
+            if not row or not row[0]:
+                raise SystemExit(f"node {args.node_id} has no sealed data")
+            pointers = json.loads(row[0])
+            selected = approved_image(store, pointers, args.node_id)
+            prev = store.setting(f"sealed_launch:{args.node_id}") or {}
+            options = {}
+            if selected.get("shared_enable_v6"):
+                if prev.get("state") == "launching" or prev.get("cleanup_retry_after", 0) > time.time():
+                    raise SystemExit("Enable launch or cleanup pending; let the Hub retry.")
+                options = {"start_at": prev.get("place", 0) + int(bool(prev.get("error"))),
+                           "enable_target": prev.get("enable_target")}
+            res = launch(args.node_id, pointers, selected, network=store.setting("sealed_network"),
+                         **options, **scorer_drain.generation_options(store,args.node_id))
             store.set_setting(f"sealed_launch:{args.node_id}", {"at": time.time(), **res, "digest": selected["digest"],
                               **({"shared_enable_v6":True} if selected.get("shared_enable_v6") else {}),
                               **({"pilot_project":selected.get("pilot_project")} if selected.get("pilot_task") else {})})

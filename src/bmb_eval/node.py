@@ -92,6 +92,25 @@ class HubAPI:
         self.url = url.rstrip("/")
         self.secret = secret
         self.timeout = timeout
+        self.scorer_generation = os.environ.get("BMB_SCORER_GENERATION")
+        if self.scorer_generation is not None and (
+                len(self.scorer_generation) != 32
+                or any(c not in "0123456789abcdef" for c in self.scorer_generation)):
+            raise ValueError("Invalid worker generation.")
+
+    @classmethod
+    def for_worker(cls, cfg):
+        """Read an operator-pinned generation once per worker, never on a poll."""
+        api = cls(cfg.hub["url"], cfg.hub["secret"])
+        if "scorer_generation" not in cfg.hub:
+            return api
+        marker = cfg.hub["scorer_generation"]
+        if (not isinstance(marker, str) or len(marker) != 32
+                or any(c not in "0123456789abcdef" for c in marker)
+                or api.scorer_generation not in (None, marker)):
+            raise ValueError("Missing or conflicting scorer generation.")
+        api.scorer_generation = marker
+        return api
 
     def _req(self, method: str, path: str, body: dict | None = None, raw: bool = False,
              cap: int | None = None):
@@ -99,6 +118,8 @@ class HubAPI:
         headers = {"Content-Type": "application/json"}
         if self.secret:
             headers["Authorization"] = f"Bearer {self.secret}"
+            if self.scorer_generation and path.startswith("/v1/node/"):
+                headers["X-BMB-Scorer-Generation"] = self.scorer_generation
         req = urllib.request.Request(self.url + path, data=data, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
@@ -224,7 +245,8 @@ class Worker:
         if not cfg.hub and api is None:
             raise SystemExit("This node is not connected yet. Run the connect command we sent you.")
         self.cfg = cfg
-        self.api = api or HubAPI(cfg.hub["url"], cfg.hub["secret"])
+        self.api = api or (HubAPI.for_worker(cfg) if "scorer_generation" in cfg.hub
+                           else HubAPI(cfg.hub["url"], cfg.hub["secret"]))
         self.store = Store(cfg.state_dir)
         self.runner = Runner(cfg, store=self.store)
         self.queue_dir = cfg.state_dir / "queue"      # one <id>.json per job held locally

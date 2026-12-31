@@ -26,7 +26,7 @@ import time
 import urllib.error
 import urllib.request
 
-from . import enable_once, enable_shared
+from . import enable_once, enable_shared, scorer_drain
 
 PLACES = [  # where a3-highgpu-1g Confidential VMs exist: Flex-start first, then Spot
     ("us-central1-a", "FLEX_START"), ("us-east5-a", "FLEX_START"), ("europe-west4-c", "FLEX_START"),
@@ -278,7 +278,7 @@ def _enable_delete(url, zone, target) -> bool:
 
 def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
            start_at: int = 0, network: str | None = None, *, enable_target: dict | None = None,
-           queued: bool = False) -> dict:
+           queued: bool = False, scorer_generation: str | None = None) -> dict:
     """(Re)create a sealed node's VM wherever there's capacity, trying PLACES from
     `start_at`. Returns {zone, model, place} or {error}, or {state: "waiting"} if
     a VM (or a Flex-start request still waiting for capacity) already exists.
@@ -334,6 +334,8 @@ def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
         if not _enable_delete(url, zone, enable_target):
             return {"error": "Enable deletion unconfirmed; no replacement requested.",
                     "place": (start_at - 1) % len(PLACES), **carry}
+    # Keep version metadata separate from image and pointer approval comparisons.
+    generation_env = {"BMB_SCORER_GENERATION": scorer_generation} if scorer_generation else {}
     order = PLACES[start_at % len(PLACES):] + PLACES[:start_at % len(PLACES)]
     last = start_at % len(PLACES)
     for zone, model in order:
@@ -341,7 +343,8 @@ def launch(node_id: str, pointers: dict, conf: dict, project: str | None = None,
         endpoint = f"{API}/projects/{project}/zones/{zone}/instances"
         try:
             initial = _call("POST", endpoint,
-                            instance_body(name, zone, model, project, conf, {**pointers, "BMB_NODE_ID": node_id},
+                            instance_body(name, zone, model, project, conf,
+                                          {**pointers, "BMB_NODE_ID": node_id, **generation_env},
                                           network, enable_queue=shared and queued))
             op = _enable_wait(initial, zone) if shared else _wait(initial)
         except (OSError, ValueError, AttributeError, KeyError, TypeError):
@@ -448,6 +451,7 @@ def remove_stopped(store, now: float | None = None, project: str | None = None) 
                     store.set_setting(f"sealed_launch:{nid}", {**rec, "cleanup_retry_after": finished + RETRY_S})
                     continue
                 n += 1
+            rec.pop("cleanup_retry_after", None)
             store.set_setting(f"sealed_launch:{nid}", {**rec, "removed": now})
             continue
         inst = _call("GET", url)
@@ -473,7 +477,8 @@ def reclaim(store, now: float | None = None) -> int:
     return len(store.q("UPDATE submissions SET status='queued', node_id=NULL "
                        "WHERE status='assigned' AND result IS NULL AND node_id IN "
                        "(SELECT id FROM nodes WHERE confidential IS NOT NULL AND "
-                       "(last_seen IS NULL OR last_seen < ?)) RETURNING id", (now - OFFLINE_S,)))
+                       "(last_seen IS NULL OR last_seen < ?)) AND " + scorer_drain.CAN_RECOVER
+                       + " RETURNING id", (now - OFFLINE_S,)))
 
 
 def default_image(store, pointers) -> dict | None:
@@ -527,6 +532,8 @@ def due(store, now: float | None = None, digest: str | None = None, *,
     sql = "SELECT id, last_seen, confidential, status FROM nodes WHERE confidential IS NOT NULL"
     rows = store.q(sql) if only is None else store.q(sql + " AND id=?", (only,))
     for nid, seen, ptr, st in rows:
+        if scorer_drain.is_held(store, nid):
+            continue
         queued = store.q("SELECT COUNT(*) FROM submissions s JOIN node_tasks t ON t.task = s.task "
                          "WHERE t.node_id=? AND s.status='queued' AND s.result IS NULL", (nid,), one=True)[0]
         rec = store.setting(f"sealed_launch:{nid}") or {}
@@ -569,7 +576,8 @@ def _launch_due(store, nid, ptr):
         store.set_setting(f"sealed_launch:{nid}", {"at":time.time(),"error":str(e), **carry})
         return
     res = launch(nid, ptr, selected, start_at=start, network=store.setting("sealed_network"),
-                 enable_target=prev.get("enable_target"), queued=True)
+                 enable_target=prev.get("enable_target"), queued=True,
+                 **scorer_drain.generation_options(store,nid))
     store.set_setting(f"sealed_launch:{nid}", {"at": time.time(), **res,
                                                **({"shared_enable_v6":True} if selected.get("shared_enable_v6") else {}),
                                                **({"pilot_project":selected.get("pilot_project")}

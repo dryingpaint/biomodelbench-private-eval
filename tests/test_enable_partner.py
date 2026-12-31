@@ -537,6 +537,31 @@ def test_metadata_only_observer(stage, observer, record, capsys):
     assert count == len(calls) and body == path.read_bytes()
 
 
+@pytest.mark.parametrize("stage", ["condition", "verify"])
+@pytest.mark.parametrize("suffix", [
+    "Z", "+00:00", ".123000+00:00", ".001+00:00", ".123Z",
+    "-00:00", "+01:00", "+0000", "", ".1234567+00:00", ".+00:00", "Z+00:00",
+])
+def test_storage_cli_utc_creation_time(stage, suffix, observer, record):
+    tool, args, calls, changes = observer
+    uploaded(record[1])
+    args += ["--uploaded-generation", GEN, "--uploaded-sha256", sha(MANIFEST)]
+    if stage == "verify":
+        record[1]["providers"][0]["attributeCondition"] = kit.condition(PLAN["digest"])
+        args.append("--after-condition")
+    record[1]["versions"][0]["timeCreated"] = "2027-01-01T01:44:30" + suffix
+    target = Path("observed.json")
+    if suffix in ("Z", "+00:00", ".123000+00:00", ".001+00:00", ".123Z"):
+        assert tool.main(args) == 0
+        observed = json.loads(target.read_bytes())
+        assert observed["versions"][0]["timeCreated"] == (
+            "2027-01-01T01:44:30" + suffix.replace("+00:00", "Z"))
+        stage_option = "--verify" if stage == "verify" else "--plan-condition"
+        assert kit.main(["--confirm-reviewed", args[2], "--uploaded-generation", GEN, stage_option]) == 0
+    else:
+        assert tool.main(args) != 0 and not target.exists()
+
+
 def test_observer_no_default_requests(observer):
     tool, args, calls, _ = observer
     for argv in ([], args[1:], args[:1], args[:-2], args[:-1] + ["0" * 64],

@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -130,6 +131,12 @@ def observe(c, raw, args, stage):
         kit.require(obj.pop("md5Hash") == md5 and decimal(obj.pop("size")) == str(len(raw))
                     and "contentEncoding" not in obj, "unexpected carrier representation")
         obj["metageneration"] = decimal(obj["metageneration"])
+        # Some gcloud releases render GCS UTC instants as a numeric UTC
+        # offset even with --raw. Keep every digit and the original instant.
+        # Do not parse or convert any other offset or infer a missing zone.
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                        r"(?:\.[0-9]{1,6})?\+00:00", obj["timeCreated"]):
+            obj["timeCreated"] = obj["timeCreated"].removesuffix("+00:00") + "Z"
         obj["sha256"] = args.uploaded_sha256
         o["versions"].append(obj)
     o["shards"] = object_info(kit.SHARDS)

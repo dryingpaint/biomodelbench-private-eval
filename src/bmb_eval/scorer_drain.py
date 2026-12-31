@@ -419,6 +419,8 @@ def _enable_validation(body, sid, mid):
             and body.keys() <= common | {"error"}
             and isinstance(err.get("code"), str)
             and err["code"] in ERRORS
+            and err["code"]
+            not in ("no_test_split", "final_hardware_missing", "final_quota_exceeded")
             and err.get("message") == ERRORS[err["code"]][0]
             and (body.get("counted", True) or err["code"] == "infra_error")
             and err.keys() <= {"code", "message", "detail"}

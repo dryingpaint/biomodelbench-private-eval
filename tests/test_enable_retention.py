@@ -82,6 +82,10 @@ def test_bad_first_result_cannot_consume_a_switched_validation(hub, monkeypatch)
         {"status": "error", "run_id": sid, "error": {}},
         {"status": "error", "run_id": sid, "error": {"code": "unknown"}},
     ]
+    for code in ("no_test_split", "final_hardware_missing", "final_quota_exceeded"):
+        invalid.append(
+            dict(run_id=sid, task=e.TASK, status="error", error=EvalError(code).public())
+        )
     for body in invalid:
         with s.tx() as db:
             assert not cut.record_result(db, sid, e.NODE, body)

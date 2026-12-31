@@ -575,14 +575,16 @@ def _connect_with_scratch(args, steps, scratch) -> None:
                 raise DataError(["Cohort exceeds the streamed worker's plaintext capacity. "
                                  "Contact the operator; nothing was uploaded."])
             if conf.get("bundle_format") == 3:
-                from .sealed_shards import upload_inventory
+                from .sealed_shards import prepared_stamps, upload_inventory
                 try:
+                    tables = [(data_dir / "answers.parquet", n_rows, contract.answers),
+                              (inputs_dir / "samples.parquet", n_val if contract.split else n_rows, contract.inputs)]
+                    if contract.split:
+                        tables.append((test_dir / "samples.parquet", n_test, contract.inputs))
+                    required = prepared_stamps(data_dir, tables)
                     inventory = upload_inventory(task_dir, data_dir, pkg["files"])
-                    required = {"data/answers.parquet"}
-                    for prepared in ((inputs_dir, test_dir) if contract.split else (inputs_dir,)):
-                        required.add("data/" + (prepared / "samples.parquet").relative_to(data_dir).as_posix())
-                    if not required <= inventory.sizes.keys():
-                        raise ValueError("incomplete prepared data")
+                    if any(inventory.stamps.get(name) != stamp for name, stamp in required.items()):
+                        raise ValueError("incomplete or changed prepared data")
                 except (OSError, ValueError):
                     raise SystemExit("Unable to confirm the sealed file inventory within worker limits. "
                                      "Contact the operator; nothing was uploaded.") from None

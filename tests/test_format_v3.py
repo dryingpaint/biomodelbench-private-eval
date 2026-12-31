@@ -742,6 +742,23 @@ def test_hub_publish_and_atlas_verify_format_three(tmp_path, monkeypatch):
     assert calls == [True]
 
 
+@pytest.mark.parametrize("damage", ["empty", "malformed", "header", "footer", "wrong_rows", "wrong_columns"])
+def test_prepared_table_metadata_checked(tmp_path, damage):
+    table = tmp_path / "answers.parquet"
+    if damage in ("empty", "malformed"):
+        table.write_bytes(b"" if damage == "empty" else b"invalid PAR1")
+    else:
+        pq.write_table(pa.table({"a": [1]}), table)
+        if damage == "header":
+            table.write_bytes(b"oops" + table.read_bytes()[4:])
+        if damage == "footer":
+            table.write_bytes(table.read_bytes()[:-8] + b"\xff" * 4 + b"PAR1")
+    rows = 2 if damage == "wrong_rows" else 1
+    col = "b" if damage == "wrong_columns" else "a"
+    with pytest.raises((ValueError, OSError)):
+        ss.prepared_stamps(tmp_path, [(table, rows, [SimpleNamespace(name=col)])])
+
+
 @pytest.mark.parametrize("over_limit", [False, True, "answers.parquet",
                                         "inputs_validation/samples.parquet", "inputs_test/samples.parquet"])
 def test_provider_connect_uses_bounded_v3_scratch(tmp_path, cloud, monkeypatch, over_limit):

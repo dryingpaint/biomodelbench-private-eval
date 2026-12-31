@@ -164,6 +164,31 @@ def _stamp(st):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
+def prepared_stamps(data_dir, tables):
+    """Pin only the generated table headers/footers; never materialize rows here."""
+    import pyarrow.parquet as pq
+
+    stamps = {}
+    for table, count, fields in tables:
+        rel = table.relative_to(data_dir).as_posix()
+        with _source_file(data_dir, rel) as src:
+            before = _stamp(os.fstat(src.fileno()))
+            if before[2] < 12 or src.read(4) != b"PAR1":
+                raise ValueError("invalid prepared table header")
+            src.seek(-8, os.SEEK_END)
+            tail = src.read(8)
+            length = int.from_bytes(tail[:4], "little")
+            if tail[4:] != b"PAR1" or not 0 < length <= min(before[2] - 12, MAX_MANIFEST):
+                raise ValueError("invalid prepared table footer")
+            src.seek(0)
+            pf = pq.ParquetFile(src)
+            if (pf.metadata.num_rows != count or pf.schema_arrow.names != [f.name for f in fields]
+                    or _stamp(os.fstat(src.fileno())) != before):
+                raise ValueError("invalid prepared table")
+            stamps["data/" + rel] = before
+    return stamps
+
+
 def upload_inventory(task_dir, data_dir, task_files):
     """Pin the reviewed package and detect data changes without a second full data read."""
     stamps, package = {}, {}

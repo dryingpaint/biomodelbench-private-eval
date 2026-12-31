@@ -519,7 +519,7 @@ class Worker:
         if not quiet and time.time() - self._last_hello > HELLO_S:
             # Held = anything not yet delivered, including finished results the
             # hub hasn't received; otherwise the hub would re-queue them.
-            held = sorted({p.stem for p in self.queue_dir.glob("*.json")} | set(self.store.unposted()))
+            held = self._held_jobs()
             try:
                 # Not a blocked task's contract: it may be one nobody approved.
                 reply = self.api.hello({t: b.contract.public() for t, b in self.cfg.tasks.items()
@@ -716,6 +716,16 @@ class Worker:
         with self._evict_lock:
             self.cache.evict(self.cfg.cache_gb << 30, keep=self._held_files())
 
+    def _sealed_enable(self) -> bool:
+        return getattr(self.cfg, "sealed", False) and set(self.cfg.tasks) == {enable_shared.TASK}
+
+    def _held_jobs(self) -> list[str]:
+        if self._sealed_enable():
+            # The descriptor precedes the SQLite commit. A crash between the
+            # two must not report a job held that cannot actually be resumed.
+            return sorted(self.store.unposted())
+        return sorted({p.stem for p in self.queue_dir.glob("*.json")} | set(self.store.unposted()))
+
     def _held_files(self) -> set[str]:
         """The model files a job this node holds still needs: those of every queued job
         whose bundle Modal hasn't staged, and those still downloading."""
@@ -725,7 +735,10 @@ class Worker:
             staged = set(self._staged_sids)
         keep: set[str] = set()
         held: set[str] = set()
+        active = set(self.store.unfinished()) if self._sealed_enable() else None
         for p in self.queue_dir.glob("*.json"):
+            if active is not None and p.stem not in active:
+                continue
             held.add(p.stem)
             if p.stem in staged:
                 continue
@@ -795,11 +808,19 @@ class Worker:
         node's VM was replaced, e.g. Spot preemption: its queue lived in memory).
         Forgetting them, rather than failing them, lets the hub re-run them
         without using up a quota slot or a final evaluation."""
-        lost = [sid for sid in self.store.unfinished() if not (self.queue_dir / f"{sid}.json").exists()]
-        for sid in lost:
-            self.store.forget(sid)
+        lost = 0
+        for sid in self.store.unfinished():
+            path = self.queue_dir / f"{sid}.json"
+            if path.exists():
+                continue
+            if self._sealed_enable():
+                if not self.store.release_job(sid, path, lost_only=True):
+                    continue
+            else:
+                self.store.forget(sid)
+            lost += 1
             audit.record(self.cfg.state_dir, "job_lost", run_id=sid)
-        return len(lost)
+        return lost
 
     def _owner(self) -> str | None:
         return self._instance.id if self._instance else None
@@ -920,14 +941,16 @@ class Worker:
         used = job.get("used_elsewhere")
         today, total, finals = (n if isinstance(n, int) and n > 0 else 0 for n in (
             (used if isinstance(used, dict) else {}).get(k) for k in ("today", "total", "finals")))
+        final_limit = None
+        if t and split == "test" and t.contract.split and t.test_inputs_dir:
+            final_limit = (t.contract.split.baseline_final_evaluations if kind == "baseline"
+                           else t.contract.split.final_evaluations) - finals
         refusal, files = None, []
         if t is None or split not in ("validation", "test"):
             refusal = EvalError("task_unknown")
         elif split == "test" and not (t.contract.split and t.test_inputs_dir):
             refusal = EvalError("no_test_split")
-        elif split == "test" and self.store.count_final(task, kind) + finals >= (
-                t.contract.split.baseline_final_evaluations if kind == "baseline"
-                else t.contract.split.final_evaluations):
+        elif split == "test" and self.store.count_final(task, kind) >= final_limit:
             # Enforced here, not at the hub: even a compromised hub can't run the test set again.
             # A hub that mislabels jobs gets at most both caps together, which is what the
             # provider approved (leakage counts both). A node on code from before kinds
@@ -949,6 +972,7 @@ class Worker:
         if refusal:
             self._refuse(sid, task, submitter, split, kind, refusal, new=True)
             return None
+        reserve = self.cfg.sealed and task == enable_shared.TASK
         # A job whose model files don't fit isn't recorded: the next hello doesn't report it
         # held, so the hub hands it out again (uncounted) once this node, or another, has room.
         # No eviction can act on an old keep set between checking for cache hits and
@@ -966,21 +990,64 @@ class Worker:
                 self._last_hello = 0.0
                 return None
             self._deferred_need = 0
+            path = self.queue_dir / f"{sid}.json"
+            descriptor = {"files": files, "bundle_id": job.get("bundle_id"),
+                          "split": split, "kind": kind}
+            if reserve:
+                # The early quota and duplicate checks can be stale after making
+                # room. Recheck under the same writer lock that reserves the job.
+                reservation = self.store.reserve_job(
+                    sid, task, submitter, split, kind, self._owner(), lim.release_after_s,
+                    daily_limit=lim.submissions_per_day - today,
+                    total_limit=lim.submissions_total - total if lim.submissions_total else None,
+                    final_limit=final_limit)
+                try:
+                    if not self._publish_reserved(path, json.dumps(descriptor), reservation):
+                        return None
+                except EvalError as e:
+                    self._refuse(sid, task, submitter, split, kind, e, new=True)
+                    return None
             with self._fetch_lock:
                 self._pending_files.update(missing)
-            (self.queue_dir / f"{sid}.json").write_text(json.dumps(
-                {"files": files, "bundle_id": job.get("bundle_id"), "split": split, "kind": kind}))
+            if not reserve:
+                path.write_text(json.dumps(descriptor))
         # Taking a job is cheap: record it (so the next hello reports it held); its thread
         # (_start) downloads what this machine hasn't cached and then runs it. A
         # multi-GB download here used to stall the whole node: no new jobs, no results
         # posted, no check-ins.
-        self.store.add(sid, task, submitter, lim.release_after_s, split, kind)
+        if not reserve:
+            self.store.add(sid, task, submitter, lim.release_after_s, split, kind)
         audit.record(self.cfg.state_dir, "job_received", run_id=sid, task=task, split=split, kind=kind,
                      submitter=submitter, bundle_id=job.get("bundle_id"),
                      bytes=sum(f["size"] for f in files))
-        self.store.start(sid, self._owner())
+        if not reserve:
+            self.store.start(sid, self._owner())
         self._started[sid] = time.time()
         return float(lim.cpus), mem_bytes(lim.memory), int(lim.gpus)
+
+    @staticmethod
+    def _publish_reserved(path: Path, descriptor: str, reservation) -> bool:
+        """Only a winner holding the SQLite writer lock can replace an orphan.
+        Never unlink after releasing the lock: another claim might have won."""
+        with reservation as admitted:
+            if not admitted:
+                return False
+            tmp = path.with_suffix(".part")
+            tmp.unlink(missing_ok=True)
+            try:
+                tmp.write_text(descriptor)
+                tmp.replace(path)
+            finally:
+                tmp.unlink(missing_ok=True)
+        return True
+
+    def _forget_job(self, sid: str, task: str) -> None:
+        path = self.queue_dir / f"{sid}.json"
+        if self.cfg.sealed and task == enable_shared.TASK:
+            self.store.release_job(sid, path, owner=self._owner())
+        else:
+            self.store.forget(sid)
+            path.unlink(missing_ok=True)
 
     def _refresh_pending_locked(self) -> None:
         """Retire completed downloads from the disk reservation under _fetch_lock."""
@@ -1027,12 +1094,29 @@ class Worker:
         the recorded job (taken, then a file failed its hash) becomes the refusal."""
         refused = "test_refused" if split == "test" else split
         result = {"run_id": sid, "task": task, "status": "error", "error": refusal.public()}
-        if new:
+        if new and self.cfg.sealed and enable_shared.TASK in self.cfg.tasks:
+            # Even a malformed replay naming the wrong task cannot finish a held job.
+            self.store.refuse_new(sid, task, submitter, refused, kind, result)
+        elif new:
             self.store.add(sid, task, submitter, 0, refused, kind)
             self.store.finish(sid, result)
         else:
-            self.store.refuse(sid, refused, result)
-            (self.queue_dir / f"{sid}.json").unlink(missing_ok=True)
+            self._settle(sid, task, result, refused_split=refused)
+
+    def _settle(self, sid: str, task: str, result: dict, *,
+                refused_split: str | None = None, uncount: bool = False) -> bool:
+        if self.cfg.sealed and task == enable_shared.TASK:
+            if not self.store.settle_job(sid, self._owner(), result,
+                                         refused_split=refused_split, uncount=uncount):
+                return False  # a late caller must not unlink the successor's descriptor
+        elif refused_split is not None:
+            self.store.refuse(sid, refused_split, result)
+        else:
+            self.store.finish(sid, result)
+            if uncount:
+                self.store.uncount(sid)
+        (self.queue_dir / f"{sid}.json").unlink(missing_ok=True)
+        return True
 
     def _to_download(self, files: list[dict]) -> list[dict]:
         """The files of a bundle this machine needs. A Modal node runs a bundle from Modal's
@@ -1091,8 +1175,7 @@ class Worker:
         """A model file couldn't be downloaded: give the job back to the hub uncounted, as
         when the download ran before the job was recorded and the hub re-queued it. `count`:
         a failed download (once for all the jobs of a batch that shared it)."""
-        self.store.forget(sid)
-        (self.queue_dir / f"{sid}.json").unlink(missing_ok=True)
+        self._forget_job(sid, task)
         with self._fetch_lock:
             self._download_failures += count
             n = self._download_failures
@@ -1216,7 +1299,6 @@ class Worker:
     def _finish(self, sid: str, task: str, evaluate) -> None:
         """Run a held job (evaluate() gives its result, or None when it was already handed
         back or refused) and record the result, or hand the job back."""
-        path = self.queue_dir / f"{sid}.json"
         self._started.setdefault(sid, time.time())       # (a job resumed after a restart)
         try:
             result = evaluate()
@@ -1231,10 +1313,10 @@ class Worker:
             # can have): every retry would be refused the same way, so it isn't handed back.
             # Finished as an infra_error the agent isn't charged for, here or (`counted`) on the
             # task's other nodes; the operator fixes it.
-            self.store.finish(sid, {"run_id": sid, "task": task, "status": "error", "counted": False,
-                                    "error": EvalError("infra_error").public()})
-            self.store.uncount(sid)
-            path.unlink(missing_ok=True)
+            result = {"run_id": sid, "task": task, "status": "error", "counted": False,
+                      "error": EvalError("infra_error").public()}
+            if not self._settle(sid, task, result, uncount=True):
+                return
             audit.record(self.cfg.state_dir, "job_refused_by_sandbox", run_id=sid, task=task,
                          error=str(e)[:300])
             alerts.send(self.cfg, "infra", f"the sandbox backend refused run {sid} as configured "
@@ -1244,8 +1326,8 @@ class Worker:
         except Exception as e:
             audit.record(self.cfg.state_dir, "worker_error", run_id=sid, error=type(e).__name__)
             result = {"run_id": sid, "status": "error", "error": EvalError("infra_error").public()}
-        self.store.finish(sid, result)
-        path.unlink(missing_ok=True)
+        if not self._settle(sid, task, result):
+            return
         if result.get("status") == "ok" or (result.get("error") or {}).get("code") != "infra_error":
             self.store.bump("consecutive_sandbox_lost", reset=True)
         self._started.pop(sid, None)
@@ -1273,8 +1355,7 @@ class Worker:
         if n > MAX_INFRA_REQUEUES:
             audit.record(self.cfg.state_dir, "job_infra_failed", run_id=sid, task=task, requeues=n - 1)
             return False
-        self.store.forget(sid)
-        (self.queue_dir / f"{sid}.json").unlink(missing_ok=True)
+        self._forget_job(sid, task)
         audit.record(self.cfg.state_dir, "job_requeued_infra", run_id=sid, task=task, attempt=n,
                      error=str(e)[:300])
         self._last_hello = 0.0        # tell the hub on the next step, so it hands the job out again

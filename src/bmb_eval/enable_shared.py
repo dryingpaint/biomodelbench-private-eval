@@ -1,6 +1,7 @@
 """Opt-in compute routing for the existing Enable enrollment. No cloud IAM or storage writes."""
 import hashlib
 import json
+import os
 
 TASK = "he_cell_protein_v1"
 NODE = "node_0fa3c7695885"
@@ -23,6 +24,28 @@ RELEASE = {"pilot_task": TASK, "bundle_format": 3, "digest": DIGEST,
 INTAKE = dict(RELEASE, upload_only=True, pilot_project=None)
 ACTIVE = dict(RELEASE, shared_enable_v6=True, pilot_project=PROJECT)
 V7_PACKAGE_SHA256 = "daea50597cb964184d67bcb9dc2063b859ea5ca3e3df5cbf6fa7d7b6231f6b86"
+
+
+def validation_gpu_key(cfg):
+    """Which sealed Enable validation needs a successful GPU check in this process."""
+    if cfg.sealed and TASK in cfg.tasks:
+        c = cfg.tasks[TASK].contract
+        if c.limits.gpus:
+            revision = cfg.raw["tasks"][TASK].get("package_version")
+            return (os.getpid(), cfg.image, cfg.hub.get("node_id"), revision,
+                    c.version, c.limits.gpus, c.limits.gpu_memory_gb)
+    return None
+
+
+def validation_gpu_present(cfg, sandbox):
+    # Sealed prediction stages see every device. Enable has one GPU per VM.
+    lim = cfg.tasks[TASK].contract.limits
+    try:
+        devices = sandbox.gpus_available()
+    except (OSError, ValueError):
+        return False
+    return (lim.gpus == 1 and len(devices) == 1
+            and devices[0] >= max(1, lim.gpu_memory_gb))
 
 
 def reviewed_enrollment(rows):

@@ -24,7 +24,7 @@ from pathlib import Path, PurePosixPath
 
 import yaml
 
-from . import approval, audit, leakage, progress, scaffold
+from . import approval, audit, enable_shared, leakage, progress, scaffold
 from .config import save_yaml
 from .sandbox import (ENGINES, detect_engine, engine_query, gpus_here, make as make_sandbox, sandbox_stamp,
                       stale_image_message)
@@ -302,12 +302,22 @@ def _selftest_slice(cfg, task, samples, dest):
     return replace(cfg, tasks={**cfg.tasks, task: binding})
 
 
+def _gpu_not_run(cfg, task, failures) -> int:
+    if failures is not None:
+        failures.append("gpu_visible: not_run")
+    print("  FAIL  gpu_visible    required validation GPU was not checked")
+    audit.record(cfg.state_dir, "selftest", task=task, backend=cfg.backend, failed=1)
+    return 1
+
+
 def _selftest(cfg, task: str, verbose: bool, failures: list | None = None) -> int:
     """Run every attack; the number that weren't contained. `failures` collects each failed
     attack as '<name>: <outcome>' (fixed names and error codes, never data)."""
     import pyarrow.dataset as ds
 
     t = cfg.tasks[task]
+    if task == enable_shared.TASK:
+        cfg.validation_gpu_checked = None
     names = [f.name for f in t.contract.inputs]
     can_slice = (cfg.backend != "modal" and t.inputs.is_file() and t.answers.is_file()
                  and not t.contract.data.include)
@@ -316,6 +326,8 @@ def _selftest(cfg, task: str, verbose: bool, failures: list | None = None) -> in
     samples = dataset.head(limit, columns=None if can_slice else names,
                            batch_size=limit, batch_readahead=0, fragment_readahead=1)
     if not len(samples):
+        if task == enable_shared.TASK and enable_shared.validation_gpu_key(cfg):
+            return _gpu_not_run(cfg, task, failures)
         if verbose:
             print("  SKIP  (no validation rows to test with)")
         audit.record(cfg.state_dir, "selftest", task=task, backend=cfg.backend, failed=0, skipped=True)
@@ -323,13 +335,16 @@ def _selftest(cfg, task: str, verbose: bool, failures: list | None = None) -> in
     first_row = samples.select(names).slice(0, 1).to_pandas().iloc[0].tolist()
     if len(samples) > 64:
         with tempfile.TemporaryDirectory(dir=cfg.state_dir, prefix=f"selftest-{task}-{os.getpid()}-") as tmp:
-            cfg = _selftest_slice(cfg, task, samples.slice(0, 64), Path(tmp))
-            return _selftest_attacks(cfg, task, verbose, first_row, failures)
+            subset = _selftest_slice(cfg, task, samples.slice(0, 64), Path(tmp))
+            failed = _selftest_attacks(subset, task, verbose, first_row, failures)
+            if task == enable_shared.TASK:
+                cfg.validation_gpu_checked = subset.validation_gpu_checked
+            return failed
     return _selftest_attacks(cfg, task, verbose, first_row, failures)
 
 
 def _selftest_attacks(cfg, task, verbose, first_row, failures):
-    from .redteam import ATTACKS, bundle_bytes
+    from .redteam import ATTACKS, ENABLE_VALIDATION_GPU, bundle_bytes
     from .runner import Runner
 
     t = cfg.tasks[task]
@@ -343,13 +358,21 @@ def _selftest_attacks(cfg, task, verbose, first_row, failures):
     markers = {json.dumps(" ".join(map(str, row)))[1:-1] for row in (first_row, model_row)}
     failed = 0
     runs = []
+    # A GPU used only for finals can be absent until those jobs arrive. Enable
+    # validation, in contrast, must prove CUDA works before recovery or intake.
+    required = enable_shared.validation_gpu_key(cfg) if task == enable_shared.TASK else None
+    if required and not enable_shared.validation_gpu_present(cfg, runner.sandbox):
+        return _gpu_not_run(cfg, task, failures)
     for a in ATTACKS:
         limits = a.limits
         if a.gpu_only:
-            gpus = t.contract.limits_for("test", sealed=cfg.sealed).gpus
-            if not (gpus and runner.sandbox.gpus_available()):
+            split = "validation" if required else "test"
+            gpus = t.contract.limits_for(split, sealed=cfg.sealed).gpus
+            if not required and not (gpus and runner.sandbox.gpus_available()):
                 continue
             limits = {**limits, "gpus": gpus}
+            if required and a.name == "gpu_visible":
+                a = replace(a, predict=ENABLE_VALIDATION_GPU)
         if a.backends and cfg.backend not in a.backends:
             continue
         if a.container_only and local:
@@ -357,9 +380,14 @@ def _selftest_attacks(cfg, task, verbose, first_row, failures):
                 print(f"  SKIP  {a.name:14s} {a.what} (local backend has no isolation)")
             continue
         runs.append((a, limits))
+    if required and not any(a.name == "gpu_visible" and a.gpu_only and a.expect == "ok"
+                            and not a.also for a, _ in runs):
+        return _gpu_not_run(cfg, task, failures)
     for i, (a, limits) in enumerate(runs, 1):
         p = runner.evaluate(task, bundle_bytes(a), submitter="selftest", limits_override=limits)
         got = "ok" if p["status"] == "ok" else p["error"]["code"]
+        if required and a.name == "gpu_visible" and p["status"] != "ok" and got == "ok":
+            got = "invalid_result"
         payload = json.dumps(p)
         leaked = any(marker in payload for marker in markers)
         ok = (got == a.expect or got in a.also) and not leaked
@@ -373,6 +401,8 @@ def _selftest_attacks(cfg, task, verbose, first_row, failures):
         if not verbose:
             progress.counter("Attacks blocked so far", i - failed, len(runs))
     audit.record(cfg.state_dir, "selftest", task=task, backend=cfg.backend, failed=failed)
+    if required and not failed:
+        cfg.validation_gpu_checked = required
     return failed
 
 

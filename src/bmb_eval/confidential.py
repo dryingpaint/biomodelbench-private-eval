@@ -757,11 +757,83 @@ def say(**kv) -> None:
     print("BMB " + json.dumps(kv), flush=True)
 
 
+def _refusal_held(cfg) -> list[str] | None:
+    """Return Enable's restored inventory without creating or migrating a store.
+
+    Hello doubles as reconciliation: even an omitted inventory means 'nothing
+    held'. Never turn an unreadable snapshot into an immediate mass requeue.
+    This is not a lease: the launcher can still reclaim after node silence.
+    """
+    import sqlite3
+    from . import enable_shared
+    from .store import SCHEMA
+
+    if not cfg.sealed or enable_shared.TASK not in cfg.tasks:
+        return []
+    boot = STATUS.get("unsealed")
+    if (not isinstance(boot, dict) or boot.get("state_restored") is not True
+            or boot.get("tasks") != sorted(cfg.tasks)):
+        return None
+    held = set()
+    try:
+        path = cfg.state_dir / "node.db"
+        if not stat.S_ISDIR(cfg.state_dir.lstat().st_mode) or not stat.S_ISREG(path.lstat().st_mode):
+            return None
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            db.execute("BEGIN")
+            if db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+                return None
+            # Compare the minimum schema without migrating the restored DB.
+            # Legacy stores can lack appended split/kind/owner fields. Only
+            # ordinary full tables with exactly the original keys are reliable.
+            with contextlib.closing(sqlite3.connect(":memory:")) as reference:
+                reference.executescript(SCHEMA)
+                for table in ("submissions", "counters", "ladder"):
+                    kind = db.execute("SELECT type FROM sqlite_master WHERE name=?", (table,)).fetchone()
+                    query = f"PRAGMA table_info({table})"
+                    expected = set(reference.execute(query))
+                    actual = set(db.execute(query))
+                    if kind != ("table",) or not expected <= actual or any(c[5] for c in actual - expected):
+                        return None
+            for sid, task, status, posted in db.execute("SELECT id, task, status, posted FROM submissions"):
+                if (task not in cfg.tasks or not isinstance(sid, str) or not re.fullmatch(r"[\w-]{1,128}", sid)
+                        or status not in ("queued", "running", "done") or posted not in (0, 1)
+                        or (posted and status != "done")):
+                    return None
+                if not posted:
+                    held.add(sid)
+        # The single Enable worker stages a .part, replaces the descriptor,
+        # then commits its SQLite reservation. Only the commit establishes a
+        # held job. After restoring a VM there need not be any descriptors.
+        single = set(cfg.tasks) == {enable_shared.TASK}
+        queue = cfg.state_dir / "queue"
+        try:
+            mode = queue.lstat().st_mode
+        except FileNotFoundError:
+            return sorted(held)
+        if not stat.S_ISDIR(mode):
+            return None
+        for job in queue.iterdir():
+            if not stat.S_ISREG(job.lstat().st_mode):
+                return None
+            if single and re.fullmatch(r"[\w-]{1,128}\.part", job.name):
+                continue
+            if not re.fullmatch(r"[\w-]{1,128}\.json", job.name) or (single and job.stem not in held):
+                return None  # orphan or disagreement: do not reconcile
+            held.add(job.stem)
+    except (OSError, sqlite3.Error, ValueError):
+        return None
+    return sorted(held)
+
+
 def _report(cfg) -> None:
     """Send STATUS to the hub now (e.g. before refusing work and exiting)."""
     from .node import HubAPI, HubError
+    held = _refusal_held(cfg)
+    if held is None:
+        return
     try:
-        HubAPI(cfg.hub["url"], cfg.hub["secret"]).hello({}, False, [], STATUS)
+        HubAPI(cfg.hub["url"], cfg.hub["secret"]).hello({}, False, held, STATUS)
     except (HubError, KeyError):
         pass
 
@@ -1084,9 +1156,14 @@ def cmd_confidential_node(args) -> None:
 
     worker = Worker(cfg, prepare_split=prepare_split)
     worker.status = STATUS
-    lost = worker.drop_lost_jobs()     # interrupted by a VM replacement: the hub re-runs them
-    n = worker.store.requeue_running()
-    say(step="running", requeued=n, lost_on_restart=lost)
+    if cfg.validation_gpu_checked and not worker._validation_gpu_ready():
+        # The device failed between self-test and recovery. Preserve admissions
+        # and let step() drain completed receipts without starting any work.
+        say(step="refused", reason="validation GPU unavailable; recovery deferred")
+    else:
+        lost = worker.drop_lost_jobs()     # interrupted by a VM replacement: the hub re-runs them
+        n = worker.store.requeue_running()
+        say(step="running", requeued=n, lost_on_restart=lost)
     idle_since = time.time()
     while True:
         try:

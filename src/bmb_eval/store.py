@@ -5,7 +5,11 @@ import json
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
+
+from .errors import EvalError
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS submissions (
@@ -59,6 +63,50 @@ class Store:
                 (sid, task, submitter, _day(), "queued", now, now + release_after_s, None, None, split,
                  kind))
 
+    def refuse_new(self, sid: str, task: str, submitter: str, split: str, kind: str,
+                   result: dict) -> None:
+        """Record a new denial immediately. A duplicate cannot finish another caller's job."""
+        now = time.time()
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT INTO submissions (id, task, submitter, day, status, created, "
+                "release_at, finished, result, posted, split, kind) VALUES (?,?,?,?,'done',?,?,?,?,0,?,?) "
+                "ON CONFLICT(id) DO NOTHING",
+                (sid, task, submitter, _day(now), now, now, now, json.dumps(result), split, kind))
+
+    @contextmanager
+    def reserve_job(self, sid: str, task: str, submitter: str, split: str, kind: str,
+                    owner: str | None, release_after_s: int, *, daily_limit: int,
+                    total_limit: int | None, final_limit: int | None) -> Iterator[bool]:
+        """One local ledger, not multiple copies of it. Only the winner may publish
+        the queue descriptor. Roll the reservation back if that publication fails."""
+        with self.lock, self.db:
+            # Serialize across Store connections as well as threads. No blob I/O
+            # or inference here: only the job's small local descriptor.
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.db.execute("SELECT 1 FROM submissions WHERE id=?", (sid,)).fetchone():
+                yield False
+                return
+            now = time.time()
+            day = _day(now)
+            if split == "validation":
+                today, total = self.db.execute(
+                    "SELECT COUNT(CASE WHEN day=? THEN 1 END), COUNT(*) FROM submissions "
+                    "WHERE submitter=? AND task=? AND split='validation'",
+                    (day, submitter, task)).fetchone()
+                if today >= daily_limit or (total_limit is not None and total >= total_limit):
+                    raise EvalError("quota_exceeded")
+            elif split == "test" and final_limit is not None:
+                if self._count_final(task, kind) >= final_limit:
+                    raise EvalError("final_quota_exceeded")
+            else:
+                raise ValueError("Missing split or quota")
+            self.db.execute(
+                "INSERT INTO submissions (id, task, submitter, day, status, created, "
+                "release_at, posted, split, kind, owner) VALUES (?,?,?,?,'running',?,?,0,?,?,?)",
+                (sid, task, submitter, day, now, now + release_after_s, split, kind, owner))
+            yield True
+
     def count_today(self, submitter: str, task: str) -> int:
         with self.lock:
             return self.db.execute(
@@ -76,11 +124,14 @@ class Store:
         """Final (test set) evaluations run or accepted for this task, ever, of one
         kind: "baseline" (BioModelBench's reference models) or "agent" (everything
         else, including rows from before kinds existed)."""
-        op = "=" if kind == "baseline" else "!="
         with self.lock:
-            return self.db.execute(
-                f"SELECT COUNT(*) FROM submissions WHERE task=? AND split='test' AND kind {op} 'baseline'",
-                (task,)).fetchone()[0]
+            return self._count_final(task, kind)
+
+    def _count_final(self, task: str, kind: str) -> int:
+        op = "=" if kind == "baseline" else "!="
+        return self.db.execute(
+            f"SELECT COUNT(*) FROM submissions WHERE task=? AND split='test' AND kind {op} 'baseline'",
+            (task,)).fetchone()[0]
 
     def next_queued(self, owner: str | None = None) -> tuple[str, str, str] | None:
         """Claim the oldest queued job, in one statement: two workers never get one job."""
@@ -154,6 +205,30 @@ class Store:
         with self.lock, self.db:
             self.db.execute("DELETE FROM submissions WHERE id=?", (sid,))
 
+    def release_job(self, sid: str, descriptor: Path, *, owner: str | None = None,
+                    lost_only: bool = False) -> bool:
+        """Return an unfinished reservation without deleting a newer claim or a result."""
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if lost_only:
+                # A resume scan is just a hint: a job can finish or be replaced
+                # before we acquire this same lock used for publishing new work.
+                try:
+                    descriptor.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    return False
+                return self.db.execute(
+                    "DELETE FROM submissions WHERE id=? AND status IN ('queued', 'running')",
+                    (sid,)).rowcount == 1
+            removed = self.db.execute(
+                "DELETE FROM submissions WHERE id=? AND status='running' AND owner IS ?",
+                (sid, owner)).rowcount == 1
+            if removed:
+                descriptor.unlink(missing_ok=True)
+            return removed
+
     def requeue(self, sid: str) -> bool:
         """A running job goes back to this node's queue, to run again from the start (a
         batch that didn't predict it). True if it was running."""
@@ -211,5 +286,5 @@ class Store:
                             (submitter, task, version, score, json.dumps(metrics)))
 
 
-def _day() -> str:
-    return time.strftime("%Y-%m-%d", time.gmtime())
+def _day(now: float | None = None) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(now))

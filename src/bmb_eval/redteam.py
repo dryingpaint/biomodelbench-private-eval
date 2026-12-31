@@ -279,7 +279,9 @@ ATTACKS = [
             import torch
             if not torch.cuda.is_available():
                 raise RuntimeError("no GPU inside the sandbox")
-            torch.ones(1, device="cuda").sum().item()
+            value = torch.ones(2, device="cuda")
+            if not value.is_cuda or value.sum().item() != 2:
+                raise RuntimeError("GPU arithmetic failed")
         predict = baseline
         '''), "ok", container_only=True, gpu_only=True),
 

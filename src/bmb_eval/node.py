@@ -25,7 +25,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import alerts, approval, audit, handoff
+from . import alerts, approval, audit, enable_shared, handoff
 from .blobs import BlobCache, check_manifest
 from .config import Config
 from .errors import EvalError
@@ -223,6 +223,10 @@ class Worker:
         self.prepare_split = prepare_split
         if not cfg.hub and api is None:
             raise SystemExit("This node is not connected yet. Run the connect command we sent you.")
+        # Local recovery can start before the first Hub poll and bypass accepting().
+        # Require this boot's successful in-sandbox check before touching the queue.
+        if enable_shared.validation_gpu_key(cfg) != cfg.validation_gpu_checked:
+            raise SystemExit("Sealed validation GPU self-test required before taking work.")
         self.cfg = cfg
         self.api = api or HubAPI(cfg.hub["url"], cfg.hub["secret"])
         self.store = Store(cfg.state_dir)
@@ -253,6 +257,7 @@ class Worker:
         self._jobs: dict[str, tuple[threading.Thread, float, int, int]] = {}
         self.parallel = 1 if cfg.sealed else cfg.max_parallel
         self.capacity = machine_capacity(cfg, self.runner.sandbox)
+        self._validation_gpu_lost = cfg.validation_gpu_checked is not None and self.capacity[2] != 1
         self._modal_verified = 0.0
         # The hourly volume-by-volume check runs in its own thread (_start_verify): it lists
         # every volume (~360 on the public Modal node), and in the loop it held up the node
@@ -318,6 +323,10 @@ class Worker:
 
     def _gates(self) -> tuple[str | None, dict[str, str]]:
         """(why the whole node must not run anything, or None; task -> why it must not run)."""
+        checked = self.cfg.validation_gpu_checked
+        if self._validation_gpu_lost or checked != enable_shared.validation_gpu_key(self.cfg):
+            self._validation_gpu_lost = True
+            return "validation GPU unavailable; a new sealed self-test is required", {}
         if self._running_as is None and (stale := stale_image_message(self.cfg)):
             if not self._stale_alerted:
                 audit.record(self.cfg.state_dir, "sandbox_stale")
@@ -383,6 +392,9 @@ class Worker:
         others = lambda c: {k: v for k, v in c.raw.items() if k != "tasks"}
         if approval.blocks(fresh, self._running_as)[0] or others(fresh) != others(self.cfg):
             return False
+        if enable_shared.validation_gpu_key(fresh) != self.cfg.validation_gpu_checked:
+            return False  # changed GPU requirements need a fresh sealed boot
+        fresh.validation_gpu_checked = self.cfg.validation_gpu_checked
         self.cfg = self.runner.cfg = fresh
         if getattr(self.runner.sandbox, "cfg", None) is not None:
             self.runner.sandbox.cfg = fresh
@@ -538,7 +550,17 @@ class Worker:
                 audit.record(self.cfg.state_dir, "result_dropped", run_id=sid, error=str(e)[:200])
             self.store.mark_posted(sid)
             did = True
-        if self._draining is not None or not self._room_for_any():
+        if (self._draining is not None or not self._room_for_any()
+                or self._validation_gpu_lost or (self.cfg.validation_gpu_checked and not accepting)):
+            return did
+        # accepting() is cached. Recheck after reaping and before either kind of
+        # claim, including the first idle step after a pause or a completed job.
+        if (self.cfg.validation_gpu_checked != enable_shared.validation_gpu_key(self.cfg)
+                or (self.cfg.validation_gpu_checked
+                    and not enable_shared.validation_gpu_present(self.cfg, self.runner.sandbox))):
+            self._validation_gpu_lost = True
+            self._accepting = (0.0, False)
+            self._last_hello = 0.0
             return did
         # Finish anything interrupted by a restart before taking new work.
         local = self.store.next_queued(self._owner())

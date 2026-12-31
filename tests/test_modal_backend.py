@@ -6,6 +6,7 @@ Isolation itself is checked by `bmb-eval selftest` on a real Modal node."""
 from __future__ import annotations
 
 import json
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -98,6 +99,17 @@ def test_connect_syncs_and_an_agent_gets_scores(modal_connected):
     assert all(r["tags"] == {"bmb-eval": "1", "node": cfg.hub["node_id"],
                              "instance": w.runner.sandbox.instance} for r in fm.created)
     assert len(_bundle_volumes(fm)) == 1
+
+
+def test_predict_runs_without_pytorchs_native_kernels(modal_connected, tmp_path):
+    cfg, store, url, agent, fm = modal_connected
+    bundle = shutil.copytree(EXAMPLE_BUNDLE, tmp_path / "needs_env")
+    code = (bundle / "predict.py").read_text()
+    (bundle / "predict.py").write_text(code + '\nimport os\nassert os.environ["TORCH_DISABLE_NATIVE_JIT"] == "1"\n')
+    w = Worker(cfg)
+    sid = agent.submit_async("split_task", bundle)["submission_id"]
+    w.drain()
+    assert agent.status(sid)["result"]["status"] == "ok"
 
 
 def test_predict_never_gets_answers_or_the_other_half(modal_connected):

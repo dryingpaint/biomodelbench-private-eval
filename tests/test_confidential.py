@@ -161,6 +161,8 @@ def test_bwrap_sandbox_command(tmp_path):
     cmd = BwrapSandbox().cmd(entry="predict", mounts=[Mount("BMB_BUNDLE", tmp_path / "bundle", "/bundle")],
                              env={}, limits=Limits(), gpus=0)
     assert "--unshare-net" in cmd and "--clearenv" in cmd
+    assert ["--setenv", "TORCH_DISABLE_NATIVE_JIT", "1"] == cmd[cmd.index("TORCH_DISABLE_NATIVE_JIT") - 1:
+                                                                cmd.index("TORCH_DISABLE_NATIVE_JIT") + 2]
     assert ["--ro-bind", str((tmp_path / "bundle").resolve()), "/bundle"] == cmd[cmd.index("/bundle") - 2:
                                                                                cmd.index("/bundle") + 1]
     assert not any("nvidia" in c for c in cmd)
@@ -527,6 +529,29 @@ def test_sealed_connect_reports_google_cloud_refusals(hub, provider_files, tmp_p
             ("cloud_setup", reason)
     [p] = store.setup_problems()
     assert p["reason"] == "region_blocked" and not p["resolved"]
+
+
+def test_sealed_image_pins_its_own_dependencies_too():
+    """The workload installs with --no-deps. Model-package parity alone misses boot dependencies."""
+    import re
+    from pathlib import Path
+
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    root = Path(__file__).resolve().parents[1] / "deploy" / "confidential"
+    pins = {}
+    for block in re.split(r"\n(?=\S)", (root / "requirements.lock").read_text()):
+        if match := re.match(r"([\w.-]+)==([^\s;\\]+)", block):
+            assert re.search(r"--hash=sha256:[0-9a-f]{64}\b", block)
+            pins[canonicalize_name(match[1])] = match[2]
+    requirements = [Requirement(line.split("#")[0].strip())
+                    for line in (root / "requirements.in").read_text().splitlines()
+                    if line.split("#")[0].strip()]
+    assert "pynacl" in {canonicalize_name(r.name) for r in requirements}
+    missing = [str(r) for r in requirements if canonicalize_name(r.name) not in pins
+               or not r.specifier.contains(pins[canonicalize_name(r.name)], prereleases=True)]
+    assert not missing, f"Missing or incompatible sealed worker dependencies: {missing}"
 
 
 def test_sealed_image_offers_models_the_same_packages_as_any_other_node():

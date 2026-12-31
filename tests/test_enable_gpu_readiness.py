@@ -429,3 +429,56 @@ def test_refusal_never_invents_a_held_job_from_staging(refusal, staging):
     else:
         api.hello.assert_not_called()
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("after", [[], [0], [80, 80], [80]])
+def test_loss_between_cuda_proof_and_recovery_keeps_queue_but_posts_receipts(rig, monkeypatch, after):
+    from bmb_eval import approval
+    cfg, fake, tasks = rig
+    state, api = Mock(), Mock()
+    api.hello.return_value = {}
+    api.next.return_value = None
+    calls = []
+
+    def inventory():
+        calls.append(True)
+        return [80] if len(calls) == 1 else after
+
+    def restore(path):
+        store = Store(path.parent)
+        for sid in ("running", "done"):
+            store.add(sid, TASK, "agent", 0)
+        store.start("running")
+        store.finish("done", {"status": "ok"})
+        store.db.close()
+        return True
+
+    fake.sandbox.gpus_available.side_effect = inventory
+    state.load.side_effect = restore
+    monkeypatch.setattr(confidential, "STATUS", {})
+    monkeypatch.setattr(confidential, "IDLE_EXIT_S", -1)
+    monkeypatch.setattr(confidential, "_is_tmpfs", lambda path: True)
+    monkeypatch.setattr(confidential, "_no_dump", lambda: None)
+    monkeypatch.setattr(confidential, "unseal", lambda *a, **kw: (tasks, None, None))
+    monkeypatch.setattr(confidential, "SealedState", lambda *a: state)
+    monkeypatch.setattr(approval, "approve", lambda cfg: None)
+    monkeypatch.setattr(approval, "blocks", lambda *a: ([], {}))
+    monkeypatch.setattr(node, "HubAPI", lambda *a: api)
+    monkeypatch.setattr(node.Worker, "_room_on_disk", lambda *a, **kw: True)
+    monkeypatch.setattr(node.Worker, "_dispatch", lambda *a: pytest.fail("dispatched"))
+    monkeypatch.setenv("BMB_ROOT", str(cfg.path.parent))
+    monkeypatch.setenv("BMB_BLOB_DIR", str(cfg.blob_dir))
+    monkeypatch.setenv("BMB_NODE_ID", "synthetic")
+    monkeypatch.setenv("BUCKET", "unused")
+    monkeypatch.setenv("KEY", "unused")
+    confidential.cmd_confidential_node(None)
+    api.result.assert_called_once_with("done", {"status": "ok"})
+    store = state.save.call_args.args[0]
+    if after == [80]:
+        assert store.summary() == {TASK: {"done": 1}}
+        api.next.assert_called()
+    else:
+        assert store.summary() == {TASK: {"done": 1, "running": 1}}
+        assert api.hello.call_args_list[0].args[1:3] == (False, ["done", "running"])
+        api.next.assert_not_called()
+    store.db.close()

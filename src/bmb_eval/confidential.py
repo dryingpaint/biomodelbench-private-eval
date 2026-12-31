@@ -1145,9 +1145,14 @@ def cmd_confidential_node(args) -> None:
 
     worker = Worker(cfg, prepare_split=prepare_split)
     worker.status = STATUS
-    lost = worker.drop_lost_jobs()     # interrupted by a VM replacement: the hub re-runs them
-    n = worker.store.requeue_running()
-    say(step="running", requeued=n, lost_on_restart=lost)
+    if cfg.validation_gpu_checked and not worker._validation_gpu_ready():
+        # The device failed between self-test and recovery. Preserve admissions
+        # and let step() drain completed receipts without starting any work.
+        say(step="refused", reason="validation GPU unavailable; recovery deferred")
+    else:
+        lost = worker.drop_lost_jobs()     # interrupted by a VM replacement: the hub re-runs them
+        n = worker.store.requeue_running()
+        say(step="running", requeued=n, lost_on_restart=lost)
     idle_since = time.time()
     while True:
         try:

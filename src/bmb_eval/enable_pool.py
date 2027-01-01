@@ -569,6 +569,16 @@ def _run(env):
         # An exact provider opt-in permits a single initialization. Original
         # state is read only; no recreation on partial state or lost session.
         ledger.initialize()
+    elif "parent_sha256" in config:
+        # On renewal, all three storage objects already exist. Only wait for
+        # the exact retired parent, never a corrupt or ambiguous snapshot.
+        until = time.monotonic() + 1200
+        while not ledger.renewal_ready():
+            _require(time.monotonic() < until)
+            time.sleep(5)
+            permit.verify()
+        _require(time.monotonic() < until)
+        permit.verify()
     else:
         # Account for independent VM start times. Never create a second ledger.
         until = time.monotonic() + 1200

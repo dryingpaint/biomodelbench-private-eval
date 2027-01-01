@@ -12,6 +12,8 @@ import hashlib
 import json
 import secrets
 import sqlite3
+import time
+from typing import NamedTuple
 
 from . import enable_pool_config, enable_shared as e
 
@@ -23,6 +25,9 @@ HEADER = "X-BMB-Scorer-Generation"
 UPLOAD = "scoring_cut:enable_upload"
 NOTIFIED = "scoring_cut:enable_upload_notified"
 POOL = enable_pool_config.SETTING
+RENEWAL = "enable_pool_ready:v1:"
+WINDOW = "enable_pool_window:v1:"
+WINDOW_S = 1200
 
 # A generation identifies a release, not a specific dispatch. Once Enable has
 # switched, neither an empty inventory nor a stale heartbeat proves the first
@@ -511,7 +516,7 @@ def _digest(row):
     return hashlib.sha256(json.dumps(row, separators=(",", ":")).encode()).hexdigest()
 
 
-def _binding(db, tasks, nodes):
+def _binding(db, tasks, nodes, *, next_ticket=None):
     """Bind the verifier to current approvals; never put raw configuration in the ticket."""
     snapshot = []
     for node in nodes:
@@ -537,6 +542,8 @@ def _binding(db, tasks, nodes):
             snapshot.append(_digest(files))
         for name in ("sealed_launch:" + node, "sealed_isolation:" + node, GENERATION + node):
             row = db.execute("SELECT value FROM settings WHERE key=?", (name,)).fetchone()
+            if next_ticket is not None and name == GENERATION + e.NODE:
+                row = (json.dumps(next_ticket),)
             snapshot.append(_digest([name, row]))
             if row and name.startswith("sealed_launch:"):
                 launch = json.loads(row[0])
@@ -769,6 +776,49 @@ def _pool_history(db):
     return bool(db.execute(enable_pool_config.PRESENT_SQL).fetchone())
 
 
+def _settled_polls(db, generation):
+    """Preserve even empty generations; never store raw results in history."""
+    h = hashlib.sha256()
+    for row in db.execute(
+        "SELECT c.sid,c.generation,c.lane,c.boot,c.poll,c.config_sha256,c.job_sha256,"
+        "s.id,s.task,s.node_id,s.agent,s.manifest_id,s.split,s.kind,s.group_id,s.created,"
+        "s.assigned,s.status,s.result,c.handed,c.receipt "
+        "FROM enable_lane_claims c LEFT JOIN submissions s ON s.id=c.sid "
+        "WHERE c.generation=? ORDER BY c.sid", (generation,)
+    ):
+        _require(row[-4] == "done" and row[-3] is not None and row[-2] == 1 and row[-1] is not None)
+        h.update(_digest(row).encode())
+    return h.hexdigest()
+
+
+def _retired_plans(db):
+    from . import enable_lanes
+
+    row = db.execute(
+        "SELECT value FROM settings WHERE key=?", (enable_pool_config.HISTORY,)
+    ).fetchone()
+    if not row:
+        return []
+    entries = enable_lanes._loads(row[0])
+    _require(type(entries) is list and entries)
+    for entry in entries:
+        _require(type(entry) is dict and entry.keys() == {"plan", "hello", "proof"})
+        _require(type(entry["hello"]) is list and len(entry["hello"]) <= 5)
+        enable_pool_config.validate(entry["plan"])
+        polls = _settled_polls(db, entry["plan"]["generation"])
+        _require(entry["proof"] == enable_lanes.digest([entry["plan"], entry["hello"], polls]))
+        prior = -1
+        for row in entry["hello"]:
+            _require(type(row) is list and len(row) == 4)
+            lane, fingerprint, stamp, accepting = row
+            _require(type(lane) is int and prior < lane < entry["plan"]["slots"]
+                     and fingerprint == enable_lanes.digest(entry["plan"])
+                     and type(stamp) in (int, float) and 0 <= stamp < float("inf")
+                     and type(accepting) is int and accepting == 1)
+            prior = lane
+    return entries
+
+
 def _pool_origin(db):
     """Pin the predecessor, including immutable poll history, at the start of a drain."""
     from . import enable_lanes
@@ -777,8 +827,12 @@ def _pool_origin(db):
     if gen:
         _require(_valid_ticket(enable_lanes._loads(gen[0])))
     previous = enable_lanes._config(db)  # Same strict decoder used for worker requests.
+    retired = _retired_plans(db)
     if not previous:
+        _require(not retired)
         _require(not db.execute("SELECT 1 FROM enable_lane_hello LIMIT 1").fetchone())
+    else:
+        enable_pool_config.lineage([entry["plan"] for entry in retired] + [previous])
     # Retirement may append a removal time, not erase a known instance or
     # substitute a different launch while the incumbent finishes its work.
     launch = _launch_identity(db, allow_live=True)
@@ -830,7 +884,10 @@ def _pool_origin(db):
                 (e.TASK, previous["generation"]),
             ).fetchone()
         )
-    return _digest([gen, previous, launch, identity, enrollment, pins.hexdigest()]), previous
+    fields = [gen, previous, launch, identity, enrollment, pins.hexdigest()]
+    if retired:
+        fields.append(enable_lanes.digest(retired))
+    return _digest(fields), previous
 
 
 def _pool_target(db, ticket, previous, target):
@@ -844,16 +901,19 @@ def _pool_target(db, ticket, previous, target):
             (GENERATION + e.NODE, ticket),
         ).fetchone()
     )
+    history = [entry["plan"] for entry in _retired_plans(db)]
     if previous:
-        # Match the provider ledger's sole transition. A changed seed is
-        # not a capacity change; it would fork the original charge history.
-        _require(
-            previous["slots"] == 5
-            and candidate["slots"] == 1
-            and candidate["seed_generation"] == previous["seed_generation"]
-            and candidate["seed_sha256"] == previous["seed_sha256"]
-            and set(candidate["boots"]).isdisjoint(previous["boots"])
-        )
+        _require(not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='enable_handoff_pending_v1'"
+        ).fetchone())
+        if candidate["slots"] == 5:
+            _require(renewal_open(db, previous))
+            _require(not db.execute("SELECT 1 FROM settings WHERE key IN (?,?)",
+                                    (RENEWAL + ticket, WINDOW + ticket)).fetchone())
+            _require(db.execute("SELECT lane FROM enable_lane_hello ORDER BY lane").fetchall()
+                     == [(i,) for i in range(5)])
+        history.append(previous)
+    enable_pool_config.lineage(history + [candidate])
     _require(
         not db.execute(
             "SELECT 1 FROM enable_lane_claims WHERE generation=? "
@@ -861,6 +921,162 @@ def _pool_target(db, ticket, previous, target):
             (ticket, json.dumps(candidate["boots"])),
         ).fetchone()
     )
+
+
+def renewal_open(db, config):
+    """The first pool has a separate guided handoff. Renewal is closed by default."""
+    from . import enable_lanes
+
+    if "parent_sha256" not in config:
+        return True
+    row = db.execute("SELECT value FROM settings WHERE key=?",
+                     (RENEWAL + config["generation"],)).fetchone()
+    return row == (json.dumps(enable_lanes.digest(config)),)
+
+
+def _window(db, config):
+    row = db.execute("SELECT value FROM settings WHERE key=?",
+                     (WINDOW + config["generation"],)).fetchone()
+    _require(row)
+    window = json.loads(row[0])
+    _require(type(window) is dict and set(window) == {"start", "pins", "queue"})
+    start = window["start"]
+    _require(type(start) is int and start <= time.time() < start + WINDOW_S)
+    _require(type(window["queue"]) is list and window["queue"] == sorted(set(window["queue"])))
+    return window
+
+
+def renewal_waiting(db, config):
+    """A missing/expired window cannot keep unconfirmed workers alive indefinitely."""
+    try:
+        _window(db, config)
+    except (ValueError, TypeError):
+        return False
+    return True
+
+
+def _window_pins(db, config, start, queue):
+    return _digest([config, start, queue, _pool_origin(db)[0],
+                    _binding(db, [e.TASK], [e.NODE]), _claims(db, [e.TASK], [e.NODE]),
+                    _done(db, [e.TASK], set())])
+
+
+def _renewal_evidence(db, config, *, confirmed=False):
+    from . import enable_lanes
+
+    _require("parent_sha256" in config and config["slots"] == 5)
+    _require(_pool_origin(db)[1] == config and renewal_open(db, config) is confirmed)
+    _scope(db, [e.TASK], [e.NODE])
+    _pool_obligations(db)
+    _retired_launch(db)
+    _require(enable_lanes.reconciled(db) is True)
+    _require(not db.execute(
+        "SELECT 1 FROM settings WHERE key IN (?,?,?)", (TASK + e.TASK, NODE + e.NODE,
+                                                        CUT + config["generation"])).fetchone())
+    _require(not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='enable_handoff_pending_v1'"
+    ).fetchone())
+    _require(not db.execute("SELECT 1 FROM enable_lane_claims WHERE generation=?",
+                            (config["generation"],)).fetchone())
+    hello = db.execute("SELECT lane,config_sha256,seen,accepting FROM enable_lane_hello "
+                       "ORDER BY lane").fetchall()
+    _require([row[0] for row in hello] == list(range(5)))
+    now = time.time()
+    for _, fingerprint, stamp, accepting in hello:
+        _require(fingerprint == enable_lanes.digest(config) and accepting == 1
+                 and type(stamp) in (int, float) and now - 120 < stamp <= now)
+    window = _window(db, config)
+    _require(set(window["queue"]).issubset(_queued(db, [e.TASK])))
+    _require(window["pins"] == _window_pins(db, config, window["start"], window["queue"]))
+    return _digest([window, hello])
+
+
+class RenewalPoll(NamedTuple):
+    """Reduced observation from an independent verifier; never a worker payload."""
+    generation: str
+    evidence: str
+    lane: int
+    boot: str
+    poll: str
+    hello_at: float
+    inventory_at: float
+    requested_at: float
+    returned_at: float
+    status: int
+    busy_headers: tuple[str, ...]
+
+
+def _renewal_polls(config, proof, observed, window_start, hello, now):
+    """Only a protected post-HELLO work request demonstrates an idle worker can poll."""
+    ticket, boots = config["generation"], config["boots"]
+    _require(type(observed) is tuple and len(observed) == len(boots) == len(hello) == 5)
+    used = {ticket, *boots, "0" * 32}
+    for i, (boot, event, stamp) in enumerate(zip(boots, observed, hello, strict=True)):
+        _require(type(event) is RenewalPoll and type(event.lane) is int)
+        _require(all(type(x) is str for x in event[:2] + event[3:5]))
+        _require(event[:4] == (ticket, proof, i, boot))
+        _require(_valid_ticket(event.poll) and event.poll not in used)
+        used.add(event.poll)
+        # In a renewal window activity is deliberately reported even when
+        # the queue is empty. A 204/0 would allow premature idle shutdown.
+        _require(type(event.status) is int and event.status == 204)
+        _require(type(event.busy_headers) is tuple and len(event.busy_headers) == 1
+                 and type(event.busy_headers[0]) is str and event.busy_headers == ("1",))
+        _require(all(type(x) in (int, float) for x in event[5:9]))
+        _require(window_start <= stamp == event.hello_at <= event.requested_at
+                 <= event.returned_at <= now)
+        _require(stamp <= event.inventory_at <= now and stamp > now - 120
+                 and min(event.requested_at, event.inventory_at) > now - 30)
+
+
+def confirm_enable_renewal(store, config, *, verify_ready, still_authorized, observe_polls):
+    """Operator-only release, with no default verifier or network action.
+
+    A live independent authority must confirm five distinct physical workers,
+    identity, isolation, receipt settlement, acceptance and continuing approval
+    through commit. observe_polls returns five ordered RenewalPoll records
+    from the authenticated intake observer, not from HELLOs alone. Never
+    synthesize, solicit or replay a poll. still_authorized is the nonblocking
+    local lease check; never make remote calls inside the transaction.
+    """
+    target = enable_pool_config.canonical(config)
+    saved = json.loads(target)
+    ticket = saved["generation"]
+    wall, tick = time.time(), time.monotonic()
+
+    def fresh():
+        elapsed = time.monotonic() - tick
+        _require(0 <= elapsed < 30 and 0 <= time.time() - wall < 30
+                 and abs(time.time() - wall - elapsed) < 3)
+        _require(enable_pool_config.canonical(config) == enable_pool_config.canonical(saved) == target)
+
+    _require(all(map(callable, (verify_ready, still_authorized, observe_polls))))
+    with store.tx() as db:
+        proof = _renewal_evidence(db, saved)
+        queued = _queued(db, [e.TASK])
+        start = _window(db, saved)["start"]
+        hello = tuple(row[0] for row in db.execute("SELECT seen FROM enable_lane_hello ORDER BY lane"))
+    fresh()
+    _require(verify_ready(ticket, proof, saved) is True)
+    fresh()
+    observed = observe_polls(ticket, proof, saved)
+    fresh()
+    _renewal_polls(saved, proof, observed, start, hello, time.time())
+    with placement_lock(store, e.NODE), _request_lock(store, e.NODE, exclusive=True), store.tx() as db:
+        _require(still_authorized() is True)
+        fresh()
+        _require(_renewal_evidence(db, saved) == proof)
+        waiting = _queued(db, [e.TASK])
+        _require(queued.issubset(waiting))
+        value = json.dumps(hashlib.sha256(target.encode()).hexdigest())
+        _require(db.execute("INSERT OR IGNORE INTO settings VALUES (?,?)",
+                            (RENEWAL + ticket, value)).rowcount == 1)
+        _require(_renewal_evidence(db, saved, confirmed=True) == proof)
+        _require(_queued(db, [e.TASK]) == waiting)
+        _require(still_authorized() is True)
+        fresh()
+        _window(db, saved)
+        _renewal_polls(saved, proof, observed, start, hello, time.time())
 
 
 def _pool_proof(db, ticket, record, drained_hash, target):
@@ -985,7 +1201,8 @@ def enable_pool_fingerprint(store, ticket, config):
         return _release_state(db, ticket, target)[0]
 
 
-def release_enable_pool(store, ticket, config, *, verify_retirement_and_readiness):
+def release_enable_pool(store, ticket, config, *, verify_retirement_and_readiness,
+                        still_authorized=None):
     """Install a reviewed one- or five-lane generation, never revert to legacy.
 
     The trusted operator supplies verify(ticket, fingerprint, config_copy).
@@ -999,7 +1216,9 @@ def release_enable_pool(store, ticket, config, *, verify_retirement_and_readines
         _require(enable_pool_config.canonical(snapshot) == target)
         return enable_pool_config.canonical(config) == target
 
-    _release(store, ticket, verify, target)
+    renewed = "parent_sha256" in json.loads(target)
+    _require(not renewed or callable(still_authorized))
+    _release(store, ticket, verify, target, still_authorized=still_authorized)
 
 
 def release(store, ticket, *, verify_retirement_and_readiness):
@@ -1011,7 +1230,7 @@ def release(store, ticket, *, verify_retirement_and_readiness):
     _release(store, ticket, verify_retirement_and_readiness, None)
 
 
-def _release(store, ticket, verify, target):
+def _release(store, ticket, verify, target, *, still_authorized=None):
     with store.tx() as db:
         fingerprint, record = _release_state(db, ticket, target)
         if target is not None:
@@ -1023,11 +1242,30 @@ def _release(store, ticket, verify, target):
                 locks.enter_context(placement_lock(store, node))
             locks.enter_context(_request_lock(store, node, exclusive=True))
         db = locks.enter_context(store.tx())
+        if still_authorized is not None:
+            _require(still_authorized() is True)
         _require(_release_state(db, ticket, target)[0] == fingerprint)
         if target is not None:
             # Include jobs submitted since preparation. The operator need not
             # freeze clients merely to prove no waiting row was lost or rebound.
             _require(waiting.issubset(_queued(db, record["tasks"])))
+            from . import enable_lanes
+            previous = enable_lanes._config(db)
+            parked = _queued(db, record["tasks"])
+            original = _binding(db, record["tasks"], record["nodes"], next_ticket=ticket)
+            completed = _done(db, record["tasks"], set())
+            heartbeat = db.execute("SELECT last_seen FROM nodes WHERE id=?", (e.NODE,)).fetchone()
+            settled = _claims(db, record["tasks"], record["nodes"])
+            snapshot = None
+            if previous:
+                entries = _retired_plans(db)
+                hello = db.execute(
+                    "SELECT lane,config_sha256,seen,accepting FROM enable_lane_hello ORDER BY lane"
+                ).fetchall()
+                polls = _settled_polls(db, previous["generation"])
+                proof = enable_lanes.digest([previous, hello, polls])
+                entries.append({"plan": previous, "hello": hello, "proof": proof})
+                snapshot = json.dumps(entries, sort_keys=True, allow_nan=False)
         for node in record["nodes"]:
             _require(
                 db.execute(
@@ -1037,6 +1275,13 @@ def _release(store, ticket, verify, target):
                 == 1
             )
         if target is not None:
+            if previous:
+                # Preserve idle generations, including those with no claims.
+                # Move HELLOs only under the exclusive release locks and
+                # only after the retirement proof has been rechecked.
+                _require(db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",
+                                    (enable_pool_config.HISTORY, snapshot)).rowcount == 1)
+                _require(db.execute("DELETE FROM enable_lane_hello").rowcount == len(hello))
             _require(
                 db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (POOL, target)).rowcount
                 == 1
@@ -1044,6 +1289,12 @@ def _release(store, ticket, verify, target):
         for key in _keys(record["tasks"], record["nodes"]) + [CUT + ticket]:
             _require(db.execute("DELETE FROM settings WHERE key=?", (key,)).rowcount == 1)
         if target is not None:
+            plan = json.loads(target)
+            if "parent_sha256" in plan:
+                start, queue = int(time.time()), sorted(parked)
+                window = dict(start=start, queue=queue, pins=_window_pins(db, plan, start, queue))
+                _require(db.execute("INSERT OR IGNORE INTO settings VALUES (?,?)",
+                                    (WINDOW + ticket, json.dumps(window))).rowcount == 1)
             _require(
                 dict(
                     db.execute(
@@ -1053,3 +1304,24 @@ def _release(store, ticket, verify, target):
                 )
                 == {POOL: target, GENERATION + e.NODE: json.dumps(ticket)}
             )
+            _require(not db.execute("SELECT 1 FROM enable_lane_hello").fetchone())
+            _require(db.execute("SELECT value FROM settings WHERE key=?",
+                                (enable_pool_config.HISTORY,)).fetchone()
+                     == ((snapshot,) if previous else None))
+            _require(_queued(db, record["tasks"]) == parked)
+            _require(_claims(db, record["tasks"], record["nodes"]) == settled)
+            _require(_done(db, record["tasks"], set()) == completed)
+            _require(_binding(db, record["tasks"], record["nodes"]) == original)
+            _require(db.execute("SELECT last_seen FROM nodes WHERE id=?", (e.NODE,)).fetchone() == heartbeat)
+            for key in _keys(record["tasks"], record["nodes"]) + [CUT + ticket]:
+                _require(not db.execute("SELECT 1 FROM settings WHERE key=?", (key,)).fetchone())
+            _scope(db, record["tasks"], record["nodes"])
+            _pool_obligations(db)
+            _require(enable_lanes.reconciled(db) is True)
+            if "parent_sha256" in plan:
+                _require(not db.execute("SELECT 1 FROM settings WHERE key=?",
+                                        (RENEWAL + ticket,)).fetchone())
+                _require(_window(db, plan) == window)
+                _require(_window_pins(db, plan, start, queue) == window["pins"])
+            if still_authorized is not None:
+                _require(still_authorized() is True)

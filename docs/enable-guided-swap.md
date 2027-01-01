@@ -87,6 +87,54 @@ delete, revert or restart anything. Both operators must reconcile.
    A stop is not proof nothing changed; a CLI may retry internally even
    though no write is reissued by this tool.
 
+## Optional group start (separate clearance, not the default)
+
+The ordinary watcher still waits for one placement to finish before the next
+request. `tools.enable_exchange.watch_wave` is a separate, operator-only entry
+point. It issues up to five individually acknowledged requests **in order**
+before waiting for the machines to finish provisioning. It does not parallelize
+one model or alter the owner command. There is no built-in transport, deployment
+or automatic fallback. Do not switch methods after an attempt starts.
+
+In addition to all the requirements above:
+
+* Before invitation, `authority.wave_approved(request)` must independently
+  confirm the whole group, fault recovery, capacity and cost limits. Continue
+  checking that authorization for the entire cut. Begin independent intake
+  observation before the first request; reconcile all early events to the
+  final attested boot, instance and operation IDs. No gaps or late attachment.
+* `authority.reserve_wave(scope)` must exclusively and durably reserve all
+  five reviewed bodies, the observer, and any outstanding or late capacity
+  requests, across both modes and restarts. The single fence covers all five.
+  No replanning or second reservation. Never infer budget from the timeout.
+* Along with the normal complete inventory before and after the wave, provide
+  `transport.wave_snapshot(scope, fence)` before every request and after the
+  last. Require one consistent, complete observation of **all** Enable
+  instances, pending operations and the protected journal across all approved
+  zones. Reject foreign, failed, ambiguous or extra resources before reduction.
+  The record has exactly `project`, `anchor`, `complete: true`, `zones` (ordered
+  zone list) and `accepted` (each earlier request in lane order).
+  Sort the regular inventory within each zone by issued lane, not completion
+  time. Any change between snapshot and insertion, including ordinary
+  provisioning progress, requires stopping if the prefix no longer matches.
+  A row has `operation` (the original normalized insert receipt with fresh
+  status), `body_sha256` and `instance` (name, zone, id and status). An
+  independently confirmed pending request may have no visible instance yet:
+  use null only then. Bind the digest to the protected authorized operation,
+  then verify effective settings independently as soon as visible. Do not
+  echo submitted bytes or infer success from local request history.
+* `transport.insert_wave(scope, fence, lane, zone, body, prefix_sha256)`
+  must atomically recheck the exact prefix digest, plan, live authorization,
+  unused target, capacity, deadlines and durable single-use journal before
+  submitting. Recheck at physical dispatch. No automatic retries. Every
+  acceptance must return within 120 seconds of permission verification,
+  strictly before 15 minutes from arming, with the same overall deadline.
+  Stop on uncertainty even if some requests have been accepted.
+* Use `observe` for bounded read-only completion of outstanding operations.
+  The same single 20-minute limit covers all five, including attestation.
+  No admission on partial capacity. The operator must reconcile even a late
+  machine after a timeout; this code cannot cancel, clean up or authorize it.
+
 ## Readiness proof for the initial five workers
 
 Before inviting the administrator, require a trusted, independent intake

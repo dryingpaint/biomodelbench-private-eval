@@ -143,6 +143,10 @@ class Placement:
         except Exception:
             raise ValueError(_STOP) from None  # Suppress transport errors and payloads.
 
+    @staticmethod
+    def interfaces(a, t):
+        return getattr(a, "reserve", None), getattr(t, "insert", None)
+
     def _place(self, r, c, plan):
         wall0, mono0 = self._origin
         prior, previous_tick = time.time(), time.monotonic()
@@ -151,8 +155,9 @@ class Placement:
         entry_offset = previous_tick - prior
         end_tick = previous_tick + _WAVE_SECONDS
         a, t = self.authority, self.transport
-        _require(all(map(callable, (a.approved_zones, a.reserve, a.current, a.ready,
-                                    t.inventory, t.insert, t.observe))))
+        reserve, insert = self.interfaces(a, t)
+        _require(all(map(callable, (a.approved_zones, reserve, a.current, a.ready,
+                                    t.inventory, insert, t.observe))))
         specs, boots = _reviewed(r, plan)
         scope = Scope(r, c, e.PROJECT, e.NODE, e.TASK, ZONES, lanes.digest(specs), PROOF,
                       min(r.expires_at, int(prior) + _WAVE_SECONDS))
@@ -175,7 +180,7 @@ class Placement:
         _require(type(approved) is tuple and all(type(z) is str for z in approved)
                  and approved == r.zones)
         check(admission=True)
-        fence = a.reserve(scope)
+        fence = reserve(scope)
         check(admission=True)
         _require(type(fence) is str and re.fullmatch("[0-9a-f]{32}", fence) and fence != "0" * 32)
 
@@ -184,13 +189,17 @@ class Placement:
             _require(a.current(scope, fence) is True)
             check(admission=admission)
 
-        def call(fn, *args, admission=False):
+        def call(fn, *args, admission=False, confirm_admission=False):
             guard(admission=admission)
             # A subsequent authority callback must not rewrite a prior response.
             result = lanes._loads(json.dumps(fn(scope, fence, *args), allow_nan=False))
-            guard()
+            guard(admission=confirm_admission)
             return result
 
+        return self._dispatch(specs, boots, call, insert)
+
+    def _dispatch(self, specs, boots, call, insert):
+        a, t = self.authority, self.transport
         inventory = dict(project=e.PROJECT, anchor=e.NODE, complete=True,
                          zones={z: [] for z in ZONES}, pending=[])
         receipts = []
@@ -199,7 +208,7 @@ class Placement:
             _require(lanes.digest(call(t.inventory)) == lanes.digest(inventory))
             body, zone = spec["body"], spec["zone"]
             payload = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
-            first = _operation(call(t.insert, spec["lane"], zone, payload,
+            first = _operation(call(insert, spec["lane"], zone, payload,
                                     admission=not receipts), spec)
             _require(first["selfLink"] not in operations)
             operations.add(first["selfLink"])

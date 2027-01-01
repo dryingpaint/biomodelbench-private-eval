@@ -190,6 +190,55 @@ def test_no_live_poll_verifier_no_handoff(exchange):
     assert not f.calls and not f.sent and f.handoff.status(f.store, f.request) == "armed"
 
 
+@pytest.mark.parametrize("failure", [
+    "none", "authorization", "missing", "denied", "truthy", "lost", "inventory", "intake",
+])
+def test_wave_handoff_stays_held_until_five_ready(exchange, failure):
+    from tools import enable_exchange, enable_place_wave
+    from test_enable_place_wave import configure
+
+    f = configure(exchange, enable_place_wave)
+    if failure != "missing":
+        f.wave_approved = lambda r: ({"truthy": 1, "denied": False}.get(failure, r == f.request))
+
+    def handoff():
+        return enable_exchange.watch_wave(f.store, f.request, inbox=f.directory.parent,
+                                          authority=f, transport=f)
+
+    if failure == "none":
+        receipt = handoff()
+        assert receipt.receipt_sha256 == partner.sha(Path(swap.DONE).read_bytes())
+        assert f.handoff.status(f.store, f.request) == "completed"
+        assert f.calls == f.observations == list(range(5))
+        assert f.store.q("SELECT id,status FROM submissions ORDER BY id") == [
+            ("complete", "done"), ("during", "queued"), ("prior", "queued")]
+        assert not f.store.q("SELECT 1 FROM sqlite_master WHERE name=?", (f.handoff._BARRIER,))
+        return
+    if failure in ("authorization", "missing", "denied", "truthy"):
+        if failure == "authorization":
+            f.reserve_wave = None
+        with pytest.raises(ValueError):
+            handoff()
+        assert f.handoff.status(f.store, f.request) == "armed" and not f.sent
+        return
+
+    def disrupt(i):
+        if failure == "lost" and i == 2:
+            raise TimeoutError
+        if failure == "inventory" and i == 3:
+            f.accepted[1]["body_sha256"] = "f" * 64
+
+    f.when_submitted = disrupt
+    if failure == "intake":
+        f.initial_polls = lambda *_: ()
+    with pytest.raises(ValueError):
+        handoff()
+    assert f.calls == list(range({"lost": 3, "inventory": 4, "intake": 5}[failure]))
+    assert f.handoff.status(f.store, f.request) == "placing"
+    assert f.store.q("SELECT 1 FROM sqlite_master WHERE name=?", (f.handoff._BARRIER,))
+    assert not f.store.q("SELECT 1 FROM submissions WHERE status='assigned'")
+
+
 def test_operator_observes_exact_automatic_owner_receipt(exchange):
     f = exchange
     receipt = f.go()

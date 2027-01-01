@@ -91,17 +91,17 @@ def watch(store, request, *, inbox, authority, transport):
     return _watch(store, request, inbox, authority, transport, Placement)
 
 
-def watch_wave(store, request, *, inbox, authority, transport):
+def watch_wave(store, request, *, inbox, authority, transport, _on_polling=None):
     """Separate approval required to overlap provisioning. Never a fallback."""
     from tools.enable_place_wave import WavePlacement
 
     handoff._validate(request)
     approve = getattr(authority, "wave_approved", None)
     _require(callable(approve) and handoff._call(approve, request) is True)
-    return _watch(store, request, inbox, authority, transport, WavePlacement)
+    return _watch(store, request, inbox, authority, transport, WavePlacement, _on_polling)
 
 
-def _watch(store, request, inbox, authority, transport, placement):
+def _watch(store, request, inbox, authority, transport, placement, on_polling=None):
     handoff._validate(request)
     _require(all(callable(getattr(authority, k, None)) for k in (
         "monitoring", "authenticate", "verify_current", "still_authorized", "initial_inventories",
@@ -121,6 +121,11 @@ def _watch(store, request, inbox, authority, transport, placement):
             return _read(directory, FILE)
 
         def poll(r):
+            nonlocal on_polling
+            if on_polling is not None:
+                notify, on_polling = on_polling, None
+                _require(receive(r) is None and handoff.status(store, r) == "polling")
+                _require(notify(r) is True)
             raw = receive(r)
             if raw is None:
                 return None

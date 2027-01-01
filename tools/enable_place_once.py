@@ -13,16 +13,16 @@ from typing import NamedTuple
 from bmb_eval import enable_lanes as lanes, enable_shared as e, sealed_launcher as vm
 from tools import enable_handoff as handoff
 
-SOURCE = "0c476047594679963d8639f250d5460c294c11cc"
-IMAGE = "sha256:b329369fd9952af94bc91c31886da3fb2c44c8744440e198bdf045b8fbe1a1ac"
-PROOF = "86ffdd4379ac108116b60c67f554a15fa870980755f94c0309ac174cbf6cb3c6"
+SOURCE = "ad0b6ae7c88a56b55a466f44d3130f17354aa13e"
+IMAGE = "sha256:87bc4b94b95056c86a2d54145210c95847560c148252a8dfef8327bee25f62fc"
+PROOF = "bc0721ed0c1d01ea1e88e89bffd24458696f0ab5c8040cca9478593ee296f492"
 # Review fence independent of plan generation. Only four per-cut values vary.
 # Pins include the image, Enable pointers, TDX, H100, secure boot, restricted
 # network, workload account, duration, disk, tmpfs, idle policy and metadata.
 _TEMPLATES = {
-    "us-central1-a": "c4603b275141d53094084abf355b96b6dc64ad2c7a5e4a822d6e2f5dfc17cf84",
-    "us-east5-a": "1cc1255020e02bc04511991a995407d5cae062da1b9806f46d6349a7e2721e5f",
-    "europe-west4-c": "95b63bfd5a857d90144a483fc0bebd4c594d4a2c5ca91f83c9ea98ba0888e013",
+    "us-central1-a": "82dbb5b58d49c0b1aac5b527bb685be4cb3c35b951398f303fbe0d8ec4446f0f",
+    "us-east5-a": "24d2a33c710e25ccdaec21e86308f4b853d4bd13fbe68b3c6e68d6a2555e33ba",
+    "europe-west4-c": "f9617dbeaf0466516a24c5f8b1761b0b07ae39bce3ed6f283af7a42dd84af90b",
 }
 ZONES = tuple(_TEMPLATES)
 # One shared horizon, not five serial 20-minute Flex waits. The first worker

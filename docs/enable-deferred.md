@@ -5,20 +5,21 @@ approval. No daemon, job, endpoint, signer, service account, cloud adapter,
 budget or default authority is added. Do not run the existing interactive swap
 early: the original worker can still need its old approval to finish and save.
 
-The supervised replacement code in this source tree does not make the
-current signed worker renewable. The request and owner helper still select
-the original finite release. To support repeated waves, qualify the same
-renewable image from the first installation, with matching independently
-reviewed owner and operator tooling. Do not reuse the finite command.
+This request is bound to the [signed candidate](enable-guided-swap.md)
+for the first installation only (`initial-renewable-capable-validation`).
+The old build cannot be renewed. Do not reuse earlier approvals, commands or
+receipts. A signature proves the build's origin, not production readiness,
+permission for the switch or permission for a later generation.
 
 ## What the requester sees
 
-After Enable has independently provisioned the reviewed request file and
-the authenticated local channel below, the intended one-line request is:
-
-```
-python3 -ISB "$HOME/.bmb-enable/request.py"
-```
+This is an alternative to the live administrator window, not an additional
+command to run. First provision the authenticated channel described below
+and independently verify `deploy/confidential/enable/request.py` at
+`fe8bfe5cedc474f4a7bfa69058c21b7553b723e6`, SHA-256
+`920a5f5d324345a7ce166d90a5cf234b3cee0d2b377043078ce145528446b217`.
+Without both, do not issue a request. A request always requires interactive
+confirmation; it never changes access.
 
 Use the foreground terminal and confirm the displayed scope. Close it after
 **Request recorded**. The request expires in 24 hours; the last hour is
@@ -36,7 +37,8 @@ remove its interactive confirmation or delegate its authority.
 ## Required integration (not provided by local files)
 
 1. **Owner side.** Enable pins an independently reviewed copy of
-   `deploy/confidential/enable/request.py` in the above trusted location
+   `deploy/confidential/enable/request.py` in a trusted owner-controlled
+   location separate from the request mailbox
    (Python 3.11+, ordinary non-root macOS/Linux user). Provision a dedicated
    private 0700 `~/.bmb-enable-request` containing only a 0600
    `channel.json` in the exact format of `request._session`. Supply a

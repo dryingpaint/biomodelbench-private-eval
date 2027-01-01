@@ -89,6 +89,10 @@ To run pilot jobs also specify an operator-approved, **separate**
 account. Neither manual nor automatic pilot launches fall back to the default
 hub project's GPU. Without dedicated compute the pilot cannot run evaluations.
 
+**Legacy single-worker instructions only.** For the separate five-worker
+candidate see the [supervised v7 procedure](../../docs/enable-guided-swap.md).
+Do not combine it with the v6 switch or idle override below.
+
 **Existing Enable v6 enrollment only:** once this launcher is deployed, run
 `PROJECT=biomodelbench deploy/gcp/hub enable-shared-scoring check` to check the
 registered binding without changing it. After the synthetic H100 scoring test
@@ -125,6 +129,8 @@ the node), or fixed-vector outputs guaranteed to exceed the task budget.
 Confirm inference, compressor scratch, memory, scorer timeout and prediction
 limits separately: a successful upload is not a successful evaluation.
 
+**Single-worker idle setting only.** The reviewed five-worker templates
+require 2,700 seconds. Do not change them using this override.
 For repeated submissions to the approved shared Enable worker, an operator can
 opt in to a longer idle window on the Hub service with `BMB_ENABLE_IDLE_EXIT_S`
 (whole seconds, e.g. `28800` for 8 hours). Leave it unset unless extra idle GPU

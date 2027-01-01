@@ -33,7 +33,7 @@ def test_narrow_request(monkeypatch):
         schema="enable-cutover-request/v1", action="request-only", nonce=doc["nonce"],
         issued_at=NOW, expires_at=NOW + 86400, project=approve.PROJECT,
         provider=approve.POOL + "/providers/attestation", task=e.TASK, node=e.NODE,
-        v7_package_sha256=e.V7_PACKAGE_SHA256, slots=5, mode="initial-finite-validation",
+        v7_package_sha256=e.V7_PACKAGE_SHA256, slots=5, mode="initial-renewable-capable-validation",
         intake="preserve-client-uploads-v2",
         from_digest=e.DIGEST, source=swap.SOURCE, digest=swap.DIGEST, provenance_sha256=swap.PROOF,
     ))

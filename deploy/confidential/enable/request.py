@@ -24,9 +24,9 @@ TASK = "he_cell_protein_v1"
 NODE = "node_0fa3c7695885"
 V7 = "daea50597cb964184d67bcb9dc2063b859ea5ca3e3df5cbf6fa7d7b6231f6b86"
 OLD = "sha256:34b18861fe731d994b4efc88ea82040154ce7209674bb9e7701785ce52e8d518"
-SOURCE = "0c476047594679963d8639f250d5460c294c11cc"
-DIGEST = "sha256:b329369fd9952af94bc91c31886da3fb2c44c8744440e198bdf045b8fbe1a1ac"
-PROOF = "86ffdd4379ac108116b60c67f554a15fa870980755f94c0309ac174cbf6cb3c6"
+SOURCE = "ad0b6ae7c88a56b55a466f44d3130f17354aa13e"
+DIGEST = "sha256:87bc4b94b95056c86a2d54145210c95847560c148252a8dfef8327bee25f62fc"
+PROOF = "bc0721ed0c1d01ea1e88e89bffd24458696f0ab5c8040cca9478593ee296f492"
 TTL = 86400
 
 
@@ -48,7 +48,7 @@ def _request(nonce, issued_at):
     return _wire(schema="enable-cutover-request/v1", action="request-only",
                  nonce=nonce, issued_at=issued_at, expires_at=issued_at + TTL,
                  project=PROJECT, provider=PROVIDER, task=TASK, node=NODE,
-                 v7_package_sha256=V7, slots=5, mode="initial-finite-validation",
+                 v7_package_sha256=V7, slots=5, mode="initial-renewable-capable-validation",
                  intake="preserve-client-uploads-v2",
                  from_digest=OLD, source=SOURCE, digest=DIGEST, provenance_sha256=PROOF)
 

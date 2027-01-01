@@ -18,9 +18,9 @@ from bmb_eval import enable_arrivals, enable_once
 from bmb_eval import enable_pool_config as pool, enable_shared as e, scorer_drain as cut
 
 # One reviewed source/image/provenance only; no caller override.
-SOURCE = "0c476047594679963d8639f250d5460c294c11cc"
-DIGEST = "sha256:b329369fd9952af94bc91c31886da3fb2c44c8744440e198bdf045b8fbe1a1ac"
-PROOF = "86ffdd4379ac108116b60c67f554a15fa870980755f94c0309ac174cbf6cb3c6"
+SOURCE = "ad0b6ae7c88a56b55a466f44d3130f17354aa13e"
+DIGEST = "sha256:87bc4b94b95056c86a2d54145210c95847560c148252a8dfef8327bee25f62fc"
+PROOF = "bc0721ed0c1d01ea1e88e89bffd24458696f0ab5c8040cca9478593ee296f492"
 
 
 class Request(NamedTuple):

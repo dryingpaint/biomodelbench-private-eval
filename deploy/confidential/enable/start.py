@@ -18,18 +18,18 @@ import time
 import types
 
 
-COMMIT = "58c44fb649ac05265c4d576204b7904e8a6daa85"
+COMMIT = "fe8bfe5cedc474f4a7bfa69058c21b7553b723e6"
 CODE = {
     "approve.py": "af83d5d099ed1083dc08702af2a0e0dd76fb65da9829e07d63fe8605dc4e778b",
     "observe.py": "ce044d1f1c07a7d4e3f63c4d293a31966717752e98a5d577e58954f2eb7d9aea",
     "verify_build.py": "d518db6f6047eb457330ff68a6c0cbb585fd565de865efe6c329048af3704a0e",
-    "swap.py": "123af0053b421475360b3387750127a7899e55e0c2c03fd25f080e9891038e6b",
+    "swap.py": "b9d09673c15a2ddd45b08b802a42c623a03e9b97cbb229acff17cdabf76030fe",
 }
 MANIFEST = "enable-pool-v1.json"
 DATA = {MANIFEST: 1024, "review.json": 16384, "retirement.json": 16384,
         "readiness.json": 16384, "provenance.json": 65536}
-PROOF = "86ffdd4379ac108116b60c67f554a15fa870980755f94c0309ac174cbf6cb3c6"
-DIGEST = "sha256:b329369fd9952af94bc91c31886da3fb2c44c8744440e198bdf045b8fbe1a1ac"
+PROOF = "bc0721ed0c1d01ea1e88e89bffd24458696f0ab5c8040cca9478593ee296f492"
+DIGEST = "sha256:87bc4b94b95056c86a2d54145210c95847560c148252a8dfef8327bee25f62fc"
 RECEIPT = "swap-completion.json"
 
 

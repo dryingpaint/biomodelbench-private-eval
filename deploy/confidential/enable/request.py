@@ -94,7 +94,23 @@ def _session(path, folder):
     anchor = os.fstat(folder)
     _require(os.path.samestat(anchor, path.lstat()) and anchor.st_uid == os.geteuid()
              and stat.S_IMODE(anchor.st_mode) == 0o700)
-    raw = _read(folder, "channel.json")
+    # An approved transport refreshes this one file by atomic replacement.
+    # A rotation that races the read can be sampled once more. Never retry
+    # a missing file, a malformed heartbeat or a change in place.
+    def anchor_file():
+        st = os.stat("channel.json", dir_fd=folder, follow_symlinks=False)
+        _require(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid()
+                 and stat.S_IMODE(st.st_mode) == 0o600 and st.st_nlink == 1
+                 and 0 < st.st_size <= 1024)
+        return st
+
+    before = anchor_file()
+    try:
+        raw = _read(folder, "channel.json", expected=before)
+    except ValueError:
+        after = anchor_file()
+        _require(not os.path.samestat(before, after))
+        raw = _read(folder, "channel.json", expected=after)
     doc = json.loads(raw.decode("ascii"))
     _require(type(doc) is dict)
     session, stamp = doc.get("session"), doc.get("checked_at")
@@ -124,15 +140,19 @@ def _confirm():
     return answer == challenge
 
 
-def _submit(path, folder):
+def _submit(path, folder, *, standby=None):
     session, stamp = _session(path, folder)
 
     def current():
         nonlocal stamp
         active, checked = _session(path, folder)
         _require(active == session and checked >= stamp)
+        if standby is not None:
+            _require(standby(active, checked) is True)
         stamp = checked
 
+    if standby is not None:
+        current()
     _require(set(os.listdir(folder)) == {"channel.json"} and _confirm() is True)
     raw = issue()
     doc = parse(raw)
@@ -167,7 +187,9 @@ def _submit(path, folder):
             _require(_read(folder, name, links=2, expected=written) == raw)
         current()
         _require(0 < deadline - time.monotonic() <= 5)
-        return
+        # The optional foreground flow continues with the exact acknowledged
+        # request. The standalone CLI still ends here, without approving it.
+        return session, stamp, raw
     raise TimeoutError
 
 

@@ -24,6 +24,9 @@ from tools.enable_place_wave import WavePlacement
 
 _PREFIX = "enable_deferred:v1:"
 _STOP = "Enable transition unconfirmed. Reconcile before any further action."
+# The terminal stops accepting offers an hour before expiry. Leave time to
+# enter polling, stage the packet and actually deliver it before that cutoff.
+_DELIVERY_MARGIN = 120
 
 
 def _require(ok):
@@ -160,7 +163,8 @@ def _admit(store, raw, *, authority, prepare):
             now = time.time()
             age = time.monotonic() - tick
             # Leave a full handoff window, not a lease that expires mid-cut.
-            _require(event["issued_at"] <= previous <= now < event["expires_at"] - 3600
+            _require(event["issued_at"] <= previous <= now
+                     < event["expires_at"] - 3600 - _DELIVERY_MARGIN
                      and prior_tick <= age < 30 and abs(now - wall - age) < 3)
             previous, prior_tick = now, age
             return now
@@ -279,7 +283,9 @@ def on_ready(store, raw, *, change, authority, transport, inbox, outbox):
             config = handoff._validate(r)
             placement._reviewed(r, enable_placement._specifications(config, r.zones))
             issued = relay._verify(r, packet)
-            _require(now - 30 <= issued <= now and r.expires_at > now + 2100)
+            event = request.parse(raw)
+            _require(max(now - 30, event["issued_at"]) <= issued <= now
+                     and now + 2100 < r.expires_at <= event["expires_at"])
             directory = _empty(inbox, ticket)
             check_target(ticket)
             proposal.guard()

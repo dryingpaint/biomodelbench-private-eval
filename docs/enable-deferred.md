@@ -13,6 +13,10 @@ permission for the switch or permission for a later generation.
 
 ## What the requester sees
 
+If the requesting administrator will personally confirm the change later
+in the same terminal, use the separate [foreground route](enable-foreground.md).
+The close-after-recording instructions below are **only** for request-only mode.
+
 This is an alternative to the live administrator window, not an additional
 command to run. First provision the authenticated channel described below
 and independently verify `deploy/confidential/enable/request.py` at
@@ -22,9 +26,10 @@ Without both, do not issue a request. A request always requires interactive
 confirmation; it never changes access.
 
 Use the foreground terminal and confirm the displayed scope. Close it after
-**Request recorded**. The request expires in 24 hours; the last hour is
-reserved for completing a switch. No ZIP, data copy or cloud login is sent
-to BMB. If confirmation is missing, the service might already have accepted
+**Request recorded**. The request expires in 24 hours; keep the last hour
+for completing a switch and the preceding 120 seconds for delivery.
+No ZIP, data copy or cloud login is sent to BMB. If confirmation is
+missing, the service might already have accepted
 the request. **Do not rerun it.** Reconcile using the original record.
 
 This workflow is for a *single* initial transition on Google Cloud. It does
@@ -90,8 +95,9 @@ and provider are different authorities, not interchangeable credentials.
   `current(raw, binding)` locally confirms this lease through commit.
 - `frozen_plan(raw, binding, ticket)` returns the canonical five-worker
   manifest. `review(raw, binding, ticket, fingerprint)` returns the five
-  reviewed records and approved zones; explicitly include the deferred
-  intake policy in review. Provision an empty private per-ticket inbox
+  reviewed records and approved zones. Require a fresh review issued no
+  earlier than this request, expiring no later than the request. Include
+  the deferred intake policy in review. Provision an empty private per-ticket inbox
   and a separate private outbox. Bind the exact plans and the fresh checks
   with `bind(raw, binding, request)`. This is provisional only: no cloud
   operations. `abandon(raw, binding, ticket)` must disarm a superseded

@@ -12,6 +12,7 @@ import pytest
 from bmb_eval import enable_once, enable_placement, enable_pool_config as pool, enable_shared as e
 from bmb_eval import scorer_drain as cut, sealed_launcher as vm
 from bmb_eval.hub import HubStore
+from test_enable_handoff import fake_polls
 import test_enable_partner as partner
 from test_enable_partner import evidence, observer, offline, record  # noqa: F401
 from test_enable_pool_release import insert
@@ -52,6 +53,7 @@ def exchange(owner, tmp_path, monkeypatch):  # noqa: F811
     owner.prompts[0] = partner.sha(review.read_bytes())
 
     f = Fixture()
+    f.owner = owner
     f.calls, f.revoked, f.config = [], False, cfg
     f.zones = tuple(place.ZONES[i % len(place.ZONES)] for i in range(5))
     f.snapshot = dict(project=e.PROJECT, anchor=e.NODE, complete=True,
@@ -67,6 +69,7 @@ def exchange(owner, tmp_path, monkeypatch):  # noqa: F811
     f.validate = lambda raw: raw
     f.monitoring = lambda r: r == f.request and not f.revoked
     f.still_authorized = lambda r, c, phase: f.monitoring(r)
+    f.initial_polls = lambda r, c: fake_polls(op, s, r, c)
     f.authenticate = lambda r, raw: (f.authorize and f.monitoring(r)
                                      and raw == Path(swap.DONE).read_bytes())
     f.initial_inventories = lambda r, c: dict(
@@ -113,6 +116,78 @@ def exchange(owner, tmp_path, monkeypatch):  # noqa: F811
                        expires_at=json.loads(review.read_bytes())["expires_at"], zones=f.zones)
     f.go = lambda: bridge.watch(s, f.request, inbox=f.directory.parent, authority=f, transport=f)
     return f
+
+
+@pytest.mark.parametrize("case", [
+    "gpu", "disk", "unavailable", "other-generation", "other-worker", "other-owner",
+    "same-poll", "typo", "early", "timeout", "future", "stale", "number", "incomplete",
+    "lost", "after-fresh-hello", "escapes-at-commit",
+    "no-busy", "bad-busy", "double-busy", "wrong-busy-type", "slow-poll-read",
+])
+def test_five_heartbeats_require_five_actual_ready_polls(exchange, case):
+    f = exchange
+    previous = f.initial_polls
+
+    def observed(r, c):
+        if case == "slow-poll-read":
+            f.owner.elapsed += 30
+        reports = previous(r, c)
+        assert len(reports) == 5
+        if case in ("gpu", "disk"):
+            return reports[:-1]  # Last worker did not get past its local checks.
+        if case == "lost":
+            raise TimeoutError
+        one = reports[-1]
+        change = {
+            "unavailable": dict(status=503),
+            "no-busy": dict(busy_headers=()),
+            "bad-busy": dict(busy_headers=("yes",)),
+            "double-busy": dict(busy_headers=("0", "0")),
+            "wrong-busy-type": dict(busy_headers=(0,)),
+            "other-generation": dict(ticket="9" * 32),
+            "other-worker": dict(boot=reports[0].boot),
+            "other-owner": dict(receipt_sha256="8" * 64),
+            "same-poll": dict(poll=reports[0].poll),
+            "typo": dict(poll="not a poll"),
+            "early": dict(requested_at=one.hello_at - 1),
+            "timeout": dict(returned_at=one.requested_at - 1),
+            "future": dict(returned_at=one.returned_at + 1),
+            "stale": dict(hello_at=one.hello_at - 30, requested_at=one.requested_at - 30),
+            "number": dict(status=204.0), "incomplete": dict(lane=True),
+        }
+        if case == "after-fresh-hello":
+            f.owner.elapsed += 1
+            f.store.q("UPDATE enable_lane_hello SET seen=seen+1 WHERE lane=4")
+        return reports[:-1] + (one._replace(**change.get(case, {})),)
+
+    approved = f.still_authorized
+
+    def lease(r, c, phase):
+        if case == "escapes-at-commit" and phase == "ready":
+            # Advance on final guard, after the earlier fresh observation.
+            lease.calls += 1
+            if lease.calls == 2:
+                f.owner.elapsed += 30
+        return approved(r, c, phase)
+
+    lease.calls = 0
+    f.still_authorized, f.initial_polls = lease, observed
+    with pytest.raises(ValueError):
+        f.go()
+    if case == "escapes-at-commit":
+        assert lease.calls == 2
+    assert f.calls == list(range(5))
+    assert f.store.q("SELECT COUNT(*) FROM enable_lane_hello WHERE accepting=1") == [(5,)]
+    assert f.store.q("SELECT 1 FROM sqlite_master WHERE name=?", (f.handoff._BARRIER,))
+    assert not f.store.q("SELECT 1 FROM submissions WHERE status='assigned'")
+
+
+def test_no_live_poll_verifier_no_handoff(exchange):
+    f = exchange
+    del f.initial_polls
+    with pytest.raises(ValueError):
+        f.go()
+    assert not f.calls and not f.sent and f.handoff.status(f.store, f.request) == "armed"
 
 
 def test_operator_observes_exact_automatic_owner_receipt(exchange):

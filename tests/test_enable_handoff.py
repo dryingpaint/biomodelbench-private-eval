@@ -69,9 +69,21 @@ def ready(s, r):
     return tuple(json.loads(r.config)["boots"])
 
 
+def fake_polls(module, store, request, completion):
+    """Synthetic only. The real operator must observe successful worker GETs."""
+    boots = json.loads(request.config)["boots"]
+    now = module.time.time()
+    return tuple(module.Intake(request.ticket, request.manifest_sha256,
+                               completion.receipt_sha256, i, boots[i], f"{600 + i:032x}",
+                               seen, now, now, 204, (str(i % 2),))
+                 for i, seen in store.q("SELECT lane,seen FROM enable_lane_hello ORDER BY lane")
+                 if 0 <= i < 5)
+
+
 def callbacks(s, **overrides):
     # Do not supply any of these synthetic doubles to a real operator.
     return dict(dict(zones=ZONES, poll_completion=proof, verify_current=lambda *args: True,
+                     initial_polls=lambda r, c: fake_polls(op, s, r, c),
                      still_authorized=lambda *args: True,
                      place_once=lambda r, c, plan: ready(s, r)), **overrides)
 

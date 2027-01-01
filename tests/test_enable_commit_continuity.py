@@ -126,6 +126,67 @@ def test_unrelated_family_keeps_individual_child_behavior(api):
     assert api.states(sid) == {"other": "queued", "third": "uploading"}
 
 
+@pytest.mark.parametrize("agent", AGENTS)
+def test_unrelated_family_can_still_complete_after_an_enable_upload(api, agent):
+    api.store.q("UPDATE agents SET eval_budget=10 WHERE name=?", (agent,))
+    pending = api.submit(agent, ENABLE)
+    sid = api.submit(agent, "legacy")
+    assert api.commit(agent, f"{sid}-third")[0] == 202
+    assert api.commit(agent, sid)[0] == 202
+    assert api.states(sid) == {"other": "queued", "third": "queued"}
+    assert api.states(pending) == {ENABLE: "uploading"}
+    assert api.store.budget(agent) == (10, 1)
+
+
+@pytest.mark.parametrize("agent", AGENTS)
+@pytest.mark.parametrize("route", ["other", "legacy"])
+def test_duplicate_commit_on_other_dataset_does_not_exhaust_same_id(api, agent, route):
+    pending = api.submit(agent, ENABLE)
+    sid = api.submit(agent, route)
+    first = api.during_listing(agent, sid)
+    assert api.commit(agent, sid) == (200, {"submission_id": sid, "status": "pending"})
+    assert first[0][0] == 202
+    assert api.states(pending) == {ENABLE: "uploading"}
+    assert api.store.budget(agent) == (1, 1)
+
+
+@pytest.mark.parametrize("route", [ENABLE, "family"])
+def test_cleanup_before_manifest_read_never_accepts_a_missing_plan(api, monkeypatch, route):
+    agent = AGENTS[0]
+    sid = api.submit(agent, route)
+    budget = api.store.budget
+
+    def expire(name):
+        monkeypatch.setattr(api.store, "budget", budget)
+        assert api.store.drop_abandoned(now=hub.time.time() + hub.ABANDON_S + 1) > 0
+        return budget(name)
+
+    monkeypatch.setattr(api.store, "budget", expire)
+    assert api.commit(agent, sid)[0] == 404
+    assert api.store.budget(agent) == (1, 0)
+
+
+@pytest.mark.parametrize("task", ["other", ENABLE])
+@pytest.mark.parametrize("state", ["assigned", "done"])
+def test_accepted_child_can_advance_during_acknowledgment(api, monkeypatch, task, state):
+    agent = AGENTS[0]
+    sid = api.submit(agent, "family")
+    assert api.commit(agent, sid)[0] == 202
+    child = f"{sid}-{task}"
+    query = api.store.q
+
+    def advance(sql, args=(), one=False):
+        if sql == hub._COMMIT_ROWS and args[0] == sid:
+            monkeypatch.setattr(api.store, "q", query)
+            query("UPDATE submissions SET status=?, node_id='running', assigned=5, result=? WHERE id=?",
+                  (state, "{}" if state == "done" else None, child))
+        return query(sql, args, one)
+
+    monkeypatch.setattr(api.store, "q", advance)
+    assert api.commit(agent, child) == (200, {"submission_id": child, "status": hub._public_status(state)})
+    assert api.states(sid)[task] == state
+
+
 def test_staged_owner_revalidated_under_lock(api, monkeypatch):
     agent = AGENTS[2]
     sid = api.submit(agent, "family")
@@ -285,6 +346,7 @@ def test_preexisting_partial_family_is_never_repaired_or_acknowledged(api, accep
                 ("registered" if final else "queued", sid, accepted))
     before = api.states(sid)
     assert api.commit(agent, sid)[0] == 409
+    assert api.commit(agent, f"{sid}-{accepted}")[0] == 409
     assert api.states(sid) == before
 
 

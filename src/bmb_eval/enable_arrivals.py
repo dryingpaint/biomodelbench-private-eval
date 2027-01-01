@@ -106,7 +106,7 @@ def observe(db, ticket):
     return states
 
 
-def _client_proof(db, sid, *, settled=False, peers=False):
+def _client_proof(db, sid, *, settled=False, peers=False, legacy_group=False):
     """Bind all children of one Hub plan, never file contents or upload links."""
     row = db.execute(
         "SELECT s.group_id,s.agent,s.manifest_id,s.created,s.status,m.manifest "
@@ -118,7 +118,10 @@ def _client_proof(db, sid, *, settled=False, peers=False):
     group, agent, mid, created, state, manifest = row
     _require(manifest_id(json.loads(manifest)) == mid)
     root = sid if group is None else group
-    _require(type(root) is str and re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}", root))
+    if legacy_group:
+        _require(settled and type(group) is str and re.fullmatch(r"[\w-]{1,128}", group, re.ASCII))
+    else:
+        _require(type(root) is str and re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}", root))
     children = db.execute(
         "SELECT id,task,group_id,agent,manifest_id,created,status,kind,split,node_id,assigned,result "
         "FROM submissions WHERE id=? OR group_id=? ORDER BY id", (root, root),
@@ -204,6 +207,10 @@ def pending(db, states):
             _require(pins[sid] == _client_proof(db, sid, settled=state not in _PENDING, peers=True))
         elif state in _PENDING:
             unresolved = True
+        elif db.execute("SELECT 1 FROM submissions WHERE id=? AND group_id IS NOT NULL", (sid,)).fetchone():
+            # A legacy writer could have committed only the Enable child.
+            # Never count an unverified family as a continuing client upload.
+            _client_proof(db, sid, settled=True, peers=True, legacy_group=True)
     return unresolved
 
 

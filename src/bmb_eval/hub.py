@@ -1832,19 +1832,26 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 return self._err(404, "not_found", "No such submission.")
             row = original[0]
             enable = any(r[3] == enable_shared.TASK for r in original)
+            group = row[2]
+            if group is not None and group != sid:
+                siblings = store.q(_COMMIT_ROWS, (group, group, agent))
+                if enable or any(r[3] == enable_shared.TASK for r in siblings):
+                    if row[0] in ("uploading", "uploading_final"):
+                        return self._err(409, "family_commit_required", "Commit the family submission id.")
+                    # Progress on a fully accepted child is normal between reads.
+                    # Match its immutable identity and acknowledge the newer state.
+                    current = [r for r in siblings if r[1:-1] == row[1:-1]]
+                    states = {r[0] for r in siblings} | {row[0]}
+                    if (len(current) != 1 or
+                            not (states == {"registered"} or states <= {"queued", "assigned", "done"})):
+                        return self._err(409, "family_incomplete", "Family is only partly committed.")
+                    row = current[0]
             if enable and len({r[0] for r in original}) > 1:
                 if all(r[0] in ("queued", "assigned", "done") for r in original):
                     return self._send(200, {"submission_id": sid, "status": "pending"})
                 return self._err(409, "family_incomplete", "Family is only partly committed.")
             if row[0] not in ("uploading", "uploading_final"):
                 return self._send(200, {"submission_id": sid, "status": _public_status(row[0])})
-            # Use original upload rows, not today's enrollment. Neither Enable nor
-            # a sibling may independently spend the group's one validation slot.
-            group = row[2]
-            if group is not None and group != sid and (enable or store.q(
-                    "SELECT 1 FROM submissions WHERE group_id=? AND agent=? AND task=? LIMIT 1",
-                    (group, agent, enable_shared.TASK), one=True)):
-                return self._err(409, "family_commit_required", "Commit the family submission id.")
             final = row[0] == "uploading_final"
             scoped = finish_reuse.eligible(agent)
             if not final and not scoped and not enable and not self._budget_left(agent):
@@ -1861,7 +1868,18 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                             with store._conn() as db:
                                 _check_enable_commit(db, agent, sid, original)
                         return self._err(429, "budget_exhausted", "This attempt has used its evaluation.")
-                missing = missing_blobs(blobs, owner, store.manifest(row[1])["files"])
+                if enable:
+                    # Normal abandonment may prune the manifest between the
+                    # initial lookup and this read. Never accept a lost plan.
+                    saved = store.q("SELECT manifest FROM manifests WHERE id=?", (row[1],), one=True)
+                    if saved is None:
+                        if not store.q(_COMMIT_ROWS, (sid, sid, agent)):
+                            return self._err(404, "not_found", "No such submission.")
+                        raise finish_reuse.Refused()
+                    manifest = json.loads(saved[0])
+                else:
+                    manifest = store.manifest(row[1])
+                missing = missing_blobs(blobs, owner, manifest["files"])
                 with store.tx() as db:
                     if owner != agent and owner != finish_reuse.for_commit(db, agent, key, sid, row[1], row[0]):
                         raise finish_reuse.Refused()
@@ -1877,13 +1895,18 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                     shared = enable or (not final and db.execute(
                         "SELECT 1 FROM submissions WHERE agent=? AND split='validation' AND task=? LIMIT 1",
                         (agent, enable_shared.TASK)).fetchone())
-                    if shared:
-                        _check_enable_commit(db, agent, sid, original)
+                    # Only Enable families have the whole-group commit contract.
+                    # A legacy route may already have accepted just one child.
                     if enable:
+                        _check_enable_commit(db, agent, sid, original)
                         enable_arrivals.check_commit(db, sid)
                     if shared and not final:
                         cap, used = db.execute(_BUDGET, (agent,)).fetchone()
                         exhausted = exhausted or (cap is not None and used >= cap)
+                        if exhausted and not enable and all(r[0] == "uploading" for r in original):
+                            # A concurrent commit of this same legacy request
+                            # may itself account for the last shared slot.
+                            _check_enable_commit(db, agent, sid, original)
                     if not missing and not exhausted:
                         target = "registered" if final else "queued"
                         changed = db.execute("UPDATE submissions SET status=? WHERE (id=? OR group_id=?) "

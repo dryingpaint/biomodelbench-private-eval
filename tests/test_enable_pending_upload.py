@@ -223,6 +223,22 @@ def test_only_real_peer_requeue_shapes_can_proceed(event, client, task, stamp, n
 
 
 @pytest.mark.parametrize("final", [True, False])
+def test_unmarked_family_must_also_settle_together(event, client, final):
+    f, s = event, event.store
+    old = f.arrive
+
+    def partial():
+        old()
+        s.add_submission("previous", [e.TASK, "peer"], "client", _bundle()[0], True, final)
+        s.q("UPDATE submissions SET status=? WHERE id=?",
+            ("registered" if final else "queued", "previous-" + e.TASK))
+
+    f.arrive = partial
+    refused(f)
+    assert not s.q("SELECT 1 FROM enable_lane_claims")
+
+
+@pytest.mark.parametrize("final", [True, False])
 def test_activation_rejects_a_partial_commit(event, client, final):
     f, s = event, event.store
     old = f.arrive

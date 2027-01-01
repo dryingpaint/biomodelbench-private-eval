@@ -40,6 +40,41 @@ class Completion(NamedTuple):
     receipt_sha256: str
 
 
+class Intake(NamedTuple):
+    """Reduced observation from the approved live verifier. Never a request body."""
+    ticket: str
+    manifest_sha256: str
+    receipt_sha256: str
+    lane: int
+    boot: str
+    poll: str
+    hello_at: float
+    requested_at: float
+    returned_at: float
+    status: int
+    busy_headers: tuple[str, ...]
+
+
+def _intake(request, completion, observed, started, now):
+    """All five must have actually asked for work since their latest HELLO."""
+    boots = _validate(request)["boots"]
+    _require(type(observed) is tuple and len(observed) == len(boots) == 5)
+    used = {request.ticket, *boots, "0" * 32}
+    for lane, (boot, item) in enumerate(zip(boots, observed, strict=True)):
+        _require(type(item) is Intake and type(item.lane) is int and item.lane == lane)
+        _require(all(type(x) is str for x in item[:3] + item[4:6]))
+        _require(item[:3] == (request.ticket, request.manifest_sha256, completion.receipt_sha256))
+        _require(item.boot == boot and cut._valid_ticket(item.poll) and item.poll not in used)
+        used.add(item.poll)
+        _require(type(item.status) is int and item.status == 204)
+        _require(type(item.busy_headers) is tuple and len(item.busy_headers) == 1
+                 and type(item.busy_headers[0]) is str and item.busy_headers[0] in ("0", "1"))
+        _require(all(type(x) in (int, float) for x in item[6:9]))
+        _require(started <= item.hello_at <= item.requested_at <= item.returned_at <= now)
+        _require(item.hello_at > now - 120 and item.requested_at > now - 30)
+    return tuple(item.hello_at for item in observed)
+
+
 def _require(ok):
     if not ok:
         raise ValueError("Enable handoff not confirmed. Preserve the hold and reconcile.")
@@ -273,8 +308,15 @@ def _ready_tx(release, verify, guard, started):
 
 
 def run(store, request, *, zones, poll_completion, verify_current, still_authorized, place_once,
-        max_polls=180, poll_seconds=5):
+        initial_polls, max_polls=180, poll_seconds=5):
     """Consume an armed request exactly once, or stop for operator reconciliation.
+
+    initial_polls(request, completion) must independently verify a post-HELLO
+    admission check and a completed, empty GET /v1/node/next from each approved
+    worker, including its single accepted X-BMB-Enable-Busy header, while
+    assignments are held. Return exactly five Intake observations
+    in lane order, from the same observer clock and the current boot and cut.
+    Never solicit a poll, infer one from a heartbeat or replay a request.
 
     All callbacks are trusted operator interfaces, explicitly supplied. They
     must honor the deadline and bound their own I/O. Only a pending poll (None)
@@ -302,7 +344,8 @@ def run(store, request, *, zones, poll_completion, verify_current, still_authori
     r = request
     config = _validate(r)
     _require(_zones(zones) == r.zones)
-    _require(all(map(callable, (poll_completion, verify_current, still_authorized, place_once))))
+    _require(all(map(callable, (poll_completion, verify_current, still_authorized,
+                                place_once, initial_polls))))
     _require(type(max_polls) is int and 1 <= max_polls <= 180
              and type(poll_seconds) is int and 1 <= poll_seconds <= 30)
     previous = time.time()
@@ -344,9 +387,16 @@ def run(store, request, *, zones, poll_completion, verify_current, still_authori
         _require(_call(still_authorized, r, c, phase) is True)
         check(phase)
 
+    observed = None
+
     def verify(phase):
+        nonlocal observed
         check(phase)
         _require(_call(verify_current, r, c, phase) is True)
+        if phase == "ready":
+            # Only the independent observer does I/O; never under Hub locks.
+            observed = _call(initial_polls, r, c)
+            _intake(r, c, observed, started, now(admission=False))
         guard(phase)
 
     verify("completion")
@@ -394,6 +444,9 @@ def run(store, request, *, zones, poll_completion, verify_current, still_authori
         _advance(db, r, "placing", "completed", c)
         db.execute("DROP TRIGGER " + _BARRIER)
         guard("ready")
-        _require(now(admission=False) - min(row[2] for row in rows) <= 120)
+        # A newer HELLO requires another observed poll. Check age at commit
+        # after the final local lease check, not only at first observation.
+        _require(tuple(row[2] for row in rows) ==
+                 _intake(r, c, observed, started, now(admission=False)))
     _require(status(store, r) == "completed")
     return c

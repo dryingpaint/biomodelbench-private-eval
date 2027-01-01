@@ -74,6 +74,8 @@ delete, revert or restart anything. Both operators must reconcile.
    inventories at source. Do not copy a working directory or accept a reply
    based only on a matching hash. After permission, the operator can supervise
    from receipt to verified readiness without a second user command.
+   A heartbeat alone is insufficient: a worker can still be unable to
+   accept work after its disk, GPU or policy check.
 7. Verify the generation, five attested identities, actual routing on
    authorized ordinary validations, original result acknowledgments and
    shared quota. Check service lifetime and an approved successor path.
@@ -84,6 +86,30 @@ delete, revert or restart anything. Both operators must reconcile.
    60 seconds to settle; it must become the exact same queued submission.
    A stop is not proof nothing changed; a CLI may retry internally even
    though no write is reissued by this tool.
+
+## Readiness proof for the initial five workers
+
+Before inviting the administrator, require a trusted, independent intake
+observer. While assignments are blocked, `authority.ready` waits within the
+same deadline for each attested boot's latest accepted HELLO **followed by**
+its normal authenticated `GET /v1/node/next` and an empty HTTP 204 response.
+Require a usable response with exactly one `X-BMB-Enable-Busy` header
+(`0` or `1`), preserving duplicates for rejection. Verify the approved
+route, exact inventory and worker readiness at source;
+an empty queue is fine. Do not issue probes, trust client clocks, persist
+request bodies, or treat an inventory or heartbeat as a successful poll.
+
+`authority.initial_polls(request, completion)` returns a tuple of five
+`tools.enable_handoff.Intake` records in lane order. Bind the current ticket,
+manifest, approval receipt, lane, boot and unique nonzero poll identifier.
+Use the Hub clock for the accepted HELLO timestamp and request/response
+times. Verify actual event ordering independently even within one clock tick.
+The observed HELLO must match the most recent stored value at commit.
+The HELLO must be under 120 seconds old; the inventory and request must each
+be under 30 seconds old when checked **and** at release. Maintain the observation and revocation
+checks through the final local guard. Missing or ambiguous evidence leaves
+assignments blocked for operator reconciliation. This is a readiness check,
+not a performance measurement or permission to reuse an approval.
 
 ## Private relay contract (operator integration, not a public server)
 
@@ -136,8 +162,9 @@ readiness; and respect the same fence on every action. The tests use fakes.
 Before release, the original drain holds. In the same transaction that commits
 the reviewed generation, a persistent Enable-only assignment barrier replaces
 those holds. It stays closed through placement, including after process loss.
-Only a verified five-worker handoff with five fresh matching Hub check-ins
-and current authority can remove it. Inspect `enable_handoff.status` for the
+Only a verified five-worker handoff with five fresh matching Hub check-ins,
+five proven intake polls and current authority can remove it. Inspect
+`enable_handoff.status` for the
 last durable stage, not permission to retry. If the installation is partial
 or uncertain, freeze and reconcile; do not remove the barrier manually.
 The separate five-to-one recovery requires a new cut, ledger reconciliation

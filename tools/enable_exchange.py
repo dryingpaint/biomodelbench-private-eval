@@ -69,11 +69,12 @@ def _inventory(authority, request, completion):
     evidence = authority.initial_inventories(request, completion)
     checked = evidence["checked_at"]
     _require(type(checked) is int and max(completion.verified_at, int(now) - 30) <= checked
-             <= handoff.time.time() < checked + 31)
+             <= handoff.time.time() < checked + 30)
     _require(lanes.digest(evidence) == lanes.digest(dict(
         manifest_sha256=request.manifest_sha256, receipt_sha256=completion.receipt_sha256,
         checked_at=checked, lanes=expected,
     )))
+    return checked
 
 
 def watch(store, request, *, inbox, authority, transport):
@@ -90,7 +91,7 @@ def watch(store, request, *, inbox, authority, transport):
     handoff._validate(request)
     _require(all(callable(getattr(authority, k, None)) for k in (
         "monitoring", "authenticate", "verify_current", "still_authorized", "initial_inventories",
-        "approved_zones", "reserve", "current", "ready")))
+        "approved_zones", "reserve", "current", "ready", "initial_polls")))
     _require(all(callable(getattr(transport, k, None)) for k in (
         "inventory", "insert", "observe")))
     path = Path(inbox) / request.ticket
@@ -113,7 +114,10 @@ def watch(store, request, *, inbox, authority, transport):
             _require(authority.authenticate(r, raw) is True)
             return completion
 
+        checked_at = None
+
         def verify(r, c, phase):
+            nonlocal checked_at
             # The independently authenticated approval is checked afresh even
             # if the operator has not observed any changes in the local copy.
             raw = receive(r)
@@ -121,12 +125,21 @@ def watch(store, request, *, inbox, authority, transport):
                      and authority.authenticate(r, raw) is True)
             _require(authority.verify_current(r, c, phase) is True)
             if phase == "ready":
-                _inventory(authority, r, c)
+                checked_at = _inventory(authority, r, c)
             return True
+
+        def authorized(r, c, phase):
+            # Also check after poll verification and on the last guard under
+            # lock. The inventory can expire while either step is in progress.
+            if authority.still_authorized(r, c, phase) is not True:
+                return False
+            return phase != "ready" or (checked_at is not None
+                                        and checked_at <= handoff.time.time() < checked_at + 30)
 
         _require(handoff._call(receive, request) is None)
         return handoff.run(store, request, zones=request.zones, poll_completion=poll,
-                           still_authorized=authority.still_authorized,
+                           initial_polls=authority.initial_polls,
+                           still_authorized=authorized,
                            verify_current=verify, place_once=Placement(authority, transport))
     finally:
         os.close(directory)

@@ -11,6 +11,7 @@ import pytest
 from bmb_eval import enable_lanes as lanes, enable_placement, enable_pool_config as pool
 from bmb_eval import enable_shared as e, scorer_drain as cut, sealed_launcher as vm
 from bmb_eval.hub import HubStore
+from test_enable_handoff import fake_polls
 from test_scorer_drain import setup_enable
 
 NOW = 1798755360  # expired synthetic evidence
@@ -425,6 +426,7 @@ def test_hub_release_to_placement_barrier(case, tmp_path, monkeypatch, outcome):
         return adapter(*args)
 
     kw = dict(zones=f.zones, poll_completion=lambda req: c,
+              initial_polls=lambda r, c: fake_polls(h, s, r, c),
               still_authorized=lambda *args: True, verify_current=lambda *args: True,
               place_once=place)
     if outcome in ("ready", "warm", "below-three"):

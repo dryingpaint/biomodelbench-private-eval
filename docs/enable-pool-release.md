@@ -1,10 +1,11 @@
 # Enable v7: releasing a drained pool
 
 > **Build boundary.** The original guided five-worker image is a finite
-> deployment. It does NOT support five-to-five renewal. The new protocol
-> below is for a **different, not yet signed or approved** build, installed
-> from the first five-worker generation. Do not point this code at an
-> existing pool ledger. No owner helper, image pin or live route is updated.
+> deployment. It does NOT support five-to-five renewal. The protocol
+> below requires the [separately signed candidate](enable-guided-swap.md)
+> from the first five-worker generation. Never migrate a finite pool ledger.
+> Updating source pins does not change the live route, grant approval, create
+> capacity or start any workers. Independent qualification is still required.
 
 **Review-only operator library. No rollout permission, default verifier, HTTP
 switch, VM operation, provider write or automatic recovery.** Preparation

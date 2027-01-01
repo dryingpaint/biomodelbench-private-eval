@@ -5,7 +5,9 @@ from the original Enable worker to five isolated workers. Use it *instead of*
 the two manual edits, not alongside them. No enrollment, data upload, client
 change, score change or new permissions. The existing validation limit is
 shared; finals, tests and baselines are exclusive. The worker still has a finite
-lifetime. There is no claim of a fivefold speedup.
+lifetime. Any later generation requires a separate supervised renewal.
+Five workers can evaluate separate validation jobs, not speed up inference
+inside one job. No throughput improvement is claimed from the signature.
 
 ## Enable administrator
 
@@ -39,9 +41,11 @@ delete, revert or restart anything. Both operators must reconcile.
    [release protocol](enable-pool-release.md). Qualify the exact signed build,
    confidential capacity, placement, parity, existing limits and one-lane
    recovery before draining. The worker source stays at
-   `0c476047594679963d8639f250d5460c294c11cc`; the reviewed admin helper is
-   from `e07e97afc83a5cb72d5f941bdb7547287b010a68`. The new tools are not
-   part of that image and are not loaded in the normal Hub or worker.
+   `ad0b6ae7c88a56b55a466f44d3130f17354aa13e`. The only candidate image is
+   `us-central1-docker.pkg.dev/biomodelbench/bmb/sealed-node@sha256:87bc4b94b95056c86a2d54145210c95847560c148252a8dfef8327bee25f62fc`.
+   Verify the four administrator helpers at `fe8bfe5cedc474f4a7bfa69058c21b7553b723e6`.
+   The entrypoint uses that immutable revision, not a branch. Preserve both
+   commits. Do not launch from the intermediate helpers-only commit.
 2. Provide an approved, independently authenticated delivery channel for
    window records, receipt and acknowledgment, a revocable change authority, and the one-use
    placement transport described below. Prove exact readiness and failure
@@ -54,10 +58,15 @@ delete, revert or restart anything. Both operators must reconcile.
    IDs intact. Freeze the three original object generations. Only Enable
    checks the frozen ciphertext locally. Only the nonsecret pins are needed.
 4. Generate the fresh manifest and review records as specified by
-   `approve.py --instructions`. Use sorted compact ASCII JSON without a
+   the record definitions in `approve.py --instructions`. Ignore its manual
+   provider-edit procedure: do not combine it with this flow.
+   Use sorted compact ASCII JSON without a
    trailing newline for the release, retirement and readiness wrappers.
    Use the exact signed build record, SHA-256
-   `86ffdd4379ac108116b60c67f554a15fa870980755f94c0309ac174cbf6cb3c6`.
+   `bc0721ed0c1d01ea1e88e89bffd24458696f0ab5c8040cca9478593ee296f492`.
+   Bind the signed invocation to build `3d39d888-9d92-46c9-b9b7-a1d1f1c9177c`
+   in `biomodelbench/us-central1`. Preserve the exact reviewed proof file
+   (65,536 bytes maximum); do not reformat or substitute a registry listing.
    The independently supplied review digest and frozen ciphertext digest
    must not come from the downloaded code or its delivery channel.
 5. Arm `tools.enable_handoff.arm` against the drained Hub with the reviewed
@@ -82,8 +91,13 @@ delete, revert or restart anything. Both operators must reconcile.
    Do not start jobs to test the handoff. Never lift a separate H&E launch
    hold. A client can continue submitting during the cut; scoring can pause.
    Start in a quiet window: active uploads or changed registrations can block
-   the cut. After placement, a newly observed ordinary upload has at most
-   60 seconds to settle; it must become the exact same queued submission.
+   the cut. Keep this guided window clear of uploads through approval
+   and placement. Do not poll under the retired worker identity, even if
+   no work is available: that would invalidate retirement evidence. At the
+   final gate allow at most 60 seconds for a new ordinary upload to settle
+   under the same ID. A timeout keeps the queue held.
+   Only the separate [deferred v2 path](enable-deferred.md) may preserve
+   verified, uncommitted client plans; never commit them for the client.
    A stop is not proof nothing changed; a CLI may retry internally even
    though no write is reissued by this tool.
 
@@ -192,8 +206,8 @@ not a performance measurement or permission to reuse an approval.
   The service must still verify all five before allowing dispatch. No retry
   on silence. The relay library implements the endpoints of this contract,
   not the authenticated transport itself.
-* Use the independently reviewed [entrypoint](https://github.com/dryingpaint/biomodelbench-private-eval/blob/d95a8567ca59c49f29f2bac3173d709fb236baab/deploy/confidential/enable/start.py)
-  with SHA-256 `30e8efb00be707fe48b6518c40a83c4c863d930aa1a7b0c790a837d54a551b76`.
+* Independently verify the [entrypoint](https://github.com/dryingpaint/biomodelbench-private-eval/blob/dfff2ac1078a5470815d4e1c623ac875c6bece86/deploy/confidential/enable/start.py)
+  with SHA-256 `ab4c291e5fa4e354b074cac8c8baff43c618ca699c93ed59daeb1365e8abaa81`.
   Fetch it by pinned commit over HTTPS, require HTTP 200 and exact hash
   **before** execution, using isolated Python (`-ISB`) and a foreground
   terminal. Never pipe a download into a shell. No standalone swap command.

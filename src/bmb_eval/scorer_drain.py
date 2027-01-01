@@ -13,6 +13,7 @@ import json
 import secrets
 import sqlite3
 import time
+from typing import NamedTuple
 
 from . import enable_pool_config, enable_shared as e
 
@@ -990,13 +991,53 @@ def _renewal_evidence(db, config, *, confirmed=False):
     return _digest([window, hello])
 
 
-def confirm_enable_renewal(store, config, *, verify_ready, still_authorized):
+class RenewalPoll(NamedTuple):
+    """Reduced observation from an independent verifier; never a worker payload."""
+    generation: str
+    evidence: str
+    lane: int
+    boot: str
+    poll: str
+    hello_at: float
+    inventory_at: float
+    requested_at: float
+    returned_at: float
+    status: int
+    busy_headers: tuple[str, ...]
+
+
+def _renewal_polls(config, proof, observed, window_start, hello, now):
+    """Only a protected post-HELLO work request demonstrates an idle worker can poll."""
+    ticket, boots = config["generation"], config["boots"]
+    _require(type(observed) is tuple and len(observed) == len(boots) == len(hello) == 5)
+    used = {ticket, *boots, "0" * 32}
+    for i, (boot, event, stamp) in enumerate(zip(boots, observed, hello, strict=True)):
+        _require(type(event) is RenewalPoll and type(event.lane) is int)
+        _require(all(type(x) is str for x in event[:2] + event[3:5]))
+        _require(event[:4] == (ticket, proof, i, boot))
+        _require(_valid_ticket(event.poll) and event.poll not in used)
+        used.add(event.poll)
+        # In a renewal window activity is deliberately reported even when
+        # the queue is empty. A 204/0 would allow premature idle shutdown.
+        _require(type(event.status) is int and event.status == 204)
+        _require(type(event.busy_headers) is tuple and len(event.busy_headers) == 1
+                 and type(event.busy_headers[0]) is str and event.busy_headers == ("1",))
+        _require(all(type(x) in (int, float) for x in event[5:9]))
+        _require(window_start <= stamp == event.hello_at <= event.requested_at
+                 <= event.returned_at <= now)
+        _require(stamp <= event.inventory_at <= now and stamp > now - 120
+                 and min(event.requested_at, event.inventory_at) > now - 30)
+
+
+def confirm_enable_renewal(store, config, *, verify_ready, still_authorized, observe_polls):
     """Operator-only release, with no default verifier or network action.
 
     A live independent authority must confirm five distinct physical workers,
     identity, isolation, receipt settlement, acceptance and continuing approval
-    through commit. still_authorized is the nonblocking local lease check;
-    never make remote calls inside the transaction.
+    through commit. observe_polls returns five ordered RenewalPoll records
+    from the authenticated intake observer, not from HELLOs alone. Never
+    synthesize, solicit or replay a poll. still_authorized is the nonblocking
+    local lease check; never make remote calls inside the transaction.
     """
     target = enable_pool_config.canonical(config)
     saved = json.loads(target)
@@ -1009,12 +1050,18 @@ def confirm_enable_renewal(store, config, *, verify_ready, still_authorized):
                  and abs(time.time() - wall - elapsed) < 3)
         _require(enable_pool_config.canonical(config) == enable_pool_config.canonical(saved) == target)
 
+    _require(all(map(callable, (verify_ready, still_authorized, observe_polls))))
     with store.tx() as db:
         proof = _renewal_evidence(db, saved)
         queued = _queued(db, [e.TASK])
+        start = _window(db, saved)["start"]
+        hello = tuple(row[0] for row in db.execute("SELECT seen FROM enable_lane_hello ORDER BY lane"))
     fresh()
     _require(verify_ready(ticket, proof, saved) is True)
     fresh()
+    observed = observe_polls(ticket, proof, saved)
+    fresh()
+    _renewal_polls(saved, proof, observed, start, hello, time.time())
     with placement_lock(store, e.NODE), _request_lock(store, e.NODE, exclusive=True), store.tx() as db:
         _require(still_authorized() is True)
         fresh()
@@ -1029,9 +1076,7 @@ def confirm_enable_renewal(store, config, *, verify_ready, still_authorized):
         _require(still_authorized() is True)
         fresh()
         _window(db, saved)
-        first, last = db.execute("SELECT min(seen),max(seen) FROM enable_lane_hello").fetchone()
-        now = time.time()
-        _require(now - 120 < first <= last <= now)
+        _renewal_polls(saved, proof, observed, start, hello, time.time())
 
 
 def _pool_proof(db, ticket, record, drained_hash, target):

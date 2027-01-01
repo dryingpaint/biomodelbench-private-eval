@@ -26,8 +26,26 @@ def install(s, cfg):
                             (t, proof, snapshot) == (ticket, expected, cfg))
 
 
+def observed(s):
+    """Synthetic observer: exercise the real pending-window claim and busy decisions."""
+    def reports(ticket, proof, plan):
+        now = time.time()
+        observations = []
+        with s.tx() as db:
+            for i, seen in db.execute("SELECT lane,seen FROM enable_lane_hello ORDER BY lane"):
+                poll = f"{1000 + i:032x}"
+                r = api.Route(ticket, i, plan["boots"][i], poll, api.digest(plan))
+                assert api.claim(db, r, now, TURNS) is None
+                assert api.busy(db, r)
+                observations.append(cut.RenewalPoll(ticket, proof, i, r.boot, poll, seen, now,
+                                                    now, now, 204, ("1",)))
+        return tuple(observations)
+    return reports
+
+
 def confirm(s, cfg, *, verify_ready):
-    cut.confirm_enable_renewal(s, cfg, verify_ready=verify_ready, still_authorized=lambda: True)
+    cut.confirm_enable_renewal(s, cfg, verify_ready=verify_ready, still_authorized=lambda: True,
+                               observe_polls=observed(s))
 
 
 def renew(parent, ticket, epoch):
@@ -320,6 +338,90 @@ def test_no_dispatch_until_five_independently_verified(hub, case, monkeypatch):
     assert s.q("SELECT id FROM submissions WHERE status='queued'") == [("patiently-waiting",)]
 
 
+@pytest.mark.parametrize("fault", [
+    "four", "repeated", "wrong-lane", "bool-lane", "wrong-boot", "wrong-generation",
+    "wrong-proof", "wrong-poll", "collision", "reused-hello", "old", "future",
+    "non-finite", "stale-inventory", "empty", "idle", "duplicate", "status", "lost",
+    "hung", "new-hello", "authority", "missing-verifier",
+])
+def test_five_heartbeats_are_not_five_active_workers(hub, monkeypatch, fault):
+    s, first = hub
+    check_in(s, first)
+    new = renew(first, cut.prepare_enable_pool(s), 2)
+    install(s, new)
+    insert(s, "preserved")
+    check_in(s, new)
+    before = preserved(s)
+    now = time.time()
+    monkeypatch.setattr(cut.time, "time", lambda: now)
+
+    def poll(*args):
+        nonlocal now
+        items = observed(s)(*args)
+        one = items[-1]
+        if fault == "four":
+            return items[:4]
+        if fault == "lost":
+            raise TimeoutError
+        if fault == "hung":
+            now += 30
+        if fault == "new-hello":
+            now += 1
+            check_in(s, new)
+        changed = {
+            "repeated": dict(poll=items[0].poll), "wrong-lane": dict(lane=2),
+            "bool-lane": dict(lane=True), "wrong-boot": dict(boot=items[0].boot),
+            "wrong-generation": dict(generation=first["generation"]),
+            "wrong-proof": dict(evidence="f" * 64), "wrong-poll": dict(poll="x" * 32),
+            "collision": dict(poll=new["generation"]), "reused-hello": dict(hello_at=now - 1),
+            "old": dict(requested_at=one.hello_at - 1), "future": dict(returned_at=now + 1),
+            "non-finite": dict(inventory_at=float("nan")),
+            "stale-inventory": dict(inventory_at=now - 30), "empty": dict(busy_headers=()),
+            "idle": dict(busy_headers=("0",)), "duplicate": dict(busy_headers=("1", "1")),
+            "status": dict(status=204.0),
+        }
+        return items[:-1] + (one._replace(**changed.get(fault, {})),)
+
+    with pytest.raises((ValueError, TimeoutError)):
+        cut.confirm_enable_renewal(s, new, verify_ready=lambda *_: True,
+                                   observe_polls=None if fault == "missing-verifier" else poll,
+                                   still_authorized=lambda: fault != "authority")
+    assert preserved(s) == before
+    with s.tx() as db:
+        assert not cut.renewal_open(db, new)
+        assert api.claim(db, route(new, 0), now, TURNS) is None
+
+
+@pytest.mark.parametrize("clock", ["inventory_at", "requested_at"])
+def test_age_checked_through_last_renewal_guard(hub, monkeypatch, clock):
+    s, first = hub
+    check_in(s, first)
+    new = renew(first, cut.prepare_enable_pool(s), 2)
+    install(s, new)
+    check_in(s, new)
+    now = time.time() + 45
+    monkeypatch.setattr(cut.time, "time", lambda: now)
+    guards = []
+
+    def poll(*args):
+        reports = observed(s)(*args)
+        return reports[:-1] + (reports[-1]._replace(**{clock: now - 29}),)
+
+    def last_guard():
+        nonlocal now
+        guards.append(True)
+        if len(guards) == 2:
+            now += 1
+        return True
+
+    with pytest.raises(ValueError):
+        cut.confirm_enable_renewal(s, new, verify_ready=lambda *_: True,
+                                   observe_polls=poll, still_authorized=last_guard)
+    assert len(guards) == 2
+    with s.tx() as db:
+        assert not cut.renewal_open(db, new)
+
+
 def test_release_once_after_approval_and_queued_arrival(hub):
     s, first = hub
     check_in(s, first)
@@ -385,6 +487,7 @@ def test_lease_required_until_commit(hub, phase, revocation):
         check_in(s, new)
         with pytest.raises(ValueError):
             cut.confirm_enable_renewal(s, new, verify_ready=lambda *_: True,
+                                       observe_polls=observed(s),
                                        still_authorized=lambda: next(votes))
         with s.tx() as db:
             assert not cut.renewal_open(db, new)
@@ -413,7 +516,8 @@ def test_bounded_wait(hub, monkeypatch, at_commit):
         return True
 
     with pytest.raises(ValueError):
-        cut.confirm_enable_renewal(s, new, verify_ready=lambda *_: True, still_authorized=local)
+        cut.confirm_enable_renewal(s, new, verify_ready=lambda *_: True, still_authorized=local,
+                                   observe_polls=observed(s))
     assert len(checks) == (0 if at_commit == "already" else 2)
     with s.tx() as db:
         assert api.busy(db, route(new, 0)) is (at_commit == "heartbeat")

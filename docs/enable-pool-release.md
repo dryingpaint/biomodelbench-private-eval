@@ -145,9 +145,22 @@ placement procedure are prerequisites. The original guided setup is for
    held through commit. Never call the provider under the Hub writer lock.
    The Hub pins the existing queue, parked entries, completed results and
    binding across placement. Additional untouched queued work is allowed.
-   Call `scorer_drain.confirm_enable_renewal(store, config, verify_ready=..., still_authorized=...)`
+   Call `scorer_drain.confirm_enable_renewal(store, config, verify_ready=..., still_authorized=..., observe_polls=...)`
    once. Its verifier accepts the ticket, evidence fingerprint and exact
    plan copy, and must independently return literal `True` within 30 seconds.
+   Within that same deadline, `observe_polls(ticket, proof, plan)` must return
+   five ordered `scorer_drain.RenewalPoll` observations. Bind the current
+   generation and proof, empty inventory and each distinct approved boot to
+   the exact latest accepted Hub HELLO, followed by the worker's actual
+   successful GET for work. Require an empty 204 and **one** busy header
+   with value `1` (held during renewal even if empty). Check the task and
+   request route independently at source, including event order for ties.
+   Do not start probes, log bodies or infer polls from five check-ins.
+   Use Hub time. Both the fresh inventory and request must be less than 30
+   seconds old through commit. Independently check the current inventory for
+   each active boot. Do not use the time of reading an old HELLO as a new
+   inventory check: HELLOs are staggered and use a different freshness limit.
+   An observer is required; none is built in.
    The Hub checks five matching accepting check-ins less than 120 seconds old
    before and after. Missing authority or a changed binding keeps work queued.
    Confirmation expires 20 minutes after installation. Confirm capacity first.

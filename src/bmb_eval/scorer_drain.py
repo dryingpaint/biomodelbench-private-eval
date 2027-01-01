@@ -13,7 +13,7 @@ import json
 import secrets
 import sqlite3
 
-from . import enable_pool_config, enable_shared as e
+from . import enable_arrivals, enable_pool_config, enable_shared as e
 
 TASK = "scoring_cut:task:"
 NODE = "scoring_cut:node:"
@@ -388,7 +388,7 @@ def _scope(db, tasks, nodes):
     return [list(row) for row in edges]
 
 
-def _claims(db, tasks, nodes):
+def _claims(db, tasks, nodes, *, arrivals=None):
     rows = db.execute(
         "SELECT id,status,assigned,node_id,task,manifest_id,agent,split,kind,group_id,created,result IS NOT NULL "
         "FROM submissions WHERE (task IN (SELECT value FROM json_each(?)) OR "
@@ -402,6 +402,9 @@ def _claims(db, tasks, nodes):
             # Final candidates are registered, not evaluated on validation.
             # Never turn cancelled work into a new submission during handoff.
             _require(split == "validation" and stamp is None and owner is None)
+            if arrivals is not None and arrivals.get(sid) == "registered":
+                _require(status == "registered")
+                continue  # separately pinned in the approved intake journal
             parked.append(_digest([sid, status, task, mid, agent, split, kind, gid, created]))
         elif status in ("queued", "uploading", "uploading_final"):
             # A previously assigned job isn't evidence it was never run.
@@ -454,7 +457,12 @@ def prepare_enable_pool(store):
     return _begin(store, [e.TASK], [e.NODE], pool=True)
 
 
-def _begin(store, tasks, nodes, *, pool):
+def _begin(store, tasks, nodes, *, pool, _proposed=None):
+    # The operator can preview a fresh, locally generated initial cut in a
+    # rolled-back transaction. Re-run ALL checks for its real transaction.
+    if _proposed is not None:
+        _require(pool and tasks == [e.TASK] and nodes == [e.NODE]
+                 and type(_proposed) is str and _valid_ticket(_proposed) and int(_proposed, 16))
     for seq in (tasks, nodes):
         _require(
             isinstance(seq, (tuple, list))
@@ -470,7 +478,7 @@ def _begin(store, tasks, nodes, *, pool):
             edges = _scope(db, tasks, nodes)
             original, parked = _claims(db, tasks, nodes)
             _require(all([r[3], r[2]] in edges for r in original))
-            ticket = secrets.token_hex(16)
+            ticket = secrets.token_hex(16) if _proposed is None else _proposed
             for key in _keys(tasks, nodes):
                 _require(not db.execute("SELECT 1 FROM settings WHERE key=?", (key,)).fetchone())
                 _require(
@@ -498,6 +506,10 @@ def _begin(store, tasks, nodes, *, pool):
                     _require(previous is None or previous["slots"] == 5)
                     _pool_obligations(db)
                 record["pool_origin"] = origin
+            if _proposed is not None:
+                _require(previous is None and not original and not record["waiting"])
+                enable_arrivals.install(db, ticket)
+                record["new_intake"] = enable_arrivals.policy(ticket)
             _require(
                 db.execute(
                     "INSERT INTO settings VALUES (?,?)", (CUT + ticket, json.dumps(record))
@@ -601,7 +613,8 @@ def drained(db, ticket):
             db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
             == (json.dumps(ticket),)
         )
-    active, parked = _claims(db, tasks, nodes)
+    incoming = _arrivals(db, ticket, record)
+    active, parked = _claims(db, tasks, nodes, arrivals=incoming)
     _require(not active)
     # Clients may register new candidates during a drain. Every previously
     # parked row must remain unchanged, including during the verifier call.
@@ -863,6 +876,15 @@ def _pool_target(db, ticket, previous, target):
     )
 
 
+def _arrivals(db, ticket, record):
+    if "new_intake" not in record:
+        return None
+    _require(record["new_intake"] == enable_arrivals.policy(ticket)
+             and record["tasks"] == [e.TASK] and record["nodes"] == [e.NODE]
+             and record["waiting"] == [] and record["original"] == [])
+    return enable_arrivals.observe(db, ticket)
+
+
 def _pool_proof(db, ticket, record, drained_hash, target):
     """Local evidence only. Retirement and the provider ledger need independent proof."""
     from . import enable_lanes
@@ -875,7 +897,7 @@ def _pool_proof(db, ticket, record, drained_hash, target):
     else:
         _pool_target(db, ticket, previous, target)
     _require(enable_lanes.reconciled(db) is True)
-    _pool_obligations(db)
+    _pool_obligations(db, arrivals=_arrivals(db, ticket, record))
     _retired_launch(db)
     # A heartbeat, including an empty inventory or a pause, invalidates
     # retirement evidence gathered before it. Never treat silence as proof.
@@ -922,19 +944,19 @@ def pool_parked(db):
         return False
 
 
-def _pool_obligations(db):
+def _pool_obligations(db, *, arrivals=None):
     """Do not strand transfers or reserved work. Keep the original serial obligations."""
     from . import enable_once
 
     _require(
         not db.execute(
             "SELECT 1 FROM submissions WHERE task=? AND ("
-            "status IN ('uploading','uploading_final') OR "
+            "(? AND status IN ('uploading','uploading_final')) OR "
             "(status='queued' AND (agent GLOB ? OR instr(agent,char(0))>0 OR split NOT IN ('validation','test') "
             "OR kind NOT IN ('agent','baseline'))) OR "
             "(status='done' AND CASE WHEN json_valid(result) "
             "THEN json_type(result)<>'object' ELSE 1 END)) LIMIT 1",
-            (e.TASK, enable_once.PREFIX + "*"),
+            (e.TASK, arrivals is None, enable_once.PREFIX + "*"),
         ).fetchone()
     )
 

@@ -14,7 +14,7 @@ import time
 from typing import NamedTuple
 
 from bmb_eval import enable_lanes as lanes, enable_placement as placement
-from bmb_eval import enable_once
+from bmb_eval import enable_arrivals, enable_once
 from bmb_eval import enable_pool_config as pool, enable_shared as e, scorer_drain as cut
 
 # One reviewed source/image/provenance only; no caller override.
@@ -165,11 +165,16 @@ def arm(store, ticket, config, *, fingerprint, review_sha256, manifest_sha256, e
     with store.tx() as db:
         r = Request(ticket, pool.canonical(config), fingerprint, review_sha256, manifest_sha256,
                     int(time.time()), expires_at, _zones(zones))
-        _validate(r)
-        _require(cut._release_state(db, ticket, r.config)[0] == fingerprint)
-        _require(db.execute("INSERT OR IGNORE INTO settings VALUES (?,?)",
-                            (_key(r), _record(r, "armed"))).rowcount == 1)
+        _arm_tx(db, r)
     return r
+
+
+def _arm_tx(db, r):
+    """Shared by the ordinary operator and the atomic quiet-window handoff."""
+    _validate(r)
+    _require(cut._release_state(db, r.ticket, r.config)[0] == r.fingerprint)
+    _require(db.execute("INSERT OR IGNORE INTO settings VALUES (?,?)",
+                        (_key(r), _record(r, "armed"))).rowcount == 1)
 
 
 # Both Hub assignment paths reserve work via UPDATE ... RETURNING. A persistent
@@ -185,7 +190,7 @@ def _barrier(r):
             f"(NEW.task='{e.TASK}' OR NEW.node_id='{e.NODE}') BEGIN SELECT RAISE(IGNORE); END")
 
 
-def _binding(db, r, *, ready=False):
+def _binding(db, r, *, ready=False, intake=None):
     expected = {
         cut.POOL: r.config,
         cut.GENERATION + e.NODE: json.dumps(r.ticket),
@@ -198,9 +203,14 @@ def _binding(db, r, *, ready=False):
                         (_BARRIER,)).fetchone() == (_barrier(r),))
     tasks, nodes = [e.TASK], [e.NODE]
     cut._scope(db, tasks, nodes)
-    cut._pool_obligations(db)
+    arrivals = None
+    if intake is not None:
+        _require(intake == r.ticket)
+        arrivals = enable_arrivals.observe(db, intake)
+        _require(not ready or not enable_arrivals.pending(arrivals))
+    cut._pool_obligations(db, arrivals=arrivals)
     cut._retired_launch(db)
-    active, parked = cut._claims(db, tasks, nodes)
+    active, parked = cut._claims(db, tasks, nodes, arrivals=arrivals)
     _require(not active and lanes.reconciled(db) is True)
     pins = cut._binding(db, tasks, nodes)
     # Hub._blocked records the empty legacy reason as JSON. Pool hello explicitly
@@ -219,11 +229,12 @@ def _binding(db, r, *, ready=False):
 class _Release:
     """Add the dispatch barrier in the *same* transaction as the real release."""
 
-    def __init__(self, store, request, completion, guard, waiting):
+    def __init__(self, store, request, completion, guard, waiting, intake=None):
         self.store, self.state = store, store.state
         self.r, self.c, self.guard = request, completion, guard
         self.verified = False
         self.waiting = waiting
+        self.intake = intake
         self.incoming = set()
 
     @contextmanager
@@ -234,7 +245,7 @@ class _Release:
             yield db
             if self.verified:
                 db.execute(_barrier(self.r))
-                self.binding = _binding(db, self.r)
+                self.binding = _binding(db, self.r, intake=self.intake)
                 waiting = cut._queued(db, [e.TASK])
                 _require(self.waiting.issubset(waiting))
                 self.waiting = waiting
@@ -242,7 +253,7 @@ class _Release:
             self.guard(phase)  # A late revocation must roll back both settings.
 
     def check(self, db, *, ready=False):
-        _require(_binding(db, self.r, ready=ready) == self.binding)
+        _require(_binding(db, self.r, ready=ready, intake=self.intake) == self.binding)
         queued = cut._queued(db, [e.TASK])
         _require(self.waiting.issubset(queued))
         self.waiting = queued
@@ -252,6 +263,14 @@ class _Release:
 
 def _sample(db, release, started):
     """Pin every observed queue row. Only fresh unassigned uploads may advance."""
+    if release.intake is not None:
+        arrivals = enable_arrivals.observe(db, release.intake)
+        active, parked = cut._claims(db, [e.TASK], [e.NODE], arrivals=arrivals)
+        _require(not active and parked == release.binding[1])
+        queued = cut._queued(db, [e.TASK])
+        _require(release.waiting.issubset(queued))
+        release.waiting = queued
+        return enable_arrivals.pending(arrivals)
     incoming = set()
     for row in db.execute(
         "SELECT id,task,manifest_id,agent,split,kind,group_id,created,status,node_id,assigned,result "
@@ -364,7 +383,9 @@ def run(store, request, *, zones, poll_completion, verify_current, still_authori
 
     with store.tx() as db:
         now()
-        _require(cut._release_state(db, r.ticket, r.config)[0] == r.fingerprint)
+        proof, record = cut._release_state(db, r.ticket, r.config)
+        _require(proof == r.fingerprint)
+        intake = r.ticket if "new_intake" in record else None
         waiting = cut._queued(db, [e.TASK])
         _advance(db, r, "armed", "polling")
     for attempt in range(max_polls):
@@ -404,7 +425,7 @@ def run(store, request, *, zones, poll_completion, verify_current, still_authori
         _require(cut._release_state(db, r.ticket, r.config)[0] == r.fingerprint)
         _advance(db, r, "polling", "releasing", c)
         guard("completion")
-    release = _Release(store, r, c, guard, waiting)
+    release = _Release(store, r, c, guard, waiting, intake=intake)
 
     def confirm(ticket, fingerprint, snapshot):
         _require(not release.verified and ticket == r.ticket and fingerprint == r.fingerprint
@@ -414,9 +435,9 @@ def run(store, request, *, zones, poll_completion, verify_current, still_authori
         return True
 
     cut.release_enable_pool(release, r.ticket, config, verify_retirement_and_readiness=confirm)
-    plan = placement.plan(store, zones=r.zones)
+    plan = placement.plan(store, zones=r.zones, _intake=intake)
     verify("placement")
-    _require(lanes.digest(plan) == lanes.digest(placement.plan(store, zones=r.zones)))
+    _require(lanes.digest(plan) == lanes.digest(placement.plan(store, zones=r.zones, _intake=intake)))
     with cut.placement_lock(store, e.NODE), cut._request_lock(
         store, e.NODE, exclusive=True
     ), store.tx() as db:
@@ -442,6 +463,8 @@ def run(store, request, *, zones, poll_completion, verify_current, still_authori
             for i, (lane, digest, seen, accepting) in enumerate(rows)
         ))
         _advance(db, r, "placing", "completed", c)
+        if intake is not None:
+            enable_arrivals.finish(db, intake)
         db.execute("DROP TRIGGER " + _BARRIER)
         guard("ready")
         # A newer HELLO requires another observed poll. Check age at commit

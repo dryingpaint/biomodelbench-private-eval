@@ -88,12 +88,26 @@ def watch(store, request, *, inbox, authority, transport):
     and still_authorized follow enable_handoff.run; the latter must be local.
     Placement additionally requires the contracts in enable_place_once.
     """
+    return _watch(store, request, inbox, authority, transport, Placement)
+
+
+def watch_wave(store, request, *, inbox, authority, transport):
+    """Separate approval required to overlap provisioning. Never a fallback."""
+    from tools.enable_place_wave import WavePlacement
+
+    handoff._validate(request)
+    approve = getattr(authority, "wave_approved", None)
+    _require(callable(approve) and handoff._call(approve, request) is True)
+    return _watch(store, request, inbox, authority, transport, WavePlacement)
+
+
+def _watch(store, request, inbox, authority, transport, placement):
     handoff._validate(request)
     _require(all(callable(getattr(authority, k, None)) for k in (
         "monitoring", "authenticate", "verify_current", "still_authorized", "initial_inventories",
-        "approved_zones", "reserve", "current", "ready", "initial_polls")))
-    _require(all(callable(getattr(transport, k, None)) for k in (
-        "inventory", "insert", "observe")))
+        "approved_zones", "current", "ready", "initial_polls")))
+    _require(all(callable(getattr(transport, k, None)) for k in ("inventory", "observe")))
+    _require(all(callable(f) for f in placement.interfaces(authority, transport)))
     path = Path(inbox) / request.ticket
     _require(path.is_absolute() and path.resolve(strict=True) == path)
     directory = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
@@ -140,6 +154,6 @@ def watch(store, request, *, inbox, authority, transport):
         return handoff.run(store, request, zones=request.zones, poll_completion=poll,
                            initial_polls=authority.initial_polls,
                            still_authorized=authorized,
-                           verify_current=verify, place_once=Placement(authority, transport))
+                           verify_current=verify, place_once=placement(authority, transport))
     finally:
         os.close(directory)

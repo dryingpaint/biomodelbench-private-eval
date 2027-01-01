@@ -236,6 +236,37 @@ def refused(f):
         f.go()
 
 
+@pytest.mark.parametrize("case", ["prior_review", "last_second", "no_margin", "late_review"])
+def test_owner_needs_a_fresh_review_and_delivery_margin_before_hold(event, case):
+    f = event
+    issue = {"prior_review": NOW, "last_second": NOW - 82799,
+             "no_margin": NOW - 82680, "late_review": NOW - 82679}[case]
+    f.raw = f.req._request("a" * 32, issue)
+    review = f.change.review
+
+    def build(*args):
+        records, zones = review(*args)
+        if case == "prior_review":
+            row = json.loads(records["review.json"])
+            records["review.json"] = f.kit.canonical(dict(row, issued_at=NOW - 1))
+        if case == "late_review":
+            f.now += 1
+            f.tick += 1
+        return records, zones
+
+    f.change.review = build
+    refused(f)
+    f.free()
+    assert not f.calls and "delivered" not in f.trail
+
+
+def test_still_time_for_delivery_and_full_window(event):
+    f = event
+    f.raw = f.req._request("a" * 32, NOW - 82679)
+    assert f.go().receipt_sha256 == f.kit.sha(f.receipt)
+    assert f.calls == list(range(5))
+
+
 @pytest.mark.parametrize("status", ["queued", "assigned", "uploading", "uploading_final"])
 @pytest.mark.parametrize("stage", ["early", "preview", "commit"])
 def test_traffic_before_switch_wins(stage, status, event):

@@ -11,6 +11,10 @@ inside one job. No throughput improvement is claimed from the signature.
 
 ## Enable administrator
 
+This section starts **after** a window opens. For one terminal that
+requests a window and waits for it, see the [foreground route](enable-foreground.md).
+Do not combine the two entrypoints or mix their pins.
+
 Wait for the agreed window and a **live confirmation from the BMB operator**
 that active work has finished, new claims are paused, and the authenticated
 private relay and independent checks are current. Use only the independently

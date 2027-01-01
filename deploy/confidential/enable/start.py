@@ -173,7 +173,7 @@ def receipt(work, files, ticket):
     return raw
 
 
-def handoff(home):
+def handoff(home, *, match=None):
     # Only these private relay paths participate. The operator never receives
     # a partner directory, cloud login, key, bucket data, or local checkpoint.
     relay = home / ".bmb-enable-handoff"
@@ -188,6 +188,14 @@ def handoff(home):
             and review["provenance_sha256"] == PROOF
             and all(sha(files[k + ".json"]) == review[k + "_sha256"]
                     for k in ("retirement", "readiness")))
+
+    # Extra veto for the foreground request path. Never replaces any of the
+    # guided flow checks or the administrator's independent confirmations.
+    def association():
+        if match is not None:
+            require(match(ticket, sha(files["review.json"])) is True)
+
+    association()
     target = outgoing / ticket
     ack = replies / (ticket + ".json")
 
@@ -202,19 +210,28 @@ def handoff(home):
                 < min(review["issued_at"] + 900, review["expires_at"]))
         return now
 
-    def current(*, publishing=False):
+    def current(*, publishing=False, accepting=False):
         nonlocal last
         foreground()
+        association()
         for directory, original in anchors.items():
             require(os.path.samestat(original, private(directory)))
-        require(not os.path.lexists(ack) and (publishing or not os.path.lexists(target)))
+        require((accepting or not os.path.lexists(ack)) and (publishing or not os.path.lexists(target)))
         require(packet(incoming) == files)
         raw = pulse(relay / "authorized.json")
         at = json.loads(raw)["checked_at"]
-        require(type(at) is int and max(last, review["issued_at"]) <= at <= clock() < at + 15)
+        # No lease renewal is possible after the operator accepts READY.
+        # At that point only, we can read back an exact durable ACK even
+        # after the last pulse ages out. Never use that exception for writes.
+        require(type(at) is int and max(last, review["issued_at"]) <= at <= clock())
+        require(not accepting or (publishing and match is not None and last > 0))
+        require(accepting or clock() < at + 15)
         require(raw == wire(schema="enable-owner-window/v1", generation=ticket,
                             review_sha256=sha(files["review.json"]), checked_at=at,
                             expires_at=review["expires_at"]))
+        association()
+        checked = clock()
+        require(at <= checked and (accepting or checked < at + 15))
         last = at
 
     current()
@@ -255,10 +272,14 @@ def handoff(home):
     sync(target)
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
+        if match is not None:
+            current(publishing=True, accepting=True)
         require(os.path.samestat(anchors[relay], private(relay))
                 and os.path.samestat(anchors[replies], private(replies)))
         if os.path.lexists(ack):
             require(read(ack) == expected)
+            if match is not None:
+                current(publishing=True, accepting=True)
             clock()
             require(time.monotonic() < deadline)
             print("BMB acknowledged the receipt. Keep the freeze until all five workers are verified.")

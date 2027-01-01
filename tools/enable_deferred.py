@@ -308,23 +308,67 @@ def on_ready(store, raw, *, change, authority, transport, inbox, outbox):
             with relay._directory(outgoing) as fd:
                 _require(os.path.samestat(initial, os.fstat(fd)))
             folder = relay.stage(store, r, records=packet, outbox=outgoing, authority=bound)
-            once = threading.Lock()
-            delivered = False
+            serial = threading.Lock()
+            owner_thread = threading.current_thread()
+            closed = threading.Event()
+            failed = threading.Event()
+            delivered, first_at, checked_at = False, None, None
+            origin, tick = time.time(), time.monotonic()
+            previous, elapsed = origin, 0
+
+            def clock():
+                nonlocal previous, elapsed
+                _require(not closed.is_set() and not failed.is_set() and bound.monitoring(r))
+                stamp = time.time()
+                age = time.monotonic() - tick
+                _require(previous <= stamp and elapsed <= age and abs(stamp - origin - age) < 3)
+                _require(checked_at is None or checked_at <= stamp < checked_at + 15)
+                previous, elapsed = stamp, age
+
+            @contextmanager
+            def turn():
+                # The relay must serialize callbacks and join them before
+                # returning. Any missed pulse, overlap or denial ends this offer.
+                try:
+                    _require(threading.current_thread() is owner_thread)
+                    _require(serial.acquire(blocking=False))
+                    try:
+                        _require(not delivered)
+                        clock()
+                        yield
+                        clock()
+                    finally:
+                        serial.release()
+                except BaseException:
+                    failed.set()
+                    raise
 
             def pulse():
-                return relay.lease(store, r, records=packet, authority=bound)
+                nonlocal checked_at, first_at
+                with turn():
+                    data = relay.lease(store, r, records=packet, authority=bound)
+                    clock()  # A refresh cannot bridge an expired window.
+                    checked_at = lanes._loads(data.decode("ascii"))["checked_at"]
+                    if first_at is None:
+                        first_at = checked_at
+                    return data
 
             def accept(receipt):
                 nonlocal delivered
-                _require(once.acquire(blocking=False))
-                _require(os.path.samestat(directory, _empty(inbox, target.ticket)))
-                ack = relay.deliver(store, r, receipt, inbox=inbox, authority=bound)
-                delivered = True
-                return ack
+                with turn():
+                    _require(first_at is not None and exchange.decode(r, receipt).verified_at >= first_at)
+                    _require(os.path.samestat(directory, _empty(inbox, target.ticket)))
+                    ack = relay.deliver(store, r, receipt, inbox=inbox, authority=bound)
+                    delivered = True
+                    return ack
 
             _require(bound.monitoring(r))
-            _require(transport.forward(r, folder, pulse, accept) is True)
-            return delivered and bound.monitoring(r)
+            try:
+                _require(transport.forward(r, folder, pulse, accept) is True)
+            finally:
+                closed.set()
+            return (delivered and not serial.locked() and not failed.is_set()
+                    and bound.monitoring(r))
 
         c = exchange.watch_wave(store, r, inbox=inbox, authority=bound,
                                 transport=transport, _on_polling=offer)

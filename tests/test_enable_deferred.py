@@ -476,7 +476,7 @@ def test_changed_intake_never_opens_dispatch(event, case):
             register(s, "new", case == "expired")
             f.on_wait = lambda: None
         elif case == "unsupported":
-            insert(s, "new", "uploading", agent="trial:score")
+            insert(s, "new", "uploading", kind="baseline")
         elif case == "rewound":
             s.q("UPDATE submissions SET status='uploading' WHERE id='during'")
         elif case == "task_move":
@@ -502,3 +502,106 @@ def test_changed_intake_never_opens_dispatch(event, case):
         assert f.tick == 60 and len(f.calls) == 5
     else:
         assert f.calls == []
+
+
+@pytest.mark.parametrize("fault", [
+    "closed", "lost", "never", "stale", "broken", "renew_after_gap", "double",
+    "failed_pulse", "new_invitation", "rewind", "stalled", "returned_early", "background", "early",
+])
+def test_inactive_channel_cannot_publish_after_failure(event, fault):
+    f = event
+    callbacks = []
+
+    def channel(r, folder, pulse, accept):
+        callbacks.extend([pulse, accept])
+        if fault == "closed":
+            return False
+        if fault == "lost":
+            raise OSError("stopped")
+        if fault == "early":
+            f.arrive()
+            f.tick += 1
+            f.now += 1
+            pulse()
+            with pytest.raises(ValueError):
+                accept(f.receipt)
+            return True
+        if fault != "never":
+            pulse()
+        if fault == "returned_early":
+            return True
+        if fault in ("stale", "renew_after_gap"):
+            f.tick += 15
+            f.now += 15
+            if fault == "renew_after_gap":
+                with pytest.raises(ValueError):
+                    pulse()
+        elif fault == "failed_pulse":
+            f.lease = False
+            with pytest.raises(ValueError):
+                pulse()
+            f.lease = True
+        elif fault == "background":
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=1) as thread, pytest.raises(ValueError):
+                thread.submit(pulse).result(timeout=2)
+        elif fault == "broken":
+            with pytest.raises(ValueError):
+                accept(b"partial")
+        elif fault == "rewind":
+            f.tick -= 1
+        elif fault == "stalled":
+            f.tick += 30
+        f.arrive()
+        if fault in ("double", "new_invitation"):
+            accept(f.receipt)
+            with pytest.raises(ValueError):
+                accept(f.receipt) if fault == "double" else pulse()
+        else:
+            with pytest.raises(ValueError):
+                accept(f.receipt)
+        return True
+
+    f.forward = channel
+    refused(f)
+    assert not f.calls and f.handoff.status(f.store, f.r) == "polling"
+    pulse, accept = callbacks
+    if not hasattr(f, "receipt"):
+        f.arrive()
+    with pytest.raises(ValueError):
+        pulse()
+    with pytest.raises(ValueError):
+        accept(f.receipt)
+    assert f.path.exists() == (fault in ("double", "new_invitation"))
+
+
+@pytest.mark.parametrize("agent", ["task/run:score", "task/run/child:score"])
+def test_queued_finish_validation_remains_exclusive(event, agent):
+    from bmb_eval import enable_lanes as lanes, hub
+
+    f = event
+    old = f.arrive
+    s = f.store
+
+    def finish():
+        old()
+        register(s, "finish", False, agent=agent)
+        commit(s, "finish", False)
+
+    f.arrive = finish
+    f.go()
+    assert not s.q("SELECT 1 FROM enable_lane_claims")
+
+    def claim(index):
+        lane = index % 5
+        route = lanes.Route(f.r.ticket, lane, f.config["boots"][lane],
+                            f"{900 + index:032x}", f.r.manifest_sha256)
+        with s.tx() as db:
+            return lanes.claim(db, route, f.now, hub.TURNS)
+
+    assert claim(1) is None
+    assert claim(0)[0] == "finish"
+    assert all(claim(i) is None for i in range(1, 6))
+    assert s.q("SELECT agent,split,kind FROM submissions WHERE status='assigned'") == [
+        (agent, "validation", "agent")]
+    assert s.q("SELECT id FROM submissions WHERE status='queued'") == [("during",)]

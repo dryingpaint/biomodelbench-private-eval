@@ -8,7 +8,10 @@ import sqlite3
 
 import pytest
 
+from bmb_eval import enable_once
+from test_enable_deferred import event  # noqa: F401
 from test_enable_deferred_request import SESSION, channel, put  # noqa: F401
+from test_enable_pool_release import insert
 
 with pytest.MonkeyPatch.context() as paths:
     paths.syspath_prepend(str(Path(__file__).resolve().parents[1]))
@@ -213,3 +216,33 @@ def test_atomic_ack_does_not_replace_competing_file(delivery, monkeypatch):
         c.submit()
     assert c.service.writes == 1 and (c.box / ".recording").exists()
     assert (c.box / "received.json").read_bytes() == b'{"foreign":true}'
+
+
+@pytest.mark.parametrize("hours", [0, 1, 12, 22, 23, 24])
+def test_requester_can_leave_before_quiet_window(event, delivery, hours):  # noqa: F811
+    f, c = event, delivery
+    c.submit()
+    assert c.delivered == [c.raw]
+    nonce = request.parse(c.raw)["nonce"]
+    f.key = f.watcher._PREFIX + nonce
+    c.box.rename(c.box.with_name("closed"))
+    assert not c.box.exists()
+    f.raw = c.service.readback(SESSION, nonce)
+    f.now = request.parse(f.raw)["issued_at"] + 3600 * hours + 1
+    if hours >= 23:
+        with pytest.raises(ValueError):
+            f.go()
+        f.free()
+        assert not f.calls
+        return
+    s = f.store
+    insert(s, "busy", "assigned")
+    assert f.go() is None and not f.trail
+    f.free()
+    done = '{"synthetic":true}'
+    s.q("UPDATE submissions SET status='done',result=? WHERE id='busy'", (done,))
+    s.set_setting(enable_once.LAUNCH, dict(s.setting(enable_once.LAUNCH), removed=f.now - 1))
+    assert f.go().receipt_sha256 == f.kit.sha(f.receipt)
+    assert len(f.calls) == 5 and c.confirms == 1 and c.service.writes == 1
+    assert f.handoff.status(s, f.r) == "completed"
+    assert s.q("SELECT status,result FROM submissions WHERE id='busy'") == [("done", done)]

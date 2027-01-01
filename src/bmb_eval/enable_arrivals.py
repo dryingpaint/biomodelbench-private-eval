@@ -93,8 +93,9 @@ def observe(db, ticket):
                  and claims == [None, None, None] and (kind, split) == ("agent", "validation")
                  and type(mid) is str and re.fullmatch("[0-9a-f]{64}", mid) and int(mid, 16)
                  and type(agent) is str and agent.strip() and "\x00" not in agent
-                 and not agent.startswith(enable_once.PREFIX)
-                 and (not agent.endswith(":score") or state in ("uploading_final", "registered")))
+                 and not agent.startswith(enable_once.PREFIX))
+        # Keep the original principal, including :score. The installed
+        # dispatcher's exclusive lane-zero rule still owns final scoring.
         outstanding.remove(sid)
     _require(not outstanding)
     return states

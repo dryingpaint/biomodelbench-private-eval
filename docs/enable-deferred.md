@@ -98,7 +98,10 @@ and provider are different authorities, not interchangeable credentials.
   polling. Privately deliver just the verified packet, refresh the existing
   owner lease via `pulse()` every five seconds while authorized and stop
   on any uncertainty. Return only the independent completion to `accept`
-  once, deliver its exact acknowledgment, then return literal true. Never
+  once, deliver its exact acknowledgment, then return literal true.
+  Call both callbacks serially on the forwarding thread, only during this
+  invocation. A fresh, uninterrupted pulse is mandatory before delivery.
+  An error invalidates the offer even if the transport catches it. Never
   forward data, keys, logs, CLI output or a user directory. Bound every
   callback by the original deadlines. No unattended owner execution is
   implemented here.
@@ -114,7 +117,8 @@ and provider are different authorities, not interchangeable credentials.
   in the same Hub DB. Ordinary arrivals can go from uploading to queued;
   a final registration can go from uploading-final to registered, never
   queued. No resubmission, model edits, quota reset, copied result or new
-  evaluation. Finals and tests remain exclusive. Existing records stay
+  evaluation. A finishing validation keeps its original `:score` account
+  and exclusive lane-zero reservation. Tests remain exclusive. Existing records stay
   pinned. An unsupported arrival or mutation requires reconciliation.
   Only the scratch observers are removed on successful dispatch.
 - The originals, submissions and launch settings are preserved, but

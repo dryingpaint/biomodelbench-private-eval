@@ -5,6 +5,12 @@ approval. No daemon, job, endpoint, signer, service account, cloud adapter,
 budget or default authority is added. Do not run the existing interactive swap
 early: the original worker can still need its old approval to finish and save.
 
+The supervised replacement code in this source tree does not make the
+current signed worker renewable. The request and owner helper still select
+the original finite release. To support repeated waves, qualify the same
+renewable image from the first installation, with matching independently
+reviewed owner and operator tooling. Do not reuse the finite command.
+
 ## What the requester sees
 
 After Enable has independently provisioned the reviewed request file and

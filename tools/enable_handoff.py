@@ -103,7 +103,9 @@ def _validate(r):
     _require(type(r) is Request and type(r.ticket) is str and type(r.config) is str)
     config = lanes._loads(r.config)
     _require(pool.canonical(config) == r.config and config["generation"] == r.ticket)
-    _require(config["slots"] == 5)  # Single-lane recovery needs a separate, manual review.
+    # Even a renewable worker must start with a fresh initial plan. Renewal
+    # and one-lane recovery have their own retirement and ledger checks.
+    _require(config["slots"] == 5 and "parent_sha256" not in config)
     _require(type(r.zones) is tuple and _zones(r.zones) == r.zones)
     _require(config["source"] == SOURCE and config["digest"] == DIGEST
              and _hash(config["seed_sha256"]) and r.ticket not in config["boots"]
@@ -132,22 +134,40 @@ def _receipt(r, c, now, *, admission=True):
 
 
 def _key(r):
-    return "enable_handoff:v1:" + r.ticket
+    return cut.HANDOFF + r.ticket
 
 
 def _record(r, stage, c=None):
     return json.dumps([lanes.digest(r._asdict()), stage, c.receipt_sha256 if c else None])
 
 
+def _pin(r):
+    return [lanes.digest(r._asdict()), r.manifest_sha256]
+
+
+def _check_pin(db, r):
+    _require(db.execute("SELECT value FROM settings WHERE key=?",
+                        (cut.HANDOFF_PIN + r.ticket,)).fetchone() == (json.dumps(_pin(r)),))
+
+
+def _check_pair(db, r, stage, c=None):
+    _check_pin(db, r)
+    _require(db.execute("SELECT value FROM settings WHERE key=?",
+                        (_key(r),)).fetchone() == (_record(r, stage, c),))
+
+
 def _advance(db, r, old, new, c=None):
+    _check_pin(db, r)
     before = _record(r, old, c if old not in ("armed", "polling") else None)
     _require(db.execute("UPDATE settings SET value=? WHERE key=? AND value=?",
                         (_record(r, new, c), _key(r), before)).rowcount == 1)
+    _check_pair(db, r, new, c)
 
 
 def status(store, request):
     """Last durable stage only, never permission to proceed, retry or infer live readiness."""
     _validate(request)
+    _require(store.setting(cut.HANDOFF_PIN + request.ticket) == _pin(request))
     row = store.setting(_key(request))
     _require(type(row) is list and len(row) == 3 and row[0] == lanes.digest(request._asdict()))
     _require((row[1] in ("armed", "polling") and row[2] is None)
@@ -173,24 +193,27 @@ def _arm_tx(db, r):
     """Shared by the ordinary operator and the atomic quiet-window handoff."""
     _validate(r)
     _require(cut._release_state(db, r.ticket, r.config)[0] == r.fingerprint)
+    # Keep the immutable intent distinct from mutable progress. Loss of one
+    # record must not turn this into an unarmed generic release or allow replay.
+    _require(db.execute("INSERT OR IGNORE INTO settings VALUES (?,?)",
+                        (cut.HANDOFF_PIN + r.ticket, json.dumps(_pin(r)))).rowcount == 1)
     _require(db.execute("INSERT OR IGNORE INTO settings VALUES (?,?)",
                         (_key(r), _record(r, "armed"))).rowcount == 1)
+    _check_pair(db, r, "armed")
 
 
 # Both Hub assignment paths reserve work via UPDATE ... RETURNING. A persistent
 # barrier, unlike a process lock, survives an interrupted or partial placement.
 # Only the reviewed Enable edge is held; hello, results and intake still work.
-_BARRIER = "enable_handoff_pending_v1"
+_BARRIER = cut.HANDOFF_BARRIER
 
 
 def _barrier(r):
-    # Both interpolated fields have strict lowercase-hex validation.
-    return (f"CREATE TRIGGER {_BARRIER} BEFORE UPDATE OF status ON submissions "
-            f"/* {r.ticket} {r.manifest_sha256} */ WHEN NEW.status='assigned' AND "
-            f"(NEW.task='{e.TASK}' OR NEW.node_id='{e.NODE}') BEGIN SELECT RAISE(IGNORE); END")
+    return cut.handoff_barrier(r.ticket, r.manifest_sha256)
 
 
 def _binding(db, r, *, ready=False, intake=None):
+    _check_pin(db, r)
     expected = {
         cut.POOL: r.config,
         cut.GENERATION + e.NODE: json.dumps(r.ticket),
@@ -242,15 +265,19 @@ class _Release:
         with self.store.tx() as db:
             phase = "release" if self.verified else "completion"
             self.guard(phase)  # Recheck the lease after acquiring the writer lock.
+            if self.verified:
+                # Core release must see the exact dispatch hold before any routing change.
+                db.execute(_barrier(self.r))
             yield db
             if self.verified:
-                db.execute(_barrier(self.r))
                 self.binding = _binding(db, self.r, intake=self.intake)
                 waiting = cut._queued(db, [e.TASK])
                 _require(self.waiting.issubset(waiting))
                 self.waiting = waiting
                 _advance(db, self.r, "releasing", "released", self.c)
             self.guard(phase)  # A late revocation must roll back both settings.
+            if self.verified:
+                _check_pair(db, self.r, "released", self.c)
 
     def check(self, db, *, ready=False):
         _require(_binding(db, self.r, ready=ready, intake=self.intake) == self.binding)
@@ -425,6 +452,7 @@ def run(store, request, *, zones, poll_completion, verify_current, still_authori
         _require(cut._release_state(db, r.ticket, r.config)[0] == r.fingerprint)
         _advance(db, r, "polling", "releasing", c)
         guard("completion")
+        _check_pair(db, r, "releasing", c)
     release = _Release(store, r, c, guard, waiting, intake=intake)
 
     def confirm(ticket, fingerprint, snapshot):
@@ -445,6 +473,7 @@ def run(store, request, *, zones, poll_completion, verify_current, still_authori
         _require(not db.execute("SELECT 1 FROM enable_lane_hello LIMIT 1").fetchone())
         _advance(db, r, "released", "placing", c)
         guard("placement")
+        _check_pair(db, r, "placing", c)
 
     guard("placement")
     started = now()
@@ -467,6 +496,7 @@ def run(store, request, *, zones, poll_completion, verify_current, still_authori
             enable_arrivals.finish(db, intake)
         db.execute("DROP TRIGGER " + _BARRIER)
         guard("ready")
+        _check_pair(db, r, "completed", c)
         # A newer HELLO requires another observed poll. Check age at commit
         # after the final local lease check, not only at first observation.
         _require(tuple(row[2] for row in rows) ==

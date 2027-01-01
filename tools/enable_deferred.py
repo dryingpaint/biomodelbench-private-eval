@@ -189,7 +189,8 @@ def _admit(store, raw, *, authority, prepare):
         _require(type(config) is str and len(config) <= 1024)
         doc = lanes._loads(config)
         _require(doc["generation"] == ticket and doc["source"] == handoff.SOURCE
-                 and doc["digest"] == handoff.DIGEST and doc["slots"] == 5)
+                 and doc["digest"] == handoff.DIGEST and doc["slots"] == 5
+                 and "parent_sha256" not in doc)
         proposal = _IdleCut(store, key, binding, guard, config, request_sha)
         try:
             proposal.begin()

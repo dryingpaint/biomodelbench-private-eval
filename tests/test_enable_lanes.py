@@ -677,9 +677,12 @@ def test_204_reports_busy_before_provider_reserve_and_through_exclusive_drain(po
     assert request(pool, 0, busy=False) == (204, None)
 
 
-def test_busy_allows_proven_cut_only_after_all_claims_and_receipts_settle(pool):
+def test_busy_allows_proven_cut_only_after_all_claims_and_receipts_settle(pool, monkeypatch):
     from test_enable_pool_release import candidate, install
 
+    # Flush these small loopback replies after the handler returns. Otherwise the
+    # client can start the cut while the last poll still holds its shared lock.
+    monkeypatch.setattr(pool.handler, "wbufsize", 1 << 20)
     s = pool.s
     first, second = queue(pool, "v0"), queue(pool, "v1")
     assert request(pool, 3)[1]["submission_id"] == first

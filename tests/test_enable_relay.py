@@ -335,6 +335,12 @@ def test_even_an_armed_hash_is_not_enough(relay, change):
     f.request = f.request._replace(review_sha256=partner.sha(f.records["review.json"]))
     f.store.set_setting(f.handoff._key(f.request),
                         json.loads(f.handoff._record(f.request, "polling")))
+    # A matching progress row alone no longer identifies an armed request.
+    with pytest.raises(ValueError):
+        f.handoff.status(f.store, f.request)
+    # Model an originally armed request for the altered packet. The packet
+    # checks below must still reject it even if both local records agree.
+    f.store.set_setting(f.handoff.cut.HANDOFF_PIN + f.request.ticket, f.handoff._pin(f.request))
     assert f.handoff.status(f.store, f.request) == "polling"
     with pytest.raises(ValueError) as failure:
         f.stage()

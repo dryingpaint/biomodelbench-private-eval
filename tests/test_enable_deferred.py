@@ -174,6 +174,47 @@ def event(tmp_path, monkeypatch):
     return f
 
 
+def test_successor_never_reaches_initial_cut(event, monkeypatch):
+    f = event
+    make_plan = f.change.frozen_plan
+    monkeypatch.setattr(f.handoff, "SOURCE", "7" * 40)
+    monkeypatch.setattr(f.handoff, "DIGEST", "sha256:" + "9" * 64)
+    monkeypatch.setattr(f.req, "SOURCE", f.handoff.SOURCE)
+    monkeypatch.setattr(f.req, "DIGEST", f.handoff.DIGEST)
+    f.raw = f.req._request("a" * 32, NOW - 3600)
+
+    def successor(*args):
+        obj = json.loads(make_plan(*args))
+        return pool.canonical(dict(obj, parent_sha256="8" * 64))
+
+    f.change.frozen_plan = successor
+    monkeypatch.setattr(f.watcher._IdleCut, "begin", lambda *_: pytest.fail("started cut"))
+    refused(f)
+    assert f.trail == ["verified"]
+    f.free()
+
+
+def test_deferred_cut_never_releases_via_unwrapped_store(event):
+    f, s = event, event.store
+    arrive = f.arrive
+
+    def check():
+        arrive()
+        register(s, "inflight", False)
+        with pytest.raises(ValueError):
+            cut.release_enable_pool(s, f.r.ticket, f.config,
+                                    verify_retirement_and_readiness=lambda *_: True)
+        assert cut.is_held(s, e.NODE) and not s.setting(cut.POOL)
+        assert f.handoff.status(s, f.r) == "polling"
+        commit(s, "inflight", False)
+
+    f.arrive = check
+    f.go()
+    assert f.handoff.status(s, f.r) == "completed"
+    assert s.q("SELECT id FROM submissions WHERE status='queued' ORDER BY id") == [
+        ("during",), ("inflight",)]
+
+
 def test_delayed_request_complete(event):
     f = event
     c = f.go()

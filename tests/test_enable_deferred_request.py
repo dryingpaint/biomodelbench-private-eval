@@ -34,7 +34,7 @@ def test_narrow_request(monkeypatch):
         issued_at=NOW, expires_at=NOW + 86400, project=approve.PROJECT,
         provider=approve.POOL + "/providers/attestation", task=e.TASK, node=e.NODE,
         v7_package_sha256=e.V7_PACKAGE_SHA256, slots=5, mode="initial-finite-validation",
-        intake="observe-validation-and-registration-v1",
+        intake="preserve-client-uploads-v2",
         from_digest=e.DIGEST, source=swap.SOURCE, digest=swap.DIGEST, provenance_sha256=swap.PROOF,
     ))
     for key in doc:
@@ -42,7 +42,8 @@ def test_narrow_request(monkeypatch):
                         {**doc, key: None}):
             with pytest.raises(ValueError):
                 r.parse(wire(invalid))
-    for change in ({"action": "approve"}, {"slots": 5.0}, {"slots": 1}, {"renew": True},
+    for change in ({"intake": "observe-validation-and-registration-v1"},
+                   {"action": "approve"}, {"slots": 5.0}, {"slots": 1}, {"renew": True},
                    {"nonce": "0"*32}, {"nonce": "A"*32}, {"nonce": "a"*31}, {"issued_at": True},
                    {"expires_at": NOW + 86401}, {"issued_at": 0, "expires_at": 86400},
                    {"digest": e.DIGEST}, {"mode": "renew"}, {"project": e.PROJECT}):

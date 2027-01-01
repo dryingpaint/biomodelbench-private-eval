@@ -207,7 +207,13 @@ zones, worker and operation identities, the exact VM bodies and expiry; make a
 durable one-use reservation before placement; verify physical attestation and
 readiness; and respect the same fence on every action. The tests use fakes.
 
-Before release, the original drain holds. In the same transaction that commits
+Before release, the original drain holds. Arming records the original request
+and manifest separately from mutable progress. If either record is missing or
+inconsistent, stop and reconcile. These two local records protect against
+selective loss, not a database rollback, and never confer permission.
+Do not resume a ticket from an earlier release without the matching records.
+The generic pool-release routine cannot substitute for the guided exchange.
+In the same transaction that commits
 the reviewed generation, a persistent Enable-only assignment barrier replaces
 those holds. It stays closed through placement, including after process loss.
 Only a verified five-worker handoff with five fresh matching Hub check-ins,

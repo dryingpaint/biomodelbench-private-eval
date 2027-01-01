@@ -49,7 +49,7 @@ def _request(nonce, issued_at):
                  nonce=nonce, issued_at=issued_at, expires_at=issued_at + TTL,
                  project=PROJECT, provider=PROVIDER, task=TASK, node=NODE,
                  v7_package_sha256=V7, slots=5, mode="initial-finite-validation",
-                 intake="observe-validation-and-registration-v1",
+                 intake="preserve-client-uploads-v2",
                  from_digest=OLD, source=SOURCE, digest=DIGEST, provenance_sha256=PROOF)
 
 
@@ -117,6 +117,7 @@ def _confirm():
           f"Expected previous image: {OLD}\nRequested image: {DIGEST}\n"
           "Request one supervised switch to five isolated validation workers, valid for 24 hours.\n"
           "Keep incoming validations queued and final submissions registered.\n"
+          "New uploads can finish later; they are not evaluations until committed.\n"
           "This does not approve access, pause scoring, start workers or authorize renewals.")
     answer = input(f"Type {challenge} to request: ")
     _foreground()

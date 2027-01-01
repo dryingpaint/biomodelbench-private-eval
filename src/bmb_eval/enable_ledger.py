@@ -44,6 +44,8 @@ CREATE TABLE pool (
 CREATE TABLE pool_slots (
     lane INTEGER PRIMARY KEY, session TEXT UNIQUE, sid TEXT UNIQUE
 );
+CREATE TABLE pool_closed (lane INTEGER PRIMARY KEY);
+CREATE TABLE pool_settled (proof TEXT NOT NULL);
 CREATE TABLE pool_claims (
     sid TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, bundle TEXT NOT NULL,
     split TEXT NOT NULL, lane INTEGER NOT NULL, session TEXT NOT NULL,
@@ -147,6 +149,49 @@ def _open(db, raw):
     _require(not db.execute("SELECT 1 FROM sqlite_schema WHERE type IN ('trigger','view')").fetchone())
 
 
+def _settled(db):
+    """Bind posted charges and receipts (including the pre-pool seed) in order.
+
+    Only the existing authenticated, generation-fenced snapshot is authority.
+    This extra invariant catches accidental partial history changes *inside*
+    that snapshot. It is not a substitute for independent retirement checks.
+    """
+    proof = hashlib.sha256()
+    for row in db.execute(
+        "SELECT s.*, p.* FROM submissions s LEFT JOIN pool_claims p ON p.sid=s.id "
+        "WHERE s.posted=1 ORDER BY s.id"
+    ):
+        proof.update(_json(row).encode())
+    return proof.hexdigest()
+
+
+def _inventory(db, plan):
+    """Only one owner per occupied slot, and one slot per undelivered job."""
+    rows = db.execute("SELECT lane,session,sid FROM pool_slots ORDER BY lane").fetchall()
+    _require([row[0] for row in rows] == list(range(plan["slots"])))
+    closed = {lane for lane, in db.execute("SELECT lane FROM pool_closed")}
+    _require(closed.issubset(range(plan["slots"])))
+    held = {}
+    for lane, session, sid in rows:
+        if session is None:
+            _require(sid is None)
+            continue
+        _require(lane not in closed and type(session) is str and re.fullmatch("[0-9a-f]{64}", session))
+        if sid is not None:
+            _require(_sid(sid))
+            held[sid] = (lane, session)
+    _require(not db.execute(
+        "SELECT 1 FROM pool_claims p LEFT JOIN submissions s ON p.sid=s.id "
+        "WHERE s.id IS NULL LIMIT 1"
+    ).fetchone())
+    for sid, lane, session, generation in db.execute(
+        "SELECT s.id,p.lane,p.session,p.generation FROM submissions s "
+        "LEFT JOIN pool_claims p ON p.sid=s.id WHERE s.posted=0"
+    ):
+        _require(generation == plan["generation"] and held.pop(sid, None) == (lane, session))
+    _require(not held)
+
+
 class Ledger:
     def __init__(self, sealed: confidential.SealedState, config: dict, lane: int, boot: str):
         self._plan = enable_pool_config.canonical(config)
@@ -245,6 +290,8 @@ class Ledger:
             self._key, self._keygen = key, keygen
 
     def _bootstrap(self, db):
+        # A successor is never permission to create a missing ledger.
+        enable_pool_config.lineage([self._config])
         # Versioning is enabled on the dedicated bucket. Even deletion of
         # both live objects must never select the old node ledger again.
         _require(not self._generation(BOOTSTRAP))
@@ -255,6 +302,7 @@ class Ledger:
         _open(db, confidential.decrypt(self._key, seed, self._sealed.aad))
         _validate_seed(db)
         db.executescript(_SCHEMA)
+        db.execute("INSERT INTO pool_settled VALUES (?)", (_settled(db),))
         self._pins()
         # Consume permission *before* creating the first mutable snapshot. A
         # crash here permanently blocks automatic bootstrap, including lane 0.
@@ -270,7 +318,7 @@ class Ledger:
         db.executemany("INSERT INTO pool_slots(lane) VALUES(?)",
                        ((i,) for i in range(self._config["slots"])))
 
-    def _load(self, db, gen, fence, initialize):
+    def _load(self, db, gen, fence, initialize, *, observe=False):
         if not gen and not fence and initialize:
             self._bootstrap(db)
             return
@@ -294,16 +342,49 @@ class Ledger:
             _require(origin == _json([first, keygen]).encode())
             self._marker = g
         _require(str(self._marker) == marker)
+        _require(db.execute("SELECT proof FROM pool_settled").fetchall() == [(_settled(db),)])
+        old = enable_pool_config.validate(json.loads(plan))
+        _require(enable_pool_config.canonical(old) == plan)
+        _inventory(db, old)
+        history = []
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' "
+                      "AND name='pool_retired'").fetchone():
+            for index, raw in db.execute("SELECT epoch,plan FROM pool_retired ORDER BY epoch"):
+                prior = json.loads(raw)
+                _require(index == len(history) and enable_pool_config.canonical(prior) == raw)
+                history.append(prior)
+        enable_pool_config.lineage(history + [old])
+        first_plan = history[0] if history else old
+        _require(first == _sha(enable_pool_config.canonical(first_plan).encode()))
+        if plan == self._plan and "parent_sha256" in old:
+            _require(not db.execute("SELECT 1 FROM pool_closed WHERE lane=?", (self._lane,)).fetchone())
         if plan != self._plan:
-            old = enable_pool_config.validate(json.loads(plan))
-            _require(initialize and old["slots"] == 5 and self._config["slots"] == 1)
-            _require(old["generation"] != self._config["generation"]
-                     and set(old["boots"]).isdisjoint(self._config["boots"]))
+            enable_pool_config.lineage(history + [old, self._config])
             _require(not db.execute("SELECT 1 FROM pool_slots WHERE session IS NOT NULL OR sid IS NOT NULL").fetchone())
             _require(not db.execute("SELECT 1 FROM submissions WHERE status!='done' OR posted!=1").fetchone())
+            if self._config["slots"] == 5:
+                _require(db.execute("SELECT lane FROM pool_closed ORDER BY lane").fetchall()
+                         == [(i,) for i in range(5)])
+            if observe:
+                return False
+            _require(initialize and self._lane == 0)
+            db.execute("CREATE TABLE IF NOT EXISTS pool_retired "
+                       "(epoch INTEGER PRIMARY KEY, plan TEXT NOT NULL UNIQUE)")
+            db.execute("INSERT INTO pool_retired VALUES (?, ?)", (len(history), plan))
             db.execute("UPDATE pool SET plan=?", (self._plan,))
             db.execute("DELETE FROM pool_slots")
+            db.execute("DELETE FROM pool_closed")
             self._slots(db)
+        if observe:
+            session, sid = self._slot(db)
+            if session is not None or sid is not None:
+                # _serve must be able to deliver a finished outbox before
+                # check(). This does not transfer ownership of the session.
+                _require(session is not None and sid is not None)
+                _, owner, split, mid, denied, status, charged, raw, posted = self._record(db, sid)
+                _require(owner == session and status == "done" and not posted)
+                _require(self._gated(json.loads(raw), sid, mid, split, denied, charged == split) == raw)
+        return True
 
     def _save(self, db, gen, fence):
         db.commit()
@@ -317,7 +398,7 @@ class Ledger:
         self._upload(FENCE, proof, fence)
         self._pins()
 
-    def _tx(self, action, *, initialize=False, retire=False):
+    def _tx(self, action, *, initialize=False, retire=False, observe=False):
         with self._lock:
             _require(self._pid == os.getpid() and not self._closed)
             for attempt in range(18):
@@ -325,6 +406,9 @@ class Ledger:
                     self._pins()
                     fence, gen = self._generation(FENCE), self._generation(STATE)
                     with closing(sqlite3.connect(":memory:")) as db:
+                        if observe:
+                            _require(not initialize and not retire and action is None)
+                            return self._load(db, gen, fence, False, observe=True)
                         self._load(db, gen, fence, initialize)
                         value = action(db)
                         if db.total_changes:
@@ -341,9 +425,14 @@ class Ledger:
         raise LedgerError()
 
     def initialize(self):
-        """Explicit operator-only bootstrap, or drained 5→1 migration; never on restart."""
+        """Explicit bootstrap, fallback or parent-bound renewal; never a replay."""
         _require(self._lane == 0)
         self._tx(lambda db: None, initialize=True)
+
+    def renewal_ready(self):
+        """Follower-only. False means the exact closed parent is still current."""
+        _require(self._lane > 0 and "parent_sha256" in self._config)
+        return self._tx(None, observe=True)
 
     def check(self):
         """Claim a process-unique session under this approved slot's boot identity."""
@@ -351,6 +440,7 @@ class Ledger:
             session, sid = self._slot(db)
             if session != self._session:
                 _require(session is None and sid is None)
+                db.execute("DELETE FROM pool_closed WHERE lane=?", (self._lane,))
                 db.execute("UPDATE pool_slots SET session=? WHERE lane=?", (self._session, self._lane))
         self._tx(claim)
 
@@ -362,6 +452,7 @@ class Ledger:
         """Only the owner can cleanly release a lane. Silence is never retirement."""
         def retire(db):
             _require(self._slot(db) == (self._session, None))
+            db.execute("INSERT INTO pool_closed VALUES (?)", (self._lane,))
             db.execute("UPDATE pool_slots SET session=NULL WHERE lane=?", (self._lane,))
         self._tx(retire, retire=True)
 
@@ -513,6 +604,7 @@ class Ledger:
                 _require(self._slot(db)[1] == sid)
                 db.execute("UPDATE submissions SET posted=1 WHERE id=?", (sid,))
                 db.execute("UPDATE pool_slots SET sid=NULL WHERE lane=?", (self._lane,))
+                _require(db.execute("UPDATE pool_settled SET proof=?", (_settled(db),)).rowcount == 1)
         self._tx(ack)
 
     def pending(self) -> list[tuple[str, dict]]:

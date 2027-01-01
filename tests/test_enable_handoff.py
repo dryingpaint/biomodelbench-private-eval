@@ -105,6 +105,89 @@ def s(tmp_path, monkeypatch):
     return store
 
 
+def test_initial_kit_never_accepts_a_renewal_when_repinned(s, monkeypatch):
+    # The original constants implicitly exclude a parent. A successor image
+    # can renew, but its first placement must still be parentless.
+    monkeypatch.setattr(op, "SOURCE", "7" * 40)
+    monkeypatch.setattr(op, "DIGEST", "sha256:" + "9" * 64)
+    request = op.arm(s, **inputs(s))
+    cfg = dict(op._validate(request), parent_sha256="8" * 64)
+    manifest = pool.canonical(cfg)
+    bound = request._replace(config=manifest, manifest_sha256=sha(manifest.encode()))
+    with pytest.raises(ValueError):
+        op._validate(bound)
+    assert stage(s, request) == "armed"
+
+
+@pytest.mark.parametrize("phase", ["armed", "polling", "releasing"])
+def test_guided_ticket_cannot_use_bare_pool_release(s, phase):
+    plan = inputs(s)
+    request = op.arm(s, **plan)
+    if phase != "armed":
+        with s.tx() as db:
+            op._advance(db, request, "armed", "polling")
+            if phase == "releasing":
+                op._advance(db, request, "polling", "releasing", proof(request))
+    with pytest.raises(ValueError):
+        cut.release_enable_pool(s, request.ticket, plan["config"],
+                                verify_retirement_and_readiness=lambda *_: True)
+    assert op.status(s, request) == phase and cut.is_held(s, e.NODE)
+    assert s.setting(cut.POOL) is None and not held(s)
+
+
+def test_lost_progress_never_turns_guided_ticket_into_an_ordinary_cut(s):
+    plan = inputs(s)
+    r = op.arm(s, **plan)
+    s.q("DELETE FROM settings WHERE key=?", (op._key(r),))
+    with pytest.raises(ValueError):
+        cut.release_enable_pool(s, r.ticket, plan["config"],
+                                verify_retirement_and_readiness=lambda *_: True)
+    assert cut.is_held(s, e.NODE) and s.setting(cut.POOL) is None
+    with pytest.raises(ValueError):
+        op.arm(s, **plan)
+
+
+@pytest.mark.parametrize("phase", ["armed", "release", "ready"])
+def test_missing_intent_refuses_handoff_and_retains_queue(s, phase):
+    plan = inputs(s)
+    r = op.arm(s, **plan)
+
+    def lose_pin():
+        s.q("DELETE FROM settings WHERE key=?", (cut.HANDOFF_PIN + r.ticket,))
+
+    def verify(_r, _c, at):
+        if at == phase:
+            lose_pin()
+        return True
+
+    if phase == "armed":
+        lose_pin()
+    with pytest.raises(ValueError):
+        op.run(s, r, **callbacks(s, verify_current=verify))
+    assert cut.is_held(s, e.NODE) or held(s)
+    assert not s.q("SELECT 1 FROM enable_lane_claims")
+
+
+@pytest.mark.parametrize("key", [cut.HANDOFF, cut.HANDOFF_PIN])
+@pytest.mark.parametrize("at,prior", [("placing", "released"), ("completed", "placing")])
+def test_completion_commit_requires_both_records(s, key, at, prior):
+    r = op.arm(s, **inputs(s))
+    s.q("CREATE TRIGGER simulate_completion_loss AFTER UPDATE ON settings "
+        f"WHEN NEW.key='{op._key(r)}' AND json_extract(NEW.value,'$[1]')='{at}' "
+        f"BEGIN DELETE FROM settings WHERE key='{key + r.ticket}'; END")
+    calls = []
+
+    def place(r, c, plan):
+        calls.append(r.ticket)
+        return ready(s, r)
+
+    with pytest.raises(ValueError):
+        op.run(s, r, **callbacks(s, place_once=place))
+    assert held(s) and stage(s, r) == prior
+    assert calls == ([] if at == "placing" else [r.ticket])
+    assert not s.q("SELECT 1 FROM enable_lane_claims")
+
+
 def test_same_client_queue_before_during_and_after_dispatch(hub, monkeypatch):
     store, url, blobs, _ = hub
     setup_enable(store, monkeypatch)
@@ -210,6 +293,14 @@ def test_invalid_authority_scope_even_with_fresh_fingerprint(s, fault):
         cfg["seed_sha256"] = "0" * 64
     if fault in ("ticket", "boot"):
         cfg["boots"][0] = args["ticket"] if fault == "ticket" else "0" * 32
+    if fault == "ticket":
+        # Collision is now refused at the lower-level history gate too.
+        with pytest.raises(ValueError, match="Reused Enable identity"):
+            cut.enable_pool_fingerprint(s, args["ticket"], cfg)
+        with pytest.raises(ValueError):
+            op.arm(s, **args)
+        assert cut.is_held(s, e.NODE)
+        return
     args.update(fingerprint=cut.enable_pool_fingerprint(s, args["ticket"], cfg),
                 manifest_sha256=sha(pool.canonical(cfg).encode()))
     with pytest.raises(ValueError):

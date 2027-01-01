@@ -5,6 +5,12 @@ approval. No daemon, job, endpoint, signer, service account, cloud adapter,
 budget or default authority is added. Do not run the existing interactive swap
 early: the original worker can still need its old approval to finish and save.
 
+The supervised replacement code in this source tree does not make the
+current signed worker renewable. The request and owner helper still select
+the original finite release. To support repeated waves, qualify the same
+renewable image from the first installation, with matching independently
+reviewed owner and operator tooling. Do not reuse the finite command.
+
 ## What the requester sees
 
 After Enable has independently provisioned the reviewed request file and
@@ -113,19 +119,36 @@ and provider are different authorities, not interchangeable credentials.
   may retain the same **unconsumed** request for a later readiness event,
   subject to fresh evidence and expiry. No busy-wait or deadline extension.
 - The explicitly reviewed ticket includes the intake policy and exact
-  observer schema. Transactional observers record only IDs and states
-  in the same Hub DB. Ordinary arrivals can go from uploading to queued;
+  observer schema. The new `preserve-client-uploads-v2` request is not
+  interchangeable with v1. Transactional observers retain only IDs,
+  states and fingerprints in the same Hub DB. Ordinary arrivals can go from uploading to queued;
   a final registration can go from uploading-final to registered, never
   queued. No resubmission, model edits, quota reset, copied result or new
   evaluation. A finishing validation keeps its original `:score` account
   and exclusive lane-zero reservation. Tests remain exclusive. Existing records stay
   pinned. An unsupported arrival or mutation requires reconciliation.
   Only the scratch observers are removed on successful dispatch.
+- Before the cut, any upload or other active work still wins the window.
+  During the cut, a **new, uncommitted client upload** can stay an upload
+  while other jobs start. The checked API records its entire standalone
+  or family membership in the insert transaction. It has no worker, result,
+  assignment or charge. Recheck identity, manifest, role, state and all
+  siblings at release. Keep the pending fingerprint until the same client
+  commits the complete group or the Hub's existing abandonment process
+  removes the last uncommitted row. Never run, rescue, delete or auto-commit
+  a pending upload as part of switching. A missing file still needs the
+  original client; normal abandonment and quota limits still apply.
+- Use the original **parent submission ID** to commit a family. Do not
+  post individual child IDs. Recount the shared allowance inside the
+  commit transaction. A losing contender is still over budget; it cannot
+  hold up other validations or silently gain a new attempt. Subsequent
+  supervised renewals and standard drains still require settled uploads.
 - The originals, submissions and launch settings are preserved, but
   **there is no guarantee of zero scoring delay**. New assignments wait
   between the verified quiet cut and five-way readiness (15 minutes for
-  admission; one shared 20-minute readiness deadline). A pending transfer
-  gets up to 60 seconds to settle at the final gate. A timeout, authority
+  admission; one shared 20-minute readiness deadline). An upload without
+  a verified client plan gets up to 60 seconds to settle at the final gate.
+  A timeout, authority
   failure, missing delivery, crash or partial deployment can keep dispatch
   held. Preserve evidence and reconcile both sides; never clear holds,
   replay the command or fall back automatically.

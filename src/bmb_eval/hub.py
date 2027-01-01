@@ -47,7 +47,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import enable_lanes, enable_once, enable_shared, finish_reuse, release, scorer_drain
+from . import enable_arrivals, enable_lanes, enable_once, enable_shared, finish_reuse, release, scorer_drain
 from .blobs import BlobCache, check_manifest, manifest_id
 from .contract import Contract
 from .errors import ERRORS, EvalError
@@ -280,6 +280,32 @@ class GCSBlobs:
 def _public_status(status: str) -> str:
     """done, registered (a final candidate: kept, not run on validation), or pending."""
     return status if status in ("done", "registered") else "pending"
+
+
+_BUDGET = ("SELECT eval_budget, (SELECT COUNT(DISTINCT COALESCE(group_id, id)) FROM submissions "
+           "WHERE agent=agents.name AND split='validation' AND status IN ('queued','assigned','done',"
+           "'once_starting','once_ready','once_claimed')) FROM agents WHERE name=?")
+
+_COMMIT_ROWS = ("SELECT status, manifest_id, group_id, task, id, created, kind, split, "
+                "node_id IS NULL AND assigned IS NULL AND result IS NULL FROM submissions "
+                "WHERE (id=? OR group_id=?) AND agent=?")
+
+
+def _check_enable_commit(db, agent, sid, original):
+    """After concurrent work, acknowledge only the same, fully committed submission."""
+    rows = db.execute(_COMMIT_ROWS, (sid, sid, agent)).fetchall()
+    status, mid = original[0][:2]
+    if ({r[1:-1] for r in rows} != {r[1:-1] for r in original}
+            or any(r[0] != status or r[1] != mid or not r[-1] for r in original)):
+        raise finish_reuse.Refused()
+    states = {r[0] for r in rows}
+    if states == {status} and all(r[-1] for r in rows):
+        return
+    if status == "uploading_final" and states == {"registered"}:
+        raise finish_reuse.Committed("registered")
+    if status == "uploading" and states <= {"queued", "assigned", "done"}:
+        raise finish_reuse.Committed("done" if states == {"done"} else "pending")
+    raise finish_reuse.Refused()
 
 
 # Said with every predict_runtime_error, whatever the model printed: a fixed text can't carry
@@ -670,16 +696,12 @@ class HubStore:
     def budget(self, agent: str) -> tuple[int | None, int]:
         """(evaluation budget, evaluations used) for an attempt. Uploads that were never
         committed don't count (nor final candidates, which aren't run on validation)."""
-        cap = self.q("SELECT eval_budget FROM agents WHERE name=?", (agent,), one=True)[0]
-        used = self.q("SELECT COUNT(DISTINCT COALESCE(group_id, id)) FROM submissions WHERE agent=? "
-                      "AND split='validation' AND status IN ('queued','assigned','done',"
-                      "'once_starting','once_ready','once_claimed')", (agent,), one=True)[0]
-        return cap, used
+        return self.q(_BUDGET, (agent,), one=True)
 
     # --------------------------------------------------------- submissions
 
     def add_submission(self, sid: str, tasks: list[str], agent: str, manifest: dict, family: bool,
-                       final: bool, *, key=None, route=None, owner=None) -> str:
+                       final: bool, *, key=None, route=None, owner=None, checked_client=False) -> str:
         """Record an upload: its manifest once, and a row per dataset (a family submission is
         one row per dataset, sharing a group id). Returns the manifest's id."""
         mid, kind, now = manifest_id(manifest), self.agent_kind(agent), time.time()
@@ -699,6 +721,9 @@ class HubStore:
                 db.execute("INSERT INTO submissions (id, task, agent, created, status, node_id, result, "
                            "manifest_id, group_id, kind) VALUES (?,?,?,?, ?, NULL, NULL, ?, ?, ?)",
                            (rid, task, agent, now, "uploading_final" if final else "uploading", mid, gid, kind))
+            if checked_client and kind == "agent" and enable_shared.TASK in tasks:
+                # Only after inserting the entire family, before any commit can race it.
+                enable_arrivals.remember_client(db, f"{sid}-{enable_shared.TASK}" if family else sid)
         return mid
 
     @staticmethod
@@ -1788,7 +1813,7 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 if owner != agent:
                     uploads = plan_uploads(blobs, owner, files)
                 store.add_submission(sid, tasks, agent, manifest, bool(fam), final,
-                                     key=key, route=name, owner=owner)
+                                     key=key, route=name, owner=owner, checked_client=True)
             except finish_reuse.Refused:
                 return self._err(409, "reuse_refused", "Finish binding changed.")
             except ValueError:
@@ -1802,23 +1827,39 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
         def _commit(self, agent: str, sid: str) -> None:
             if enable_once.reserved(agent):
                 return self._err(409, "validation_only", "Requires a bounded operator launch.")
-            row = store.q("SELECT status, manifest_id FROM submissions WHERE (id=? OR group_id=?) AND agent=? "
-                          "LIMIT 1", (sid, sid, agent), one=True)
-            if not row:
+            original = store.q(_COMMIT_ROWS, (sid, sid, agent))
+            if not original:
                 return self._err(404, "not_found", "No such submission.")
+            row = original[0]
+            enable = any(r[3] == enable_shared.TASK for r in original)
+            if enable and len({r[0] for r in original}) > 1:
+                if all(r[0] in ("queued", "assigned", "done") for r in original):
+                    return self._send(200, {"submission_id": sid, "status": "pending"})
+                return self._err(409, "family_incomplete", "Family is only partly committed.")
             if row[0] not in ("uploading", "uploading_final"):
                 return self._send(200, {"submission_id": sid, "status": _public_status(row[0])})
+            # Use original upload rows, not today's enrollment. Neither Enable nor
+            # a sibling may independently spend the group's one validation slot.
+            group = row[2]
+            if group is not None and group != sid and (enable or store.q(
+                    "SELECT 1 FROM submissions WHERE group_id=? AND agent=? AND task=? LIMIT 1",
+                    (group, agent, enable_shared.TASK), one=True)):
+                return self._err(409, "family_commit_required", "Commit the family submission id.")
             final = row[0] == "uploading_final"
             scoped = finish_reuse.eligible(agent)
-            if not final and not scoped and not self._budget_left(agent):
+            if not final and not scoped and not enable and not self._budget_left(agent):
                 return
             key, owner = _h(self._bearer()), agent
             try:
-                if scoped:
+                if scoped or enable:
                     cap, used = store.budget(agent) if not final else (None, 0)
-                    with store.tx() as db:
-                        owner = finish_reuse.for_commit(db, agent, key, sid, row[1], row[0])
+                    if scoped:
+                        with store.tx() as db:
+                            owner = finish_reuse.for_commit(db, agent, key, sid, row[1], row[0])
                     if cap is not None and used >= cap:
+                        if enable:
+                            with store._conn() as db:
+                                _check_enable_commit(db, agent, sid, original)
                         return self._err(429, "budget_exhausted", "This attempt has used its evaluation.")
                 missing = missing_blobs(blobs, owner, store.manifest(row[1])["files"])
                 with store.tx() as db:
@@ -1829,9 +1870,30 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                     exhausted = (owner != agent and not final and db.execute(
                         "SELECT 1 FROM submissions WHERE agent=? AND split='validation' "
                         "AND status IN ('queued', 'assigned', 'done') LIMIT 1", (agent,)).fetchone())
+                    # The budget spans tasks. A different task can lose the last slot
+                    # to Enable while listing blobs too. Recount under the writer lock.
+                    if not enable and enable_arrivals.tracked(db, group or sid):
+                        raise finish_reuse.Refused()
+                    shared = enable or (not final and db.execute(
+                        "SELECT 1 FROM submissions WHERE agent=? AND split='validation' AND task=? LIMIT 1",
+                        (agent, enable_shared.TASK)).fetchone())
+                    if shared:
+                        _check_enable_commit(db, agent, sid, original)
+                    if enable:
+                        enable_arrivals.check_commit(db, sid)
+                    if shared and not final:
+                        cap, used = db.execute(_BUDGET, (agent,)).fetchone()
+                        exhausted = exhausted or (cap is not None and used >= cap)
                     if not missing and not exhausted:
-                        db.execute("UPDATE submissions SET status=? WHERE (id=? OR group_id=?) AND agent=? "
-                                   "AND status=?", ("registered" if final else "queued", sid, sid, agent, row[0]))
+                        target = "registered" if final else "queued"
+                        changed = db.execute("UPDATE submissions SET status=? WHERE (id=? OR group_id=?) "
+                                             "AND agent=? AND status=?", (target, sid, sid, agent, row[0]))
+                        if enable:
+                            expected = {(target, *r[1:]) for r in original}
+                            if (changed.rowcount != len(expected) or
+                                    set(db.execute(_COMMIT_ROWS, (sid, sid, agent))) != expected):
+                                raise finish_reuse.Refused()
+                            enable_arrivals.committed(db, sid)
             except finish_reuse.Committed as committed:
                 return self._send(200, {"submission_id": sid, "status": str(committed)})
             except finish_reuse.Refused:

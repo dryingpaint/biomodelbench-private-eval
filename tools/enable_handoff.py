@@ -230,7 +230,7 @@ def _binding(db, r, *, ready=False, intake=None):
     if intake is not None:
         _require(intake == r.ticket)
         arrivals = enable_arrivals.observe(db, intake)
-        _require(not ready or not enable_arrivals.pending(arrivals))
+        _require(not ready or not enable_arrivals.pending(db, arrivals))
     cut._pool_obligations(db, arrivals=arrivals)
     cut._retired_launch(db)
     active, parked = cut._claims(db, tasks, nodes, arrivals=arrivals)
@@ -297,7 +297,7 @@ def _sample(db, release, started):
         queued = cut._queued(db, [e.TASK])
         _require(release.waiting.issubset(queued))
         release.waiting = queued
-        return enable_arrivals.pending(arrivals)
+        return enable_arrivals.pending(db, arrivals)
     incoming = set()
     for row in db.execute(
         "SELECT id,task,manifest_id,agent,split,kind,group_id,created,status,node_id,assigned,result "
@@ -338,7 +338,7 @@ def _ready_tx(release, verify, guard, started):
             else:
                 with store.tx() as db:
                     if not _sample(db, release, started):
-                        yield db  # All release checks, including no uploads, still required.
+                        yield db  # Recheck every binding and any client-only plan at release.
                         return
                 _require(transfers)
                 transfers -= 1
@@ -375,8 +375,8 @@ def run(store, request, *, zones, poll_completion, verify_current, still_authori
     also attest all five distinct physical boots, their exact reviewed task
     bindings, empty initial inventories and readiness. The Hub's hello table
     does not retain inventory or task lists and cannot supply that proof.
-    Changed parked registrations/cancellations and incomplete uploads block
-    handoff. Only new ordinary uploads may finish into their exact queued rows.
+    Changed registrations/cancellations and unverified uploads block handoff.
+    Only the deferred v2 cut can preserve intact, new, wholly client-side plans.
     still_authorized(same arguments) checks the same continuously held revocable
     lease through commit; it MUST be local, nonblocking and free of I/O. Both
     must return literal True. No remote verifier runs in a Hub transaction.

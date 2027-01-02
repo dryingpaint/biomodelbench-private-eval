@@ -195,12 +195,12 @@ observer never makes requests as a worker. It retains reduced timing and
 identity evidence in process memory, not payloads, authorization headers or
 client addresses. A new inventory invalidates that boot's earlier proof.
 
-**The current signed candidate is not enough by itself.** Its client clears
+**The earlier signed candidate is not enough by itself.** Its client clears
 the poll ID on success and retains only the current busy bit. It does not
 export the preceding pair to a verifier. Do not interpret the second GET
-as worker-side evidence as well as Hub evidence. Before staging, require a
-separately reviewed and tested independent observation path. A worker change
-requires fresh build evidence, matching reviewed release pins and approval.
+as worker-side evidence as well as Hub evidence. The optional
+[delivery check](#worker-delivery-review) below rejects that image.
+It requires a new reviewed and signed build, matching release pins and approval.
 
 These receipts establish Hub activity, **not five physical GPUs**.
 The independent verifier supplies a bounded, zero-argument `read_verified_wave()`
@@ -222,11 +222,58 @@ Hub rows, poll IDs or placement receipts to copy. Return one immutable
   and a positive validation GPU check for each distinct machine. A generic
   self-test exit code or a VM's RUNNING state alone does not establish this.
 
-Keep the independent veto in force through commit. No authenticated
-verifier or standing approval is included. Missing evidence, a stale read,
+Keep the independent veto in force through commit. No installed verifier,
+approval or standing authority is included. Missing evidence, a stale read,
 loss of oversight, a short lease expiring during the final check or an
 ambiguous response must leave assignments held. Never construct verifier
 evidence from the Hub's own tracker or use the loopback fixture as authority.
+
+## Worker delivery review
+
+This is **source for review, not a release**. Never bypass the predecessor
+check in [Reviewer](../tools/enable_delivery_review.py). Before standby:
+
+* Independently review the new worker, build proof, release and placement
+  pins, owner job and fallback. Confirm the actual quota and budget. Use a
+  reviewed operator environment including the Hub, seal and stream extras
+  (the ordinary Hub installer alone is insufficient). The operator handling
+  the encrypted evidence must be explicitly cleared for that role. Disable
+  header collection, debug traces and dumps on this path, including proxies.
+* Verify [Google's public signer](https://docs.cloud.google.com/confidential-computing/confidential-space/docs/reference/token-validation-endpoint-fields)
+  independently with `tools.enable_device_proof.public_keys()`. Supply the
+  resulting trusted key set and a continuously maintained, nonblocking local
+  `current()` veto to one `Reviewer` on the operator thread. Stop on stale
+  keys, lost oversight or incompatible device evidence. The active reservation
+  must still independently verify the five physical instances and corresponding
+  insertion operations. A workload statement does not prove a reservation.
+* Pass that instance itself as `read_wave` to `watch_once`. In the authorized
+  `change.frozen_plan` callback, use `reviewer.boots(ticket)` as the five
+  boot labels **before** fingerprinting the plan. These fresh per-ticket
+  labels commit the authorized manifest to the verifier's ephemeral public
+  key without adding permissions, secrets or fields. Check both the
+  independently reviewed plan and those labels before any placement. The
+  recipient cannot be changed in transit. Keep its private key in memory only.
+
+After the original job is safely retired and the five held clients have
+all checked in and polled twice, one early idle HELLO aligns their next
+observations. No regular heartbeat is deferred. Each fresh read uses one
+challenge per lane on a normal empty response. The client checks the live
+GPU self-test binding, approved contract, permit and empty ledger, then uses
+the [local Confidential Space launcher](https://docs.cloud.google.com/confidential-computing/confidential-space/docs/connect-external-resources)
+for a custom, non-IAM audience and two nonces. The resulting statement
+binds the exact poll, busy bit, next poll, plan, lane and release. Only a
+sealed envelope travels on that next normal request. No new endpoint,
+job, dataset, result, IAM token or extra poll is needed.
+
+Independently qualify the launcher and delivery route, including the
+proxy header budget (up to six 3,072-character parts plus normal headers),
+real [Google device claims](https://docs.cloud.google.com/confidential-computing/confidential-space/docs/reference/token-claims),
+attestation rates and the 30-second total evidence deadline. The four-second
+launcher timeout is **not** a bound on storage latency. Only exact delivery,
+five distinct attested H100s and the existing live authority through commit
+can clear intake. A missing part, lost reply or later HELLO invalidating
+the evidence holds dispatch. Never replay an uncertain operation. The
+ordinary single-machine fallback and renewals do not use this mechanism.
 
 ## Offline acceptance
 
@@ -250,4 +297,7 @@ the hold, five new processes and settlement, including through the opt-in
 service. [Supervisor checks](../tests/test_enable_supervised_hub.py) exercise
 declined and stale decisions, predecessor drift, directory replacement, loss
 of supervision, ordinary CLI service and cooperative shutdown. None of these
-is a production trial.
+is a production trial. [Delivery tests](../tests/test_enable_delivery_switch.py)
+use synthetic device claims and an in-memory test recipient to exercise the
+normal request path and five-way settlement, including through the staffed Hub.
+They cannot qualify a physical machine, the provider job, or a deployment.

@@ -88,6 +88,21 @@ def test_minimal_reading_exact_binding_no_runtime_claim(f, numeric, monkeypatch,
     assert capsys.readouterr() == ("", "")
 
 
+@pytest.mark.parametrize("side", ["unused", "job", "execution"])
+def test_job_defaults_can_be_implicit_on_either_observation(f, side):
+    canonical = invocation.verify(f.policy, f.job, f.execution, f.env, now=NOW + 5)
+    task = {"unused": f.current["template"]["template"], "job": f.job["template"]["template"],
+            "execution": f.execution["template"]}[side]
+    del task["executionEnvironment"]
+    task["containers"][0]["resources"].update(cpuIdle=False, startupCpuBoost=False)
+    assert f.start() == flow.Reading(f.window, NOW + 5, canonical)
+    assert "executionEnvironment" not in task
+    assert task["containers"][0]["resources"]["cpuIdle"] is False
+    del task["maxRetries"]
+    if side != "unused":
+        stopped(f)
+
+
 def test_only_unused_then_pinned_startup_then_live_through_drain(f):
     watch = flow._Watch(f.window, f.control)
     watch.observe()

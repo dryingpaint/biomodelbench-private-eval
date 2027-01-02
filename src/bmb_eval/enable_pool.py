@@ -50,6 +50,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 class Client(node.HubAPI):
     """Bind every request to one release, one physical slot and one boot label."""
 
+    _delivery = None  # Installed only by the initial five-slot Lane.
+
     def __init__(self, url, secret, config, lane):
         super().__init__(url, secret)
         target = urlsplit(self.url)
@@ -80,6 +82,8 @@ class Client(node.HubAPI):
         if method == "GET":
             _require(path == "/v1/node/next" and self.poll is not None)
             headers["X-BMB-Enable-Poll"] = self.poll
+            if self._delivery is not None:
+                headers.update(self._delivery.outgoing(self.poll))
         data = _canonical(body).encode() if body is not None else None
         req = urllib.request.Request(self.url + path, data, headers, method=method)
         try:
@@ -90,6 +94,8 @@ class Client(node.HubAPI):
                     flags = response.headers.get_all("X-BMB-Enable-Busy")
                     _require(flags in (["0"], ["1"]))
                     self.busy = flags == ["1"]
+                    if self._delivery is not None:
+                        self._delivery.received(response.headers, self.poll, flags[0])
                     return None
                 _require(response.status == 200)
                 raw = response.read(32 * 1024 * 1024 + 1)
@@ -109,6 +115,8 @@ class Client(node.HubAPI):
         job = self._req("GET", "/v1/node/next")
         if job is not None:
             self.busy = True
+            if self._delivery is not None:
+                self._delivery.retire()
         self.poll = None
         return job
 
@@ -215,6 +223,15 @@ class Lane:
         self.waiting = None
         self.next_hello = 0.0
         self.stop = False
+        if (isinstance(self.api, Client) and self.api.config["slots"] == 5
+                and "parent_sha256" not in self.api.config):
+            from .enable_delivery import Delivery
+            if self.api._delivery is None:
+                self.api._delivery = Delivery(self)
+            else:
+                # Reusing a client for recovery must not rearm intake or
+                # reuse an answer from the previous scheduler.
+                self.api._delivery.retire()
 
     def _check_descriptor(self, sid, task, submitter, descriptor):
         _require(self.job is not None and self.job["submission_id"] == sid

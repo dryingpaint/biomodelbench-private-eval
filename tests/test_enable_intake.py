@@ -91,6 +91,8 @@ def _hello(client, **edits):
     "unconfirmed", "unreadable", "old-snapshot", "expired", "future", "deadline",
     "expire-in-match", "expire-before-commit", "wrong-operation", "wrong-contract",
     "wrong-image", "wrong-boot", "nonempty", "repeated", "lane-type",
+    "advance", "advance-twice", "advance-late", "advance-current", "advance-revoked",
+    "advance-inventory", "advance-busy", "behind-floor",
 ])
 def test_one_decision_through_real_http_with_backlog(standby, monkeypatch, fault):  # noqa: F811
     f, s = standby, standby.store
@@ -105,6 +107,7 @@ def test_one_decision_through_real_http_with_backlog(standby, monkeypatch, fault
     del active["removed"]
     s.set_setting(intake.enable_once.LAUNCH, active)
     checked, delivered = [], []
+    succeeds = fault in (None, "advance", "advance-twice")
     if fault == "expire-before-commit":
         # The short independent lease can run out *after* the final
         # callback, while the transaction is still validating the receipt.
@@ -138,6 +141,11 @@ def test_one_decision_through_real_http_with_backlog(standby, monkeypatch, fault
         s.set_setting(intake.enable_once.LAUNCH, dict(f.initial, removed=f.now))
         return "retired"
 
+    def empty_poll(client, poll):
+        client.poll = poll
+        assert client.next() is None and client.busy
+        return delivered[client.lane]._replace(poll=poll, busy=str(int(client.busy)))
+
     def ready(scope, fence, identities):
         assert Fixture.ready(f, scope, fence, identities)
         assert not s.q("SELECT 1 FROM enable_lane_hello")
@@ -156,8 +164,13 @@ def test_one_decision_through_real_http_with_backlog(standby, monkeypatch, fault
                 first_poll, "1", True, True, True, True))
         _drained(ob)
         assert ob.polls(scope, fence) is None  # Five first polls do not prove delivery.
-        for client in reversed(f.clients):
+        for client in reversed(f.clients[1:]):
             assert client.next() is None and client.busy
+        f.second = empty_poll(f.clients[0], "11" * 16)
+        if fault == "behind-floor":
+            # Even with identical timestamps, a *prior* confirmation before
+            # the first sample is not the worker's latest delivered pair.
+            assert f.clients[0].next() is None
         _drained(ob)
         assert len(ob.polls(scope, fence)) == 5
         return True
@@ -167,6 +180,29 @@ def test_one_decision_through_real_http_with_backlog(standby, monkeypatch, fault
         assert h.status(s, f.r) == "placing"
         assert not s.q("SELECT 1 FROM enable_lane_claims")
         now = f.watcher.time.time()
+        if fault and fault.startswith("advance"):
+            # The first lane polls while the independent verifier is reading.
+            # Take its prior pair from the client, never the Hub observation.
+            client = f.clients[0]
+            f.watcher.time.sleep(1)
+            prior = f.second
+            if fault == "advance-inventory":
+                assert _hello(client)["ok"]
+                prior = empty_poll(client, "20" * 16)
+            current = empty_poll(client, "21" * 16)
+            _drained(ob)
+            delivered[0] = current if fault == "advance-current" else prior
+            if fault == "advance-busy":
+                delivered[0] = prior._replace(busy="0")
+            if fault != "advance-late":
+                now = f.watcher.time.time()
+            if fault == "advance-twice":
+                # One more normal poll after the sample but before its return.
+                f.watcher.time.sleep(1)
+                assert client.next() is None
+                _drained(ob)
+            if fault == "advance-revoked":
+                f.revoked = True
         wave = intake.Wave(intake.wave_id(f.scope, FENCE), now, now + 20, tuple(delivered))
         checked.append(wave)
         if fault == "unreadable":
@@ -223,16 +259,17 @@ def test_one_decision_through_real_http_with_backlog(standby, monkeypatch, fault
                                   change=f.change, authority=verified, transport=f,
                                   retirement=f.retirement, inbox=f.inbox, outbox=f.outbox)
 
-        if fault is None:
+        if succeeds:
             assert run().receipt_sha256 == f.kit.sha(f.receipt)
+            assert tuple(row.poll for row in verified._reviewed[0]) == tuple(w.poll for w in delivered)
         else:
             with pytest.raises(ValueError):
                 run()
         assert len(checked) == 1
         if fault == "expire-in-match":
             assert len(samples) == 4 and all(samples)
-        assert (h.status(s, f.r) == "completed") == (fault is None)
-        assert bool(s.q("SELECT 1 FROM sqlite_master WHERE name=?", (h._BARRIER,))) == bool(fault)
+        assert (h.status(s, f.r) == "completed") == succeeds
+        assert bool(s.q("SELECT 1 FROM sqlite_master WHERE name=?", (h._BARRIER,))) == (not succeeds)
         assert s.q("SELECT id,status FROM submissions ORDER BY id") == [
             ("already-started", "done"), ("behind", "queued"), ("during", "queued"),
             ("parked", "registered"), ("prior", "done")]

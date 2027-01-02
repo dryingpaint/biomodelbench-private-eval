@@ -20,6 +20,8 @@ NUMBER = "599875669868"
 REGION = "us-central1"
 JOB = "enable-v7-once-87bc4b94"
 TTL = 86400
+_CPU = "1"
+_MEMORY = "512Mi"
 _NAMES = tuple(f"projects/{p}/locations/{REGION}/jobs/{JOB}" for p in (PROJECT, NUMBER))
 _UUID4 = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 _WORKERS = (
@@ -116,7 +118,7 @@ def validate_only(image, account):
     task = dict(serviceAccount=account, timeout=f"{TTL}s", maxRetries=0,
                 executionEnvironment="EXECUTION_ENVIRONMENT_GEN2",
                 containers=[dict(name="once", image=image,
-                                 resources={"limits": {"cpu": "1", "memory": "512Mi"}})])
+                                 resources={"limits": {"cpu": _CPU, "memory": _MEMORY}})])
     return dict(parent=job_path().split("/jobs/")[0], jobId=JOB, validateOnly=True,
                 job=dict(template=dict(parallelism=1, taskCount=1, template=task)))
 
@@ -140,13 +142,20 @@ def _task(p, task):
     _require(type(c) is dict and c.keys() <= {"name", "image", "resources"}
              and ("name" not in c or _matches(c["name"], r"[a-z0-9][a-z0-9-]{0,62}"))
              and c.get("image") == p["executor_image"])
-    resources = c.get("resources", {})
+    # Matching Job and Execution records are insufficient if both differ from
+    # the validated plan. Require explicit v2 string limits and no CPU overrides.
+    resources = c.get("resources")
     _require(type(resources) is dict and resources.keys() <= {"limits", "cpuIdle", "startupCpuBoost"}
-             and type(resources.get("cpuIdle", False)) is bool
-             and type(resources.get("startupCpuBoost", False)) is bool)
-    limits = resources.get("limits", {})
-    _require(type(limits) is dict and limits.keys() <= {"cpu", "memory"}
-             and all(type(v) is str for v in limits.values()))
+             and resources.get("cpuIdle", False) is False
+             and resources.get("startupCpuBoost", False) is False)
+    limits = resources.get("limits")
+    _require(type(limits) is dict and all(type(v) is str for v in limits.values())
+             and limits == {"cpu": _CPU, "memory": _MEMORY})
+    # Cloud Run Jobs only support Gen2. Proto3 can omit default booleans
+    # in *either* response. Normalize these three already-validated fields
+    # only, without modifying a caller's observed resources or retry policy.
+    return task | {"executionEnvironment": "EXECUTION_ENVIRONMENT_GEN2",
+                   "containers": [c | {"resources": {"limits": limits}}]}
 
 
 def _conditions(obj, *, running):
@@ -182,7 +191,7 @@ def _job(p, job, now):
     _conditions(job, running=False)
     template = job.get("template")
     _require(_single(template))
-    _task(p, template.get("template"))
+    return template | {"template": _task(p, template.get("template"))}
 
 
 def validate_pending(policy, job, *, now):
@@ -228,7 +237,7 @@ def observe_control(policy, job, execution, *, now):
 
 
 def _observe(policy, job, execution, path, *, now):
-    _job(policy, job, now)
+    approved = _job(policy, job, now)
     names = (path, path.replace(f"/{PROJECT}/", f"/{NUMBER}/", 1))
     ref = job.get("latestCreatedExecution")
     _require(_count(job.get("executionCount"), 1) and type(ref) is dict
@@ -246,8 +255,8 @@ def _observe(policy, job, execution, path, *, now):
              and all(_count(e.get(k, 0), 0) for k in (
                  "succeededCount", "failedCount", "cancelledCount", "retriedCount")))
     starting = _conditions(e, running=True)
-    _task(policy, e.get("template"))
-    _require(e["template"] == job["template"]["template"])
+    actual = _task(policy, e.get("template"))
+    _require(actual == approved["template"])
     issued_at, ceiling = _created(e.get("createTime"))
     _require(ref.get("createTime") == e["createTime"]
              and policy["not_before"] <= issued_at <= now < issued_at + TTL
@@ -255,7 +264,7 @@ def _observe(policy, job, execution, path, *, now):
     # No identity strings in output; neither volatile status nor clock affects the binding.
     binding = _digest(dict(schema="enable-invocation/v1", path=path, number=NUMBER,
                            job_uid=job["uid"], execution_uid=e["uid"], created=e["createTime"],
-                           policy_sha256=_digest(policy), task_sha256=_digest(e["template"])))
+                           policy_sha256=_digest(policy), task_sha256=_digest(actual)))
     # A just-created execution may still have a zero/unreported observed
     # generation. Likewise the current fractional second isn't an approval.
     live = (not starting and ceiling <= now and e.get("observedGeneration") == "1"

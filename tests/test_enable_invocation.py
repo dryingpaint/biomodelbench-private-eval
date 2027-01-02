@@ -318,6 +318,48 @@ def test_no_task_override_even_if_job_and_execution_match(where, changes):
     rejected(run.command, p, pending(j))
 
 
+@pytest.mark.parametrize("resources", [
+    {}, {"cpuIdle": False}, {"limits": None}, {"limits": {}},
+    {"limits": {"cpu": "1"}}, {"limits": {"memory": "512Mi"}},
+    {"limits": {"cpu": "8", "memory": "16Gi"}},
+    {"limits": {"cpu": "2", "memory": "512Mi"}},
+    {"limits": {"cpu": "1", "memory": "1Gi"}},
+    {"limits": {"cpu": "1", "memory": "512M"}},
+    {"limits": {"cpu": "1000m", "memory": "512Mi"}},
+    {"limits": {"cpu": 1, "memory": "512Mi"}},
+    {"limits": {"cpu": "1", "memory": "512Mi", "nvidia.com/gpu": "1"}},
+    {"limits": {"cpu": "1", "memory": "512Mi"}, "cpuIdle": True},
+    {"limits": {"cpu": "1", "memory": "512Mi"}, "startupCpuBoost": True},
+    {"limits": {"cpu": "1", "memory": "512Mi"}, "cpuIdle": 0},
+    {"limits": {"cpu": "1", "memory": "512Mi"}, "startupCpuBoost": 0},
+    pytest.param(None, id="resources-omitted"),
+])
+def test_reject_resource_drift_even_when_both_records_agree(resources):
+    p, j, e, env = sample()
+    for task in (j["template"]["template"], e["template"]):
+        container = task["containers"][0]
+        if resources is None:
+            del container["resources"]
+        else:
+            container["resources"] = deepcopy(resources)
+    rejected(run.command, p, pending(j))
+    rejected(run.verify, p, j, e, env)
+    rejected(run.observe_control, p, j, e)
+
+
+@pytest.mark.parametrize("flags", [
+    {}, {"cpuIdle": False}, {"startupCpuBoost": False},
+    {"cpuIdle": False, "startupCpuBoost": False},
+])
+def test_only_unboosted_one_cpu_512_mi_plan_is_accepted(flags):
+    p, j, e, env = sample()
+    for task in (j["template"]["template"], e["template"]):
+        task["containers"][0]["resources"].update(flags)
+    run.validate_pending(p, pending(j), now=NOW)
+    key = run.verify(p, j, e, env, now=NOW)
+    assert run.observe_control(p, j, e, now=NOW) == (key, True)
+
+
 def test_exact_template_and_private_binding_continuity():
     p, j, e, env = sample()
     first = run.verify(p, j, e, env, now=NOW)

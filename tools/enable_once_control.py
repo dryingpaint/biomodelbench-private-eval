@@ -102,8 +102,7 @@ class Control:
         return snapshot, received
 
     def _observe(self, policy, job, stamp):
-        invocation._job(policy, job, stamp)
-        template = kit.canonical(job["template"])
+        template = kit.canonical(invocation._job(policy, job, stamp))
         if self._template is None:
             invocation.validate_pending(policy, job, now=stamp)
             self._template = template
@@ -133,7 +132,8 @@ class Control:
         # Check the parent again to catch replacement while reading the child.
         after, _ = self._read(invocation.job_path())
         confirmed, final_live = invocation.observe_control(policy, after, execution, now=stamp)
-        _require(confirmed == call and kit.canonical(after["template"]) == self._template)
+        _require(confirmed == call
+                 and kit.canonical(invocation._job(policy, after, stamp)) == self._template)
         for record in (job, after):
             running = record["latestCreatedExecution"]["completionStatus"] == "EXECUTION_RUNNING"
             _require(running or not self._parent_running)

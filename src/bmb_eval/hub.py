@@ -1423,22 +1423,25 @@ def check_stalled(store: HubStore, now: float | None = None) -> None:
     store.set_setting("stall_alerted", seen)
 
 
-def every(seconds: int, what: str, fn) -> threading.Thread:
+def every(seconds: int, what: str, fn, *, stop=None) -> threading.Thread:
     """Run fn now and then every `seconds` in a background thread, reporting failures."""
     def run():
-        while True:
+        while stop is None or not stop.is_set():
             try:
                 fn()
             except Exception as e:
                 print(f"[bmb-hub] {what} failed: {type(e).__name__}: {e}", flush=True)
-            time.sleep(seconds)
+            if stop is None:
+                time.sleep(seconds)
+            elif stop.wait(seconds):
+                return
     t = threading.Thread(target=run, daemon=True)
     t.start()
     return t
 
 
-def watch_stalled(store: HubStore, every_s: int = 300) -> threading.Thread:
-    return every(every_s, "stall check", lambda: check_stalled(store))
+def watch_stalled(store: HubStore, every_s: int = 300, *, stop=None) -> threading.Thread:
+    return every(every_s, "stall check", lambda: check_stalled(store), stop=stop)
 
 
 def drop_abandoned(store: HubStore) -> None:
@@ -2276,6 +2279,34 @@ Guide and FAQ for your IT team: {public_url}/guide
 """
 
 
+def serve(store, *, host, port, public_url, bucket, max_bundle_gb, launch_sealed,
+          server_factory=None):
+    """One process-lifetime Hub. Let in-flight work finish; never hot-swap it."""
+    if type(launch_sealed) is not bool:
+        raise ValueError("The sealed launcher setting must be a boolean.")
+    if server_factory is None:
+        server_factory = ThreadingHTTPServer
+    url = public_url.rstrip("/")
+    root = _repo_root()
+    handler = make_handler(store, make_blobs(store.state, url, bucket), url, root, max_bundle_gb)
+    with server_factory((host, port), handler) as httpd:
+        stop = threading.Event()
+        try:
+            if launch_sealed:
+                from .sealed_launcher import loop
+                loop(store, stop=stop)
+            watch_stalled(store, stop=stop)
+            every(60, "link signing", handler.presigner.sweep, stop=stop)
+            every(3600, "abandoned upload cleanup", lambda: drop_abandoned(store), stop=stop)
+            print(f"bmb-hub {release.describe(root)} on http://{host}:{port} (public: {url}; "
+                  f"model files: {'gs://' + bucket if bucket else 'hub disk'})")
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop.set()
+
+
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(prog="bmb-hub", description="BioModelBench hub (operator tool)")
     ap.add_argument("--state", default="hub_state", help="hub data directory")
@@ -2406,23 +2437,8 @@ def main(argv=None) -> None:
 
     store = HubStore(state)
     if args.cmd == "serve":
-        url = args.public_url.rstrip("/")
-        root = _repo_root()
-        handler = make_handler(store, make_blobs(state, url, args.bucket), url, root,
-                               args.max_bundle_gb)
-        httpd = ThreadingHTTPServer((args.host, args.port), handler)
-        if args.launch_sealed:
-            from .sealed_launcher import loop
-            loop(store)
-        watch_stalled(store)
-        every(60, "link signing", handler.presigner.sweep)
-        every(3600, "abandoned upload cleanup", lambda: drop_abandoned(store))
-        print(f"bmb-hub {release.describe(root)} on http://{args.host}:{args.port} (public: {url}; "
-              f"model files: {'gs://' + args.bucket if args.bucket else 'hub disk'})")
-        try:
-            httpd.serve_forever()
-        except KeyboardInterrupt:
-            pass
+        serve(store, host=args.host, port=args.port, public_url=args.public_url,
+              bucket=args.bucket, max_bundle_gb=args.max_bundle_gb, launch_sealed=args.launch_sealed)
     elif args.cmd == "enroll":
         task_id = Contract.load(Path(args.task_dir) / "contract.yaml").id
         try:

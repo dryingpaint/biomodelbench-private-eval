@@ -56,7 +56,7 @@ def _value(db, key):
     return lanes._loads(row[0]) if row else None
 
 
-def _binding(db, raw, now, *, retired=False):
+def _legacy(db, now, *, retired=False):
     """Pin the old launch and approvals, not the changing traffic or heartbeat."""
     _require(not cut._pool_history(db))
     _require(not db.execute("SELECT 1 FROM settings WHERE key=?", (cut.GENERATION + e.NODE,)).fetchone())
@@ -91,7 +91,23 @@ def _binding(db, raw, now, *, retired=False):
         at=record["at"], digest=e.DIGEST, name=vm.instance_name(e.NODE), zone=zone,
         place=place, model=model, shared_enable_v6=True, pilot_project=e.PROJECT, **target,
     ))
-    return cut._digest([hashlib.sha256(raw).hexdigest(), origin, sealed])
+    return origin, sealed
+
+
+def _binding(db, raw, now, *, retired=False):
+    return _bound(raw, _legacy(db, now, retired=retired))
+
+
+def _bound(raw, predecessor):
+    return cut._digest([hashlib.sha256(raw).hexdigest(), *predecessor])
+
+
+def _unused(db):
+    _require(not db.execute(
+        "SELECT 1 FROM settings WHERE key IN (?,?) OR key GLOB ? OR key GLOB ? OR key GLOB ?",
+        (cut.NODE + e.NODE, cut.TASK + e.TASK, _PREFIX + "*",
+         cut.HANDOFF_PIN + "*", cut.HANDOFF + "*"),
+    ).fetchone())
 
 
 def _stamp(db, ticket, binding, started):
@@ -102,23 +118,27 @@ def _stamp(db, ticket, binding, started):
     return [ticket, binding, started, cut._digest(record)]
 
 
-def prepare(store, raw, *, change):
+def prepare(store, raw, *, change, guard_snapshot=None):
     """Reserve one change BEFORE stopping new claims. Return the drain ticket.
 
     reserve must independently authenticate the decision and exclusive owner
     executor, reserve capacity and a single durable use, and check the drain
     budget. current is a local, nonblocking revocation check under the lock.
+    guard_snapshot is only for the local supervisor. No remote calls or
+    lock acquisition: verify its marker on the same database snapshot.
     """
     try:
         _, key, clock, guard = _decision(raw, change, 3 * 3600)
 
+        def confirm(db, binding):
+            if guard_snapshot is not None:
+                _require(guard_snapshot(db, raw, binding) is True)
+
         def snapshot(db):
-            _require(not db.execute(
-                "SELECT 1 FROM settings WHERE key IN (?,?) OR key GLOB ? OR key GLOB ? OR key GLOB ?",
-                (cut.NODE + e.NODE, cut.TASK + e.TASK, _PREFIX + "*",
-                 cut.HANDOFF_PIN + "*", cut.HANDOFF + "*"),
-            ).fetchone())
-            return _binding(db, raw, clock())
+            _unused(db)
+            binding = _binding(db, raw, clock())
+            confirm(db, binding)
+            return binding
 
         with store._conn() as db:
             db.execute("BEGIN")
@@ -144,6 +164,7 @@ def prepare(store, raw, *, change):
                                         (marker, json.dumps(stamp))).rowcount == 1)
                     _require(_value(db, marker) == stamp)
                 guard(binding)
+                confirm(db, binding)
 
         return cut.prepare_enable_pool(SimpleNamespace(state=store.state, tx=transaction))
     except Exception:

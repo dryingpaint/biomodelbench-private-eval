@@ -25,6 +25,13 @@ def _require(ok):
         raise ValueError(_STOP)
 
 
+def _unused(mail):
+    # A partial delivery, even without a final ACK, is not a clean slot.
+    for name in ("owner/completion.json", "bmb/ack.json", "bmb/lease.json",
+                 "reviewer/lease.json", *("bmb/" + k for k in start.DATA)):
+        _require(mail.read(name, optional=True) is None)
+
+
 class _Session:
     """A single time window, one exact approval and one independently held reservation."""
 
@@ -42,10 +49,7 @@ class _Session:
 
     def unused(self):
         self.refresh()
-        # A partial delivery, even without a final ACK, is not a clean slot.
-        for name in ("owner/completion.json", "bmb/ack.json", "bmb/lease.json",
-                     "reviewer/lease.json", *("bmb/" + k for k in start.DATA)):
-            _require(self.mail.read(name, optional=True) is None)
+        _unused(self.mail)
         self.refresh()
 
     def clock(self):
@@ -117,7 +121,7 @@ class _Session:
 
 
 def process_once(store, *, mail, change, retirement, authority, transport, inbox, outbox,
-                 execution=None):
+                 execution=None, guard_snapshot=None):
     """Run once after approval, using bounded, independently authenticated callbacks.
 
     change.reserve checks owner execution, BMB approvals, readiness, capacity,
@@ -151,7 +155,7 @@ def process_once(store, *, mail, change, retirement, authority, transport, inbox
                  and incoming.resolve() == incoming and (not incoming.exists() or incoming.is_dir()))
         with relay._directory(outgoing) as fd:
             original = os.fstat(fd)
-        ticket = cutover.prepare(store, raw, change=guarded)
+        ticket = cutover.prepare(store, raw, change=guarded, guard_snapshot=guard_snapshot)
         for _ in range(once.TTL // _PERIOD):
             status = inspect(raw, session.binding, ticket)
             _require(type(status) is str and status in ("draining", "retired"))
@@ -249,7 +253,8 @@ class _Watch:
         return True
 
 
-def wait_once(store, *, mail, window, control, change, retirement, authority, transport, inbox, outbox):
+def wait_once(store, *, mail, window, control, change, retirement, authority, transport, inbox, outbox,
+              on_standby=None, guard_snapshot=None, check_standby=None):
     """Enter one already authorized watch BEFORE handing out the invitation.
 
     control(window) must independently verify the enrolled policy, clearance,
@@ -258,7 +263,9 @@ def wait_once(store, *, mail, window, control, change, retirement, authority, tr
     standby, otherwise Reading(..., invocation.verify(...)) for the exact job.
     Never turn missing evidence or a failed request into standby. No private
     enrollment is read from mail. The same approvals as process_once apply.
-    All I/O must be bounded by the supplied implementations.
+    All I/O must be bounded by the supplied implementations. on_standby
+    reports the first independently verified idle window to the local
+    supervisor only. It is not a grant, not a drain and not an invitation.
     """
     try:
         _require(type(mail) is ReleaseMail and mail._role == "bmb")
@@ -274,13 +281,26 @@ def wait_once(store, *, mail, window, control, change, retirement, authority, tr
                 raw = mail.read(_APPROVAL, optional=True)
             _require(mail.read("reviewer/withdrawn.json", optional=True) is None)
             watch.clock()
+            if attempt == 0 and on_standby is not None:
+                # An approval could have arrived during the control read.
+                # Reject pre-existing or disputed activity, never signal it as idle.
+                _unused(mail)
+                if check_standby is not None:
+                    _require(check_standby() is True)
+                    watch.clock()
+                _require(mail.read(_APPROVAL, optional=True) is None)
+                _require(mail.read("reviewer/withdrawn.json", optional=True) is None)
+                _require(watch.clock() < watch.until)
+                _require(on_standby(window, watch.until) is True)
+                _require(watch.clock() < watch.until)
             if raw is not None:
                 _require(watch.raw == raw and mail.read(_APPROVAL) == raw)
                 watch.confirm(raw)
                 watch.deadline = watch.active.issued_at + once.TTL
                 return process_once(store, mail=mail, change=change, retirement=retirement,
                                     authority=authority, transport=transport, inbox=inbox,
-                                    outbox=outbox, execution=watch.confirm)
+                                    outbox=outbox, execution=watch.confirm,
+                                    guard_snapshot=guard_snapshot)
             started = watch.age
             time.sleep(_PERIOD)
             watch.clock()

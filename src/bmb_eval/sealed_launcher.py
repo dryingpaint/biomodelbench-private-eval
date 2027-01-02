@@ -582,13 +582,16 @@ def due(store, now: float | None = None, digest: str | None = None, *,
     return out
 
 
-def _launch_due(store, nid, ptr):
+def _launch_due(store, nid, ptr, *, stop=None):
     # The earlier sweep preceded the placement lock and other nodes' launches.
     # A new heartbeat or the last job completing can make this a stale request.
     conf = store.setting("confidential")
     if not conf or (nid, ptr) not in due(store, digest=conf.get("digest"), only=nid):
         return
     prev = store.setting(f"sealed_launch:{nid}") or {}
+    # Once recorded as launching, finish reconciliation even on shutdown.
+    if stop is not None and stop.is_set():
+        return
     store.set_setting(f"sealed_launch:{nid}", {**prev, "at": time.time(), "state": "launching"})
     # Reuse the place that last worked; after a failure, start after it.
     start = prev.get("place", 0) + (1 if prev.get("error") else 0)
@@ -608,25 +611,43 @@ def _launch_due(store, nid, ptr):
                                                "digest": selected["digest"]})
 
 
-def loop(store, every_s: int = 60) -> threading.Thread:
+def loop(store, every_s: int = 60, *, stop=None) -> threading.Thread:
+    def stopped():
+        return stop is not None and stop.is_set()
+
     def run():
-        while True:
+        while not stopped():
             try:
                 conf = store.setting("confidential")
                 if conf:
+                    if stopped():
+                        return
                     reclaim(store)
+                    if stopped():
+                        return
                     remove_stopped(store)
-                    if not enable_pool_config.active(store):
+                    if stopped():
+                        return
+                    if not enable_pool_config.active(store) and not stopped():
                         enable_once.retire(store)
+                if stopped():
+                    return
                 for nid, ptr in (due(store, digest=conf.get("digest")) if conf else []):
+                    if stopped():
+                        return
                     try:
                         with enable_once.placement(store, nid):
-                            _launch_due(store, nid, ptr)
+                            if stopped():
+                                return
+                            _launch_due(store, nid, ptr, stop=stop)
                     except ValueError as exc:
                         store.set_setting("sealed_launch:last_error", {"at": time.time(), "error": str(exc)[:300]})
             except Exception as e:              # never take the hub down
                 store.set_setting("sealed_launch:last_error", {"at": time.time(), "error": repr(e)[:300]})
-            time.sleep(every_s)
+            if stop is None:
+                time.sleep(every_s)
+            elif stop.wait(every_s):
+                return
     t = threading.Thread(target=run, daemon=True, name="sealed-launcher")
     t.start()
     return t

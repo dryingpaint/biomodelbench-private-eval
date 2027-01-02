@@ -145,6 +145,35 @@ or budget is supplied. No authority defaults to yes.
   Operators own expiry, cleanup and retirement of temporary permissions after
   reconciliation. Later generations require a separate review.
 
+## Observing five workers without submitting a job
+
+For the initial switch on a **single Hub process with a threaded server**, install
+[`Observation`](../tools/enable_intake.py) in the matching Hub **before**
+serving any requests. Use one instance per approved change. Wrap the class
+returned by `make_handler` with `observation.handler(base)`. In this same
+process, pass `IntakeAuthority(authority, observation, corroborate=verify)`
+as the authority to `enable_once_flow.wait_once`. Close the observer in a
+`finally` block after that one attempt to discard its transient evidence.
+This neither releases a hold nor deletes any operator records. Do not replace a running
+handler, use separate processes or rely on an access-log reconstruction.
+The stock Hub does not install or enable the observer.
+
+The observer starts at the exclusive reservation. It requires the current
+accepted empty inventory and two successful ordinary polls by each boot
+while dispatch is blocked. The signed client retains its poll ID on a lost
+reply: a second, **different** poll corroborates the previous reply. The
+observer never makes requests as a worker. It retains reduced timing and
+identity evidence in process memory, not payloads, authorization headers or
+client addresses. A new inventory invalidates that boot's earlier proof.
+
+These receipts establish Hub activity, **not five physical GPUs**.
+The external, independently authorized `verify(scope, fence, identities, rows)`
+must verify each ordered boot against its actual attested VM and operation,
+the live contract, a current empty inventory and the received response.
+Keep the independent veto in force through commit. Missing evidence, a lost
+observer, a stale inventory or a failed check must keep assignments held;
+never make the callback echo the Hub's own observations as approval.
+
 ## Offline acceptance
 
 `tests/test_enable_one_command.py` uses the real Hub store and protocol with
@@ -153,3 +182,15 @@ It covers waiting for a later invocation, a pending execution, finishing an
 old assignment, preserving arrivals during the cut, independent final-state
 checks, one delivery, five intake checks and refusal on uncertainty. It does
 not install anything or establish real permissions, GPU availability or speed.
+
+[`test_enable_process_flow.py`](../tests/test_enable_process_flow.py) starts
+five separate local worker processes behind a loopback Hub with generated
+jobs, a simulated bucket, no GPU and a stand-in scorer. It exercises five
+concurrent reservations, a sixth waiting, loss of a committed reply and
+recovery without a second charge. [`test_enable_intake.py`](../tests/test_enable_intake.py)
+also exercises the actual HTTP handshake, an in-flight old job, new arrivals,
+and refusal on missing independent evidence.
+[`test_enable_worker_switch.py`](../tests/test_enable_worker_switch.py)
+joins the approval, original worker's last result, submissions during
+the hold, five new processes and settlement in one rehearsal. None of these
+is a production trial.

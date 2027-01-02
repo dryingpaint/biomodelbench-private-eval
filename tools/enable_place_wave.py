@@ -10,7 +10,9 @@ from bmb_eval import enable_lanes as lanes, enable_shared as e, sealed_launcher 
 from tools.enable_place_once import Placement, ZONES, _operation, _require
 
 _PROGRESS = ("PENDING", "RUNNING", "DONE")
-_POWER = ("PROVISIONING", "STAGING", "RUNNING")
+# A Flex-start VM can be visible while it waits for capacity. This order
+# applies only to the prefix; both final inventories still require RUNNING.
+_POWER = ("PENDING", "PROVISIONING", "STAGING", "RUNNING")
 
 
 def _advance(spec, prior, raw):
@@ -51,7 +53,8 @@ def _prefix(snapshot, specs, operations, seen):
         _require(type(instance) is dict and set(instance) == {"name", "id", "status", "zone"})
         _require(instance["name"] == spec["body"]["name"] and instance["zone"] == spec["zone"]
                  and vm._enable_id(instance["id"]) and instance["id"] == op.get("targetId")
-                 and instance["status"] in _POWER)
+                 and instance["status"] in _POWER
+                 and not (instance["status"] == "PENDING" and op["status"] == "DONE"))
         if seen[i] is not None:
             _require(_POWER.index(instance["status"]) >= _POWER.index(seen[i]))
         seen[i] = instance["status"]

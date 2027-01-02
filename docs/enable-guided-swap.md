@@ -138,7 +138,13 @@ In addition to all the requirements above:
   A row has `operation` (the original normalized insert receipt with fresh
   status), `body_sha256` and `instance` (name, zone, id and status). An
   independently confirmed pending request may have no visible instance yet:
-  use null only then. Bind the digest to the protected authorized operation,
+  use null only then. A visible Flex-start instance may be
+  [PENDING](https://docs.cloud.google.com/compute/docs/instances/instance-lifecycle)
+  only while its insert is unfinished and its name, zone and target ID
+  already match. Never accept a disappearing or regressing instance.
+  Neither a pending request nor a pending VM counts toward readiness:
+  verify five RUNNING instances both before and after the intake check.
+  Bind the digest to the protected authorized operation,
   then verify effective settings independently as soon as visible. Do not
   echo submitted bytes or infer success from local request history.
 * `transport.insert_wave(scope, fence, lane, zone, body, prefix_sha256)`

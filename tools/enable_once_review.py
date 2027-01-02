@@ -190,7 +190,8 @@ class Window:
 
     def _now(self):
         now = self._clock.now()
-        _require(self._last <= now < min(self._last + _AGE, self._binding.expires_at))
+        _require(self._last <= now < min(self._last + _AGE, self._binding.expires_at,
+                                         self._binding.issued_at + 900))
         return now
 
     def _current(self, expected):

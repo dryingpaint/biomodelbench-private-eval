@@ -481,6 +481,31 @@ def test_independent_supervisor_ends_on_one_exact_delivery(t, monkeypatch, case)
     assert t.store.writes == writes
 
 
+@pytest.mark.parametrize("lag", ["read", "inspection"])
+def test_delivery_limit_applies_after_each_slow_observation(t, monkeypatch, lag):
+    t.approve()
+    w = t.window()
+    original = t.mail.read
+
+    def read(name, **kwargs):
+        value = original(name, **kwargs)
+        if lag == "read" and name == "bmb/ack.json" and t.at == NOW + 899:
+            t.at += 1
+        return value
+
+    def check(binding):
+        if lag == "inspection" and t.at == NOW + 896:
+            t.at += 5
+        return binding == t.expected
+
+    t.check.side_effect = check
+    monkeypatch.setattr(t.mail, "read", read)
+    monkeypatch.setattr(review, "time", SimpleNamespace(sleep=lambda n: setattr(t, "at", t.at + n)))
+    refused(w.maintain, ready=lambda b: True, delivered=lambda b, d: True)
+    assert NOW + 900 <= t.at <= NOW + 901
+    assert owner_job._doc(t.store.items[LEASE].data)["checked_at"] == NOW + (896 if lag == "read" else 892)
+
+
 @pytest.mark.parametrize("milliseconds", [100, 125, 150])
 def test_serial_rpc_latency_without_relaxing_authorization(t, milliseconds):
     # bucket.blob(name) itself is a local reference, not an RPC.

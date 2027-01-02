@@ -30,6 +30,8 @@ class Provider:
     """Single-task instance; use only with the prepared, dedicated runtime."""
 
     def __init__(self, session, client, env):
+        _check(getattr(client, "_bucket_metadata_cache", ...) is None
+               and session is not None and getattr(client, "_http", None) is session)
         self._http = session
         self._bucket = client.bucket(kit.BUCKET)
         self._env = env

@@ -26,6 +26,7 @@ def test_real_sdk_shapes_with_fake_transport(monkeypatch):
     # Real Blob & Bucket, no real client, auth or HTTP. Exercise the SDK's
     # generation conversion, typed absence and live URL preconditions.
     client = Mock(spec=["get_bucket", "_get_resource", "_http", "_connection"])
+    client._bucket_metadata_cache = None
     client._http = object()
     client._connection = SimpleNamespace(API_BASE_URL="https://offline.invalid", user_agent="fake")
     bucket = storage.Bucket(client, m.BUCKET)
@@ -55,8 +56,63 @@ def test_real_sdk_shapes_with_fake_transport(monkeypatch):
         assert call.kwargs["retry"] is None
 
 
+def test_storage_reads_stay_on_request_thread(monkeypatch):
+    """Cloud Storage 3.17.1 can otherwise fetch or evict metadata asynchronously."""
+    import socket
+    import threading
+
+    monkeypatch.setattr(socket, "has_ipv6", False)
+    storage = pytest.importorskip("google.cloud.storage")
+    from google.api_core.exceptions import NotFound
+    from google.auth.credentials import AnonymousCredentials
+    from deploy.confidential.enable import owner_job, provider_io
+
+    attempts = []
+    monkeypatch.setattr(threading.Thread, "start", lambda self: attempts.append(True))
+    monkeypatch.setattr(socket, "socket", lambda *a, **k: pytest.fail("unexpected socket"))
+    identity = AnonymousCredentials()
+    with owner_job._session(identity) as session:
+        ordinary = storage.Client(project=m.approve.PROJECT, credentials=identity, _http=session)
+        original = ordinary._bucket_metadata_cache
+        monkeypatch.setattr(ordinary, "get_bucket", lambda *a, **k: pytest.fail("unbounded client"))
+        for unknown in (ordinary, SimpleNamespace()):
+            with pytest.raises(ValueError):
+                m.ReleaseMail(unknown, "owner")
+            with pytest.raises(ValueError):
+                provider_io.Provider(session, unknown, {})
+        with pytest.raises(ValueError):
+            m.dedicated_client(project=m.approve.PROJECT, identity=AnonymousCredentials(), session=session)
+        client = m.dedicated_client(project=m.approve.PROJECT, identity=identity, session=session)
+        assert client._http is session and ordinary._bucket_metadata_cache is original
+        assert client._bucket_metadata_cache is None
+        # A cold object read and a 404 after a successful bucket read must not
+        # schedule extra GETs. Preserve the foreground checks in each case.
+        observer = Mock(side_effect=[NotFound("absent"), dict(
+            name=m.BUCKET, projectNumber=m.approve.NUMBER, versioning={"enabled": True},
+            iamConfiguration={"uniformBucketLevelAccess": {"enabled": True},
+                              "publicAccessPrevention": "enforced"}), NotFound("absent")])
+        monkeypatch.setattr(client, "_get_resource", observer)
+        assert client.bucket(m.approve.BUCKET).get_blob(m.approve.SEED, timeout=5, retry=None) is None
+        bucket = client.get_bucket(m.BUCKET, timeout=2, retry=None)
+        assert bucket.get_blob(APPROVAL, timeout=2, retry=None) is None
+        # get_blob can translate NotFound before the SDK sees it for
+        # eviction; exercise a missing download body through the span, too.
+        blob = bucket.blob(APPROVAL)
+        download = Mock(side_effect=NotFound("missing body"))
+        monkeypatch.setattr(blob, "_do_download", download)
+        with pytest.raises(NotFound):
+            blob.download_as_bytes(raw_download=True, timeout=2, retry=None)
+        download.assert_called_once()
+        assert not attempts and observer.call_count == 3
+        monkeypatch.setattr(storage, "__version__", "unreviewed")
+        with pytest.raises(ValueError):
+            m.dedicated_client(project=m.approve.PROJECT, identity=identity, session=session)
+
+
 class Memory:
     """Emulate versioned live objects, without any real client or SDK request."""
+
+    _bucket_metadata_cache = None
 
     def __init__(self):
         self.name, self.project_number, self.versioning_enabled = m.BUCKET, 599875669868, True

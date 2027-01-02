@@ -1,10 +1,10 @@
-"""One release only. The caller supplies the independently authenticated GCS client.
+"""One release only. Each role supplies its own independently authenticated session.
 
 Use a dedicated, initially empty control bucket, never the data bucket. Enforce
 the same per-object roles in IAM, with no deletion of immutable objects,
 metadata edits or competing writers. Only the two leases permit replacement.
 The role limits mistakes; neither a role nor a file authenticates an operator.
-No real client, policy, bucket or permissions are created here.
+No policy, bucket or permissions are created here.
 """
 import base64
 import hashlib
@@ -40,6 +40,25 @@ def _require(ok):
         raise ValueError(_STOP)
 
 
+def dedicated_client(*, project, identity, session):
+    """Create one private client per role, with no telemetry-driven storage reads."""
+    from google.cloud import storage
+    from google.cloud.storage._bucket_metadata_cache import BucketMetadataCache
+
+    endpoint = "https://storage.googleapis.com"
+    _require(storage.__version__ == "3.17.1" and identity is not None
+             and getattr(session, "credentials", None) is identity and type(project) is str and project)
+    client = storage.Client(project=project, credentials=identity, _http=session,
+                            client_options={"api_endpoint": endpoint})
+    _require(client._connection.API_BASE_URL == endpoint and client._http is session
+             and type(client._bucket_metadata_cache) is BucketMetadataCache)
+    # This pinned SDK queues background GETs on first access and on object
+    # 404s, outside our deadlines and retry policy. The tracing opt-out alone
+    # does not cover eviction. Never mutate an existing or shared client.
+    client._bucket_metadata_cache = None
+    return client
+
+
 def _check(name, raw):
     _require(type(raw) is bytes and 0 < len(raw) <= _LIMITS.get(name, 4096))
     doc = json.loads(raw.decode("utf-8"), object_pairs_hook=approve.unique)
@@ -52,6 +71,7 @@ class ReleaseMail:
 
     def __init__(self, client, role):
         _require(type(role) is str and role in _WRITE)
+        _require(getattr(client, "_bucket_metadata_cache", ...) is None)
         self._role = role
         self._client = client
         self._written = {}

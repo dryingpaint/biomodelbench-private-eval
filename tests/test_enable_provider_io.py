@@ -135,7 +135,8 @@ def cloud(api, monkeypatch):
             raise ValueError("withdrawn")
         return True
 
-    p = io.Provider(SimpleNamespace(request=rpc), SimpleNamespace(bucket=bucket), env)
+    session = SimpleNamespace(request=rpc)
+    p = io.Provider(session, SimpleNamespace(bucket=bucket, _bucket_metadata_cache=None, _http=session), env)
     f.provider, f.guard = p, guard
     f.inspect = lambda stage: p.inspect(cfg, raw, review, None if stage == "upload" else gen, stage)
     f.create = lambda prior: p.create(raw, review, prior, guard)
@@ -160,6 +161,7 @@ def test_storage_sdk_real_blob_live_preconditions_only(cloud, monkeypatch, lost)
     f = cloud
     objects = [(kit.SEED, SEED, f.cfg["seed_generation"]), (kit.OBJECT, f.raw, gen)]
     client = Mock(spec=["_http", "_connection", "bucket", "_get_resource"])
+    client._bucket_metadata_cache = None
     client._connection = SimpleNamespace(API_BASE_URL="https://offline.invalid", user_agent="fake")
     client.bucket.return_value = storage.Bucket(client, kit.BUCKET)
     client._get_resource.side_effect = [
@@ -177,7 +179,13 @@ def test_storage_sdk_real_blob_live_preconditions_only(cloud, monkeypatch, lost)
             raise TimeoutError
         return SimpleNamespace(status_code=200, headers={}, json=lambda: {"generation": gen})
 
-    client._http = SimpleNamespace(request=Mock(side_effect=send))
+    upload = Mock(side_effect=send)
+
+    def request(method, url, **kwargs):
+        route = upload if method == "POST" else f.provider._http.request
+        return route(method, url, **kwargs)
+
+    client._http = SimpleNamespace(request=request)
     downloads = []
 
     def download(http, out, url, *args, **kwargs):
@@ -191,7 +199,9 @@ def test_storage_sdk_real_blob_live_preconditions_only(cloud, monkeypatch, lost)
         out.write(data)
 
     monkeypatch.setattr(storage.Blob, "_do_download", Mock(side_effect=download))
-    provider = f.io.Provider(f.provider._http, client, f.env)
+    with pytest.raises(ValueError):
+        f.io.Provider(f.provider._http, client, f.env)
+    provider = f.io.Provider(client._http, client, f.env)
     before = provider.inspect(f.cfg, f.raw, f.review, None, "upload")
     if lost:
         with pytest.raises(TimeoutError):
@@ -200,7 +210,7 @@ def test_storage_sdk_real_blob_live_preconditions_only(cloud, monkeypatch, lost)
             provider.create(f.raw, f.review, before, f.guard)
     else:
         assert provider.create(f.raw, f.review, before, f.guard) == gen
-    assert client._http.request.call_count == 1
+    upload.assert_called_once()
     assert downloads == ([kit.SEED] if lost else [kit.SEED, kit.OBJECT])
     for call, (_, _, generation) in zip(client._get_resource.call_args_list, objects):
         assert call.kwargs["retry"] is None

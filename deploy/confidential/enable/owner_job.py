@@ -280,14 +280,12 @@ def main():
         _require(len(sys.argv) == 1 and sys.flags.isolated and os.geteuid() != 0)
         _environment(os.environ)
         from google.auth import compute_engine
-        from google.cloud.storage import Client
         from .provider_io import Provider
-        from .release_mail import ReleaseMail
+        from .release_mail import ReleaseMail, dedicated_client
 
         identity = compute_engine.Credentials()
         with _session(identity) as session:
-            client = Client(project=kit.PROJECT, credentials=identity, _http=session,
-                            client_options={"api_endpoint": _STORAGE})
+            client = dedicated_client(project=kit.PROJECT, identity=identity, session=session)
             _require(client._connection.API_BASE_URL == _STORAGE)
             mail = ReleaseMail(client, "owner")
             _require(_doc(mail.read("reviewer/policy.json"))["executor_email"]

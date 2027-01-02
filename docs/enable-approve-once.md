@@ -96,6 +96,10 @@ or budget is supplied. No authority defaults to yes.
   respective leases (replacement requires delete permission). Do not mix this
   bucket with protected inputs. Use separately authorized, bounded channels
   for independent observations and decisions, never chat or pasted keys.
+  Use a fresh `release_mail.dedicated_client` per role with its own authorized
+  session and the pinned storage library. The default client can issue
+  background bucket requests on first access and on normal missing objects;
+  these reads would be outside the operator's time and retry limits.
 * **BMB:** qualify the matching Hub and worker versions, complete inventory,
   budget and capacity for five isolated workers, fallback and reconciliation
   with the partner, no competing launch or one-shot, and sufficient time to

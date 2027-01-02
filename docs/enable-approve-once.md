@@ -152,16 +152,40 @@ or budget is supplied. No authority defaults to yes.
 
 ## Observing five workers without submitting a job
 
-For the initial switch on a **single Hub process with a threaded server**, install
-[`Observation`](../tools/enable_intake.py) in the matching Hub **before**
-serving any requests. Use one instance per approved change. Wrap the class
-returned by `make_handler` with `observation.handler(base)`. In this same
-process, pass `IntakeAuthority(authority, observation, read_wave=read_verified_wave)`
-as the authority to `enable_once_flow.wait_once`. Close the observer in a
-`finally` block after that one attempt to discard its transient evidence.
-This neither releases a hold nor deletes any operator records. Do not replace a running
-handler, use separate processes or rely on an access-log reconstruction.
-The stock Hub does not install or enable the observer.
+For the initial switch on a **single Hub process with a threaded server**,
+[`SupervisedHub`](../tools/enable_supervised_hub.py) connects the normal
+server to [`Observation`](../tools/enable_intake.py) **before** accepting
+requests. This is an operator integration, not an HTTP route. The standard
+`bmb-hub serve` command does not enable it. Do not inject it into a running
+service or start a second server. Review and coordinate a matching Hub
+release first.
+
+* Construct the service with the Hub's own store. Call its blocking `serve`
+  with the reviewed, unchanged server settings. The ordinary sealed launcher
+  must be selected explicitly by a Boolean. Do not start any second launcher.
+  From a trusted thread in that same process, `wait_serving` checks only the
+  HTTP loop. It does **not** signal permission, worker health or standby.
+* Only in a cleared window call `watch_once` once. Use five explicit US
+  placements, two unrelated empty operator-owned local directories (0700),
+  and all the independently authenticated adapters above. Supply a durable
+  `supervisor.consume(window, zones)` for the exact reservation and a local,
+  nonblocking `supervisor.current(window, zones)` maintained through commit.
+  Both must return literal True. Keep all real decisions outside the process.
+* Only after the release checks and a fresh idle reading does the local
+  `supervisor.standby(window, cutoff)` signal become eligible. It must be
+  nonblocking, return literal True and is **not** itself an invitation. The
+  reviewer must independently confirm continuing standby when releasing the
+  one-use command. A missed window, rejection or ambiguous delivery consumes
+  the attempt. Preserve the local `enable_supervised_hub:v1` marker; it is a
+  restart guard, not a substitute for the independent reservation.
+* No new assignments are stopped during standby. The supervisor checks the
+  same predecessor and marker again in the transaction that begins a drain.
+  It stops collecting transient intake evidence after the attempt, without
+  stopping ordinary HTTP service or removing any unresolved hold. Server
+  shutdown asks background loops to stop taking new work; operations already
+  in progress can finish. Returning from `serve` is **not** proof of a quiet
+  system. Reconcile active requests, worker ownership, any pending operations
+  and the original process exit before considering any restart.
 
 The observer starts at the exclusive reservation. It requires the current
 accepted empty inventory and two successful ordinary polls by each boot
@@ -170,6 +194,13 @@ reply: a second, **different** poll corroborates the previous reply. The
 observer never makes requests as a worker. It retains reduced timing and
 identity evidence in process memory, not payloads, authorization headers or
 client addresses. A new inventory invalidates that boot's earlier proof.
+
+**The current signed candidate is not enough by itself.** Its client clears
+the poll ID on success and retains only the current busy bit. It does not
+export the preceding pair to a verifier. Do not interpret the second GET
+as worker-side evidence as well as Hub evidence. Before staging, require a
+separately reviewed and tested independent observation path. A worker change
+requires fresh build evidence, matching reviewed release pins and approval.
 
 These receipts establish Hub activity, **not five physical GPUs**.
 The independent verifier supplies a bounded, zero-argument `read_verified_wave()`
@@ -215,5 +246,8 @@ also exercises the actual HTTP handshake, an in-flight old job, new arrivals,
 and refusal on missing independent evidence.
 [`test_enable_worker_switch.py`](../tests/test_enable_worker_switch.py)
 joins the approval, original worker's last result, submissions during
-the hold, five new processes and settlement in one rehearsal. None of these
+the hold, five new processes and settlement, including through the opt-in
+service. [Supervisor checks](../tests/test_enable_supervised_hub.py) exercise
+declined and stale decisions, predecessor drift, directory replacement, loss
+of supervision, ordinary CLI service and cooperative shutdown. None of these
 is a production trial.

@@ -3,6 +3,8 @@ from contextlib import closing, ExitStack
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from bmb_eval import enable_pool_config as pool, enable_shared as e, hub, scorer_drain as cut
 import test_enable_cutover as cutover
 from test_enable_cloud_relay import ACK
@@ -12,17 +14,25 @@ from test_enable_ledger import seeded
 from test_enable_place_once import FENCE
 from test_enable_pool_release import insert
 from test_enable_process_flow import _bootstrap, _children, _schema, _settle_wave
+import test_enable_supervised_hub as supervisor
 from test_scorer_drain import submit
 
 
-def test_one_decision_to_five_process_settlement(standby, tmp_path, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("supervised", [False, True])
+def test_one_decision_to_five_process_settlement(standby, tmp_path, monkeypatch, supervised):  # noqa: F811
     f, store = standby, standby.store
     monkeypatch.setenv("no_proxy", "*")
     monkeypatch.delenv("BMB_SCORER_GENERATION", raising=False)
     monkeypatch.setattr(intake, "time", f.watcher.time)
     clock = SimpleNamespace(time=f.watcher.time.time, strftime=time.strftime, gmtime=time.gmtime)
     monkeypatch.setattr(hub, "time", clock)
-    ob = intake.Observation()
+    if supervised:
+        svc = supervisor.setup(f)
+        ob = svc._observation
+        server = supervisor.serving(svc, monkeypatch)
+    else:
+        ob = intake.Observation()
+        server = _server(store, ob)
     sealed, seed = seeded(tmp_path, "earlier")
     freeze = f.change.frozen_plan
     current = dict(f.initial)
@@ -87,7 +97,7 @@ def test_one_decision_to_five_process_settlement(standby, tmp_path, monkeypatch)
         checks.append(wave)
         return wave
 
-    with _server(store, ob) as url, ExitStack() as children:
+    with server as url, ExitStack() as children:
         _schema(store, tmp_path, monkeypatch, url, h.DIGEST)
         history = store.q("SELECT * FROM submissions ORDER BY id")
         insert(store, "in-progress", "assigned")
@@ -98,11 +108,16 @@ def test_one_decision_to_five_process_settlement(standby, tmp_path, monkeypatch)
         monkeypatch.setattr(cutover, "insert", arrive)
         f.state = finish_existing
         f.change.frozen_plan, f.ready = bind_seed, ready
-        verified = intake.IntakeAuthority(f, ob, read_wave=read_wave)
-        with closing(ob):
-            result = flow.wait_once(store, mail=f.mail, window=f.window, control=f.control,
-                                    change=f.change, authority=verified, transport=f,
-                                    retirement=f.retirement, inbox=f.inbox, outbox=f.outbox)
+        if supervised:
+            result = supervisor.watch(svc, f, read_wave)
+            assert f.signals == ["claim", "standby"] and ob._invalid.is_set()
+            supervisor.ordinary(url)
+        else:
+            verified = intake.IntakeAuthority(f, ob, read_wave=read_wave)
+            with closing(ob):
+                result = flow.wait_once(store, mail=f.mail, window=f.window, control=f.control,
+                                        change=f.change, authority=verified, transport=f,
+                                        retirement=f.retirement, inbox=f.inbox, outbox=f.outbox)
         assert result.receipt_sha256 == f.kit.sha(f.receipt)
         assert len(checks) == f.names().count(ACK) == 1 and h.status(store, f.r) == "completed"
         assert not cut.is_held(store, e.NODE)

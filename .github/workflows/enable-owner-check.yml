@@ -1,0 +1,38 @@
+name: Enable owner image check
+on:
+  pull_request:
+    paths:
+      - .github/workflows/enable-owner-check.yml
+      - deploy/confidential/enable/**
+      - tools/enable_owner_smoke.py
+permissions:
+  contents: read
+jobs:
+  offline-owner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MODAL_PROFILE: biomodelbench
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build only the 12 reviewed inputs on Linux amd64; never publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          git archive HEAD deploy/confidential/enable/{OwnerJob.Dockerfile,owner-requirements.lock} \
+            deploy/confidential/enable/{approve,cloud_observe,invocation,once,owner_job,provider_io,release_mail,request,start,verify_build}.py |
+            docker build --platform linux/amd64 -t enable-owner:check -f deploy/confidential/enable/OwnerJob.Dockerfile -
+      - name: Check packaging and run an offline smoke test (no owner execution)
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker image inspect enable-owner:check | jq -e '
+            length == 1 and .[0].Os == "linux" and .[0].Architecture == "amd64" and
+            .[0].Config.User == "65532:65532" and
+            .[0].Config.Entrypoint == ["python", "-I", "-B", "-m", "deploy.confidential.enable.owner_job"]
+            and ((.[0].Config.Cmd // []) | length == 0)'
+          docker run --rm --pull=never --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --memory=512m --cpus=1 --pids-limit=64 \
+            --entrypoint python -i enable-owner:check -I -B - < tools/enable_owner_smoke.py

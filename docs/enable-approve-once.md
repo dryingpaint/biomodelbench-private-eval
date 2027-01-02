@@ -60,7 +60,12 @@ or budget is supplied. No authority defaults to yes.
   [owner job recipe](../deploy/confidential/enable/OwnerJob.Dockerfile) from a
   clean approved checkout. Build only the pinned Linux/amd64 inputs; verify
   its provenance and immutable digest independently. This is not the GPU
-  image. `invocation.validate_only(image, account)` describes a
+  image. Use the corrected recipe that preserves non-root traversal of the
+  three package directories, with the ten Python sources remaining read-only.
+  The [PR build check](../.github/workflows/enable-owner-check.yml) builds
+  and exercises a disposable image offline after dependency installation.
+  It does not publish or deploy the image, or invoke the owner job.
+  `invocation.validate_only(image, account)` describes a
   [v2 validation request](https://docs.cloud.google.com/run/docs/reference/rest/v2/projects.locations.jobs/create):
   put the parent in the path, jobId and validateOnly in the query and only
   job in the body. Validation is not installation. Under separate approval
@@ -145,6 +150,53 @@ or budget is supplied. No authority defaults to yes.
   Operators own expiry, cleanup and retirement of temporary permissions after
   reconciliation. Later generations require a separate review.
 
+## Observing five workers without submitting a job
+
+For the initial switch on a **single Hub process with a threaded server**, install
+[`Observation`](../tools/enable_intake.py) in the matching Hub **before**
+serving any requests. Use one instance per approved change. Wrap the class
+returned by `make_handler` with `observation.handler(base)`. In this same
+process, pass `IntakeAuthority(authority, observation, read_wave=read_verified_wave)`
+as the authority to `enable_once_flow.wait_once`. Close the observer in a
+`finally` block after that one attempt to discard its transient evidence.
+This neither releases a hold nor deletes any operator records. Do not replace a running
+handler, use separate processes or rely on an access-log reconstruction.
+The stock Hub does not install or enable the observer.
+
+The observer starts at the exclusive reservation. It requires the current
+accepted empty inventory and two successful ordinary polls by each boot
+while dispatch is blocked. The signed client retains its poll ID on a lost
+reply: a second, **different** poll corroborates the previous reply. The
+observer never makes requests as a worker. It retains reduced timing and
+identity evidence in process memory, not payloads, authorization headers or
+client addresses. A new inventory invalidates that boot's earlier proof.
+
+These receipts establish Hub activity, **not five physical GPUs**.
+The independent verifier supplies a bounded, zero-argument `read_verified_wave()`
+over its own previously enrolled, authenticated channel. It receives **no**
+Hub rows, poll IDs or placement receipts to copy. Return one immutable
+`Wave` with these independently established facts:
+
+* `wave_id(scope, fence)` from the verifier's authorized reservation,
+  covering the plan, signed build proof, ticket, owner receipt and deadline.
+  This identifier matches records; it does not authenticate the source.
+* `observed_at` from a fresh complete read, between call and return on the
+  trusted supervisor's UTC clock, and an exclusive `expires_at` no later
+  than 30 seconds after the observation or the placement cutoff, whichever
+  is earlier. Never restamp cached evidence.
+* Five ordered `Worker` records. Verify each live lane, boot, zone, VM and
+  insertion operation, the exact running image and public contract, and
+  the delivered poll ID and busy bit of the preceding confirmed 204. Require
+  a current empty inventory, readiness, independent physical attestation
+  and a positive validation GPU check for each distinct machine. A generic
+  self-test exit code or a VM's RUNNING state alone does not establish this.
+
+Keep the independent veto in force through commit. No authenticated
+verifier or standing approval is included. Missing evidence, a stale read,
+loss of oversight, a short lease expiring during the final check or an
+ambiguous response must leave assignments held. Never construct verifier
+evidence from the Hub's own tracker or use the loopback fixture as authority.
+
 ## Offline acceptance
 
 `tests/test_enable_one_command.py` uses the real Hub store and protocol with
@@ -153,3 +205,15 @@ It covers waiting for a later invocation, a pending execution, finishing an
 old assignment, preserving arrivals during the cut, independent final-state
 checks, one delivery, five intake checks and refusal on uncertainty. It does
 not install anything or establish real permissions, GPU availability or speed.
+
+[`test_enable_process_flow.py`](../tests/test_enable_process_flow.py) starts
+five separate local worker processes behind a loopback Hub with generated
+jobs, a simulated bucket, no GPU and a stand-in scorer. It exercises five
+concurrent reservations, a sixth waiting, loss of a committed reply and
+recovery without a second charge. [`test_enable_intake.py`](../tests/test_enable_intake.py)
+also exercises the actual HTTP handshake, an in-flight old job, new arrivals,
+and refusal on missing independent evidence.
+[`test_enable_worker_switch.py`](../tests/test_enable_worker_switch.py)
+joins the approval, original worker's last result, submissions during
+the hold, five new processes and settlement in one rehearsal. None of these
+is a production trial.

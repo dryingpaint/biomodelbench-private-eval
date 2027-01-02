@@ -1966,6 +1966,11 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                 busy = enable_lanes.busy(db, self._lane)
             return self._send(204, lane_busy=busy)
 
+        def _lane_hello_reply(self, node, body):
+            # Hook for the optional, operator-only intake observer. Called
+            # only after authenticating the route and committing its HELLO.
+            return self._send(200, {"ok": True, "versions": store.task_versions(node)})
+
         def _lane_next(self, qs):
             # One enrollment, no sibling batches or cross-task handouts.
             raw = self.path.partition("?")[2]
@@ -2106,7 +2111,7 @@ def make_handler(store: HubStore, blobs, public_url: str, repo_root: Path, max_b
                     body = enable_lanes.read_body(self, MAX_HELLO_BYTES)
                     with store.tx() as db:
                         enable_lanes.hello(db, self._lane, body, self._seen_at, ONLINE_S)
-                    return self._send(200, {"ok": True, "versions": store.task_versions(node)})
+                    return self._lane_hello_reply(node, body)
                 if m := re.fullmatch(r"/v1/node/results/([\w-]{1,128})", p):
                     body = enable_lanes.read_body(self, MAX_RESULT_BYTES)
                     with store.tx() as db:

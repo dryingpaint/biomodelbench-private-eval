@@ -85,6 +85,84 @@ def test_finished_instance_is_not_issued_or_observed_twice(group):
     assert f.calls == list(range(5))
 
 
+def _show_pending(f, i):
+    row = f.accepted[i]
+    row["operation"]["targetId"] = str(200 + i)
+    row["instance"] = dict(name=f.plan[i]["body"]["name"], zone=f.zones[i],
+                           status="PENDING", id=str(200 + i))
+
+
+def test_bound_waiting_vm_can_advance_while_other_requests_are_accepted(group):
+    f = group
+
+    def advance(i):
+        if i == 0:
+            _show_pending(f, i)
+        row = f.accepted[0]
+        row["instance"]["status"] = ("PENDING", "PENDING", "PROVISIONING", "STAGING", "RUNNING")[i]
+        if i:
+            row["operation"]["status"] = "DONE" if i == 4 else "RUNNING"
+
+    f.when_submitted = advance
+    assert f.wave() == tuple(f.config["boots"])
+    assert f.calls == list(range(5)) and f.observations == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize("fault", ["no-target", "wrong-id", "done", "drop", "regress"])
+def test_pending_vm_still_requires_binding_and_forward_progress(group, fault):
+    f = group
+
+    def change(i):
+        row = f.accepted[0]
+        if i == 0:
+            _show_pending(f, i)
+            if fault == "no-target":
+                del row["operation"]["targetId"]
+            elif fault == "wrong-id":
+                row["instance"]["id"] = "999"
+            elif fault == "done":
+                row["operation"]["status"] = "DONE"
+            elif fault == "regress":
+                row["instance"]["status"] = "PROVISIONING"
+        if i == 1:
+            if fault == "drop":
+                row["instance"] = None
+            elif fault == "regress":
+                row["instance"]["status"] = "PENDING"
+
+    f.when_submitted = change
+    with pytest.raises(ValueError, match="reconcile"):
+        f.wave()
+    assert f.calls == ([0, 1] if fault in ("drop", "regress") else [0])
+    assert not f.observations and not hasattr(f, "receipts")
+
+
+@pytest.mark.parametrize("fault", [None, "before-ready", "not-ready", "after-ready"])
+def test_five_waiting_vms_still_need_both_running_inventories_and_readiness(group, fault):
+    f = group
+
+    def waiting(i):
+        _show_pending(f, i)
+        if i == 4 and fault == "before-ready":
+            f.snapshot["zones"][f.zones[i]][-1]["status"] = "PENDING"
+
+    def ready(*args):
+        verified = Fixture.ready(f, *args)
+        if fault == "after-ready":
+            f.snapshot["zones"][f.zones[0]][0]["status"] = "PENDING"
+        return verified and fault != "not-ready"
+
+    f.when_submitted = waiting
+    f.ready = ready
+    if fault is None:
+        assert f.wave() == tuple(f.config["boots"])
+    else:
+        with pytest.raises(ValueError, match="reconcile"):
+            f.wave()
+    assert f.calls == f.observations == list(range(5))
+    assert hasattr(f, "receipts") == (fault != "before-ready")
+
+
 @pytest.mark.parametrize("edit", [
     lambda d: d.update(complete=False), lambda d: d.update(complete=1),
     lambda d: d.update(project="other"), lambda d: d.update(anchor="other"),

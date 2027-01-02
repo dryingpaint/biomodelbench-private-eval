@@ -61,6 +61,7 @@ def hub(tmp_path):
     store, url, blobs, handler, httpd = _serve(tmp_path)
     yield store, url, blobs, handler
     httpd.shutdown()
+    httpd.server_close()
 
 
 @pytest.fixture
@@ -68,6 +69,7 @@ def signing_hub(tmp_path):
     store, url, blobs, handler, httpd = _serve(tmp_path, SigningBlobs)
     yield store, url, blobs, handler
     httpd.shutdown()
+    httpd.server_close()
 
 
 def _req(url, path, token, body=None, method=None):

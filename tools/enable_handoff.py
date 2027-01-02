@@ -218,7 +218,7 @@ def _barrier(r):
     return cut.handoff_barrier(r.ticket, r.manifest_sha256)
 
 
-def _binding(db, r, *, ready=False, intake=None):
+def _check_route(db, r):
     _check_pin(db, r)
     expected = {
         cut.POOL: r.config,
@@ -230,6 +230,10 @@ def _binding(db, r, *, ready=False, intake=None):
     )) == expected)
     _require(db.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
                         (_BARRIER,)).fetchone() == (_barrier(r),))
+
+
+def _binding(db, r, *, ready=False, intake=None):
+    _check_route(db, r)
     tasks, nodes = [e.TASK], [e.NODE]
     cut._scope(db, tasks, nodes)
     arrivals = None

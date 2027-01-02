@@ -111,8 +111,10 @@ The ordinary watcher still waits for one placement to finish before the next
 request. `tools.enable_exchange.watch_wave` is a separate, operator-only entry
 point. It issues up to five individually acknowledged requests **in order**
 before waiting for the machines to finish provisioning. It does not parallelize
-one model or alter the owner command. There is no built-in transport, deployment
-or automatic fallback. Do not switch methods after an attempt starts.
+one model or alter the owner command. No transport is selected by default.
+The [optional Compute adapter](enable-approve-once.md#supervised-compute-adapter)
+is only for the supervised one-use flow, not a CLI, deployment or automatic
+fallback. Do not switch methods after an attempt starts.
 
 In addition to all the requirements above:
 

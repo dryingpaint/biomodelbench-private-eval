@@ -111,8 +111,8 @@ or budget is supplied. No authority defaults to yes.
   finish existing work. Use a single durable reservation and cancellation
   authority, shared database/locks, and privately controlled inbox/outbox.
   All external operations need bounded, authenticated clients and independent
-  authorization at the time of action. No deployment or cloud placement
-  client is included in this change.
+  authorization at the time of action. The optional [Compute adapter](#supervised-compute-adapter)
+  is source only. It does not provide access, a deployment or a reservation.
 
 ## Operator integration and stop rules
 
@@ -301,3 +301,53 @@ is a production trial. [Delivery tests](../tests/test_enable_delivery_switch.py)
 use synthetic device claims and an in-memory test recipient to exercise the
 normal request path and five-way settlement, including through the staffed Hub.
 They cannot qualify a physical machine, the provider job, or a deployment.
+
+
+## Supervised Compute adapter
+
+**Operator review only. No stand-alone launcher. No automatic activation.**
+This path requires the revised signed worker, matching pins, independently
+approved project quota and spend (including late arrivals), and a verified,
+exclusive multi-system reservation. None are provided by this module.
+The old signed image cannot satisfy the delivery check. Keep the existing
+scorer and every run hold until a separately cleared switch.
+
+* Only in the supervised flow above, use the exact
+  [ComputeWave](../tools/enable_compute_wave.py) transport and the actual
+  delivery Reviewer. Neither an anonymous callable nor the local test
+  substitutes are approved for this path. Its local_client callback must
+  return a ready [Compute](../tools/enable_compute_http.py) owned by the
+  enrolled BMB Hub service. Supply a nonblocking, I/O-free local snapshot.
+  The host is responsible for keeping a fresh one available during standby
+  and drain. No credential lookup, minting, renewal, impersonation or change
+  of identity is performed here. The wave fixes one client from its first
+  inventory through the last check. Its lifetime must cover readiness plus
+  at least five minutes. Keep the local veto current on each physical send.
+* The authority must fence all competing writes, including competing launch
+  and cleanup paths. Google list and insert operations are **not atomic**.
+  The operator must reconcile the full project against trusted records.
+  The [reader](../tools/enable_compute_read.py) scans every returned scope,
+  including AI zones. Only Iowa (us-central1-a) and Ohio (us-east5-a) are
+  eligible for **requests**. No zone selection or fall-through is performed.
+  Before offering a prefix, allow matching inserts to cross between
+  independently sampled lists. After the offer, one exact recheck; missing
+  or changed evidence stops the attempt, even ordinary progress.
+* Every intent has a distinct request ID committed before dispatch and a
+  separately checked [operation](../tools/enable_compute_receipt.py). Keep
+  the Hub setting with prefix `enable_compute_attempt:v1:` for reconciliation.
+  A journal is not a rollback-proof fence. Uncertain acceptance or even an
+  incomplete journaled intent requires reconciliation, not a retry. Monitor
+  pending requests and late resources through cleanup under independent
+  authority. The 120-second admission and 20-minute shared readiness limits
+  are **not** billing or machine lifetime limits. Do not use the production
+  VM template as a short hardware trial.
+* The [VM check](../tools/enable_compute_instance.py) compares the visible
+  effective settings and boot attachment with each exact reviewed request.
+  The body commitment associates that check with a specific operation; it
+  cannot prove insert-only parameters, disk lineage, effective network
+  restrictions or code execution. Require independent proof of those, live
+  hardware and GPU readiness, initial empty state and a tested single-worker
+  recovery. Qualify the real API responses during provisioning, restrictive
+  networking, lease timing and simultaneous five-device startup separately.
+  Stop on partial results or unsupported fields. Passing the offline tests
+  does not authorize sharing an invitation.

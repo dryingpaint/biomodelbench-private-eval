@@ -43,10 +43,11 @@ def setup(f):
     return service.SupervisedHub(f.store)
 
 
-def watch(svc, f, read_wave=None):
+def watch(svc, f, read_wave=None, transport=None):
     return svc.watch_once(
         window=f.window, mail=f.mail, control=f.control, change=f.change, retirement=f.retirement,
-        authority=f, transport=f, inbox=f.inbox, outbox=f.outbox, read_wave=read_wave,
+        authority=f, transport=f if transport is None else transport,
+        inbox=f.inbox, outbox=f.outbox, read_wave=read_wave,
         supervisor=f.sup, zones=f.zones)
 
 

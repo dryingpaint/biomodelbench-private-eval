@@ -24,6 +24,7 @@ import test_enable_parallel_flow as parallel
 import test_enable_supervised_hub as supervisor
 from test_enable_pool_release import insert
 from test_enable_process_flow import _schema
+from test_hub_store import _bundle, _req, _upload
 from test_scorer_drain import KEY, submit
 from tools import enable_delivery_review as review
 
@@ -75,7 +76,8 @@ def _track(client, url, wire, monkeypatch):
 
 
 @pytest.mark.parametrize("fault", [None, "duplicate-gpu", "revoked", "supervised",
-                                    "supervised-drift", "supervised-missing"])
+                                    "supervised-drift", "supervised-missing", "supervised-compute",
+                                    "supervised-compute-upload"])
 def test_one_approval_five_encrypted_receipts_then_same_workers(
     standby, tmp_path, monkeypatch, offline, secret, fault,  # noqa: F811
 ):
@@ -95,7 +97,32 @@ def test_one_approval_five_encrypted_receipts_then_same_workers(
     supervised = bool(fault and fault.startswith("supervised"))
     svc = supervisor.setup(f) if supervised else None
     ob = svc._observation if supervised else intake.Observation()
-    success = fault in (None, "supervised")
+    upload = fault == "supervised-compute-upload"
+    success = fault in (None, "supervised", "supervised-compute") or upload
+    cloud = None
+    if fault == "supervised-compute" or upload:
+        from test_enable_compute_wave import compute, transport
+        monkeypatch.setattr(compute, "time", clock)
+        cloud = transport(f, monkeypatch)
+    if upload:
+        package, parts = _bundle(tag="twin")
+
+        def during(path, raw):
+            if path.endswith("/instances") and raw["kind"] == "compute#operation":
+                assert store.q("SELECT 1 FROM sqlite_master WHERE name=?", (h._BARRIER,))
+                if len(f.calls) == 1:
+                    code, data = _req(url, "/v1/tasks/" + e.TASK + "/submissions", token,
+                                      {"manifest": package})
+                    assert code == 201
+                    ids.append(data["submission_id"])
+                elif len(f.calls) == 4:
+                    assert store.q("SELECT status FROM submissions WHERE id=?", (ids[-1],)) == [
+                        ("uploading",)]
+                    _upload(blobs, parts)
+                    assert _req(url, "/v1/submissions/" + ids[-1] + "/commit", token, {})[0] == 202
+            return raw
+
+        cloud._local_client().hook = during
     seed_state, seed = seeded(tmp_path, "earlier")
     freeze = f.change.frozen_plan
     lane = ContextVar("synthetic_worker")
@@ -123,7 +150,8 @@ def test_one_approval_five_encrypted_receipts_then_same_workers(
 
     def arrival(s, name):
         assert s is store and name == "during" and cut.is_held(s, e.NODE)
-        ids.append(submit(url, blobs, token, "twin", e.TASK))
+        if not upload:
+            ids.append(submit(url, blobs, token, "twin", e.TASK))
 
     def ready(scope, fence, identities):
         assert Fixture.ready(f, scope, fence, identities)
@@ -157,7 +185,7 @@ def test_one_approval_five_encrypted_receipts_then_same_workers(
                                      current=lambda: not revoked.is_set())
         try:
             if supervised:
-                return supervisor.watch(svc, f, read_wave=f.reviewer)
+                return supervisor.watch(svc, f, read_wave=f.reviewer, transport=cloud)
             f.verified = intake.IntakeAuthority(f, ob, read_wave=f.reviewer)
             return flow.wait_once(store, mail=f.mail, window=f.window, control=f.control,
                                   change=f.change, authority=f.verified, transport=f,

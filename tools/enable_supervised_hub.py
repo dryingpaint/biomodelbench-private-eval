@@ -14,6 +14,7 @@ import time
 from types import SimpleNamespace
 
 from bmb_eval import enable_lanes, hub
+from tools import enable_compute_wave as compute
 from tools import enable_cutover as cutover, enable_handoff as handoff
 from tools.enable_delivery_review import Reviewer
 from tools import enable_intake as intake, enable_once_flow as flow, enable_relay as relay
@@ -171,6 +172,29 @@ class SupervisedHub:
             channel = bind(transport, "inventory observe wave_snapshot insert_wave")
             auth = bind(authority, "verify_current reserve_wave ready approve_export",
                         local="monitoring authenticate still_authorized approved_zones current wave_approved")
+            placement = type(transport) is compute.ComputeWave
+            if placement:
+                consent = None
+
+                def current(scope, fence):
+                    return (consent is not None and consent[2] == scope.request.ticket
+                            and owner.current(*consent[:2]) is True
+                            and auth.current(scope, fence) is True
+                            and auth.wave_approved(scope.request) is True
+                            and auth.still_authorized(scope.request, scope.completion, "placement") is True)
+
+                transport._attach(self._store, reviewer, current, marker)
+                transport._prepared()
+                retired = owner.retired
+
+                def retired_with_coverage(raw, binding, ticket):
+                    nonlocal consent
+                    _require(consent is None and retired(raw, binding, ticket) is True)
+                    transport._prepared()
+                    consent = (raw, binding, ticket)
+                    return True
+
+                owner.retired = retired_with_coverage
             original_review = owner.review
 
             def review(*args):
@@ -221,10 +245,14 @@ class SupervisedHub:
                 check()
                 marker(db)
                 directories(empty=True)
+                if placement:
+                    transport._prepared()
                 return binding == cutover._bound(raw, predecessor)
 
             def check_standby():
                 check()
+                if placement:
+                    transport._prepared()
                 with self._store._conn() as db:
                     db.execute("BEGIN")
                     try:

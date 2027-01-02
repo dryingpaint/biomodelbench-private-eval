@@ -23,8 +23,8 @@ def recipe():
 def test_isolated_owner_only_recipe():
     steps = recipe()
     assert [name for name, _ in steps] == [
-        "FROM", "COPY", "RUN", "COPY", "USER", "RUN", "ENTRYPOINT"]
-    base, lock, install, copy, user, smoke, entry = (body for _, body in steps)
+        "FROM", "COPY", "RUN", "COPY", "RUN", "USER", "RUN", "ENTRYPOINT"]
+    base, lock, install, copy, dirs, user, smoke, entry = (body for _, body in steps)
     assert re.fullmatch(r"docker.io/library/python:3\.12-slim@sha256:[a-f0-9]{64}", base)
     assert f"FROM {base}" in (FOLDER.parent / "Dockerfile").read_text().splitlines()
     assert lock == f"deploy/confidential/enable/{LOCK} /tmp/{LOCK}"
@@ -35,6 +35,9 @@ def test_isolated_owner_only_recipe():
     assert mode == "--chmod=0444" and len(sources) == len(FILES)
     assert set(sources) == {f"deploy/confidential/enable/{name}.py" for name in FILES}
     assert target == "/usr/local/lib/python3.12/site-packages/deploy/confidential/enable/"
+    root = Path(target)
+    assert shlex.split(dirs) == [
+        "chmod", "0555", str(root.parent.parent), str(root.parent), str(root)]
     assert user == "65532:65532"
     *args, check = shlex.split(smoke)
     assert args == ["/usr/bin/openssl", "version", "&&", "python", "-I", "-B", "-c"]

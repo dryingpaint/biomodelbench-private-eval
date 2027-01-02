@@ -23,6 +23,13 @@ COPY --chmod=0444 deploy/confidential/enable/approve.py \
     deploy/confidential/enable/verify_build.py \
     /usr/local/lib/python3.12/site-packages/deploy/confidential/enable/
 
+# COPY --chmod can also strip traversal from directories that BuildKit
+# creates for the namespace. Restore read/search on just these directories;
+# keep all Python sources read-only and non-executable for the job.
+RUN chmod 0555 /usr/local/lib/python3.12/site-packages/deploy \
+    /usr/local/lib/python3.12/site-packages/deploy/confidential \
+    /usr/local/lib/python3.12/site-packages/deploy/confidential/enable
+
 USER 65532:65532
 # Import only. No credentials, API calls or execution during build.
 RUN /usr/bin/openssl version \

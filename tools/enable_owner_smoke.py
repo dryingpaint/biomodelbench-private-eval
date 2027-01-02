@@ -19,6 +19,12 @@ def check():
     from deploy.confidential.enable import invocation, once, owner_job, provider_io, release_mail
 
     root = Path("/usr/local/lib/python3.12/site-packages/deploy/confidential/enable")
+    for folder in (root.parent.parent, root.parent, root):
+        assert folder.stat().st_mode & 0o777 == 0o555
+        assert os.access(folder, os.R_OK | os.X_OK)
+    files = list(root.glob("*.py"))
+    assert len(files) == 10
+    assert all(p.stat().st_mode & 0o777 == 0o444 for p in files)
     for module in (invocation, once, owner_job, provider_io, release_mail, owner_job.kit):
         path = Path(module.__file__)
         assert path.resolve().parent == root and path.stat().st_mode & 0o777 == 0o444

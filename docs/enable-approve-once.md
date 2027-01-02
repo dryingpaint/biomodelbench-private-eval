@@ -60,7 +60,12 @@ or budget is supplied. No authority defaults to yes.
   [owner job recipe](../deploy/confidential/enable/OwnerJob.Dockerfile) from a
   clean approved checkout. Build only the pinned Linux/amd64 inputs; verify
   its provenance and immutable digest independently. This is not the GPU
-  image. `invocation.validate_only(image, account)` describes a
+  image. Use the corrected recipe that preserves non-root traversal of the
+  three package directories, with the ten Python sources remaining read-only.
+  The [PR build check](../.github/workflows/enable-owner-check.yml) builds
+  and exercises a disposable image offline after dependency installation.
+  It does not publish or deploy the image, or invoke the owner job.
+  `invocation.validate_only(image, account)` describes a
   [v2 validation request](https://docs.cloud.google.com/run/docs/reference/rest/v2/projects.locations.jobs/create):
   put the parent in the path, jobId and validateOnly in the query and only
   job in the body. Validation is not installation. Under separate approval

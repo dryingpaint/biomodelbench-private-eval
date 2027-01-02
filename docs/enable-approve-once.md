@@ -1,0 +1,151 @@
+# Enable v7: approve once, then disconnect
+
+**Review only. Not installed, not an invitation.** This is an alternative to
+the [foreground session](enable-foreground.md), not a second step. The data is
+already v7. The one authorized change replaces the original scorer with the
+[signed five-worker candidate](enable-guided-swap.md). No dataset upload, change
+to validation size, larger submission allowance or automatic future renewal.
+
+The operator hands the enrolled administrator **one line**, returned only by
+`tools.enable_once_review.stage` in an authorized window. Run it once in an
+already signed-in Google Cloud terminal before the stated cutoff. After Google
+accepts the request the administrator may close the terminal; BMB confirms
+readiness separately. The [asynchronous command](https://docs.cloud.google.com/sdk/gcloud/reference/run/jobs/execute)
+does not confirm completion. On an error or lost response, contact the
+operator; **do not repeat it**. There is no local helper or second confirmation.
+
+## What happens
+
+1. Before distributing an invitation, prepare a one-use job in **Enable's**
+   project and start supervised standby on the BMB side. No submissions are
+   paused while waiting for the administrator. The independent reviewer's
+   last invitation time is enrollment expiry minus one day and five minutes.
+   Open the watch with at least an hour left and no more than a day through
+   startup. Publish the actual UTC cutoff privately; this is not a permanent
+   command.
+2. Only an authenticated first execution of that exact job is eligible.
+   Pending startup is not approval. Enable's job checks its own runtime and
+   the current release; the independent supervisor corroborates the Cloud Run
+   record. The job publishes one release-specific decision valid for at most
+   24 hours from creation. A decision file alone cannot authorize a change.
+3. After independent preflight and reservation, BMB holds **new assignments
+   for this scorer only**. The old scorer finishes its assigned work normally
+   with its existing permission. New submissions retain their identities and
+   may wait. Verify final save, delivered results, ledger, retirement and
+   absence of competing writers. No worker termination, requeue or resubmission.
+   A missing heartbeat, idle queue or elapsed timer is not retirement.
+4. Enable's verifier checks the final encrypted accounting snapshot in place.
+   Only generation and digest commitments cross the supervisory channel.
+   The reviewer binds the final state to the same decision and five-worker
+   plan before BMB publishes any of the five reviewed files. Both sides
+   maintain their own short-lived approvals until delivery.
+5. The owner job verifies the signed build and approved plan, creates **one**
+   new manifest, reads it back, changes **only** the expected provider's
+   image condition, and verifies the new state. One durable delivery receipt
+   ends the owner's action. It is **not** proof of capacity or activation.
+6. BMB verifies the original queue and shared accounting, supervised placement,
+   five distinct attestations, empty inventories and five fresh intake polls
+   before opening new assignments. Only ordinary validations can run in
+   parallel. Tests, finals, baselines and `:score` are exclusive. This does
+   not lift a hold on any H&E run, retry or resume. Five slots are a capacity
+   target, not a prediction of single-job time or measured throughput.
+
+## Prerequisites before sharing a command
+
+These are separate administrative decisions, **not** effects of installing
+this code. No service, monitor, access grant, credentials, signer, reservation
+or budget is supplied. No authority defaults to yes.
+
+* **Enable installer:** review the separate CPU-only
+  [owner job recipe](../deploy/confidential/enable/OwnerJob.Dockerfile) from a
+  clean approved checkout. Build only the pinned Linux/amd64 inputs; verify
+  its provenance and immutable digest independently. This is not the GPU
+  image. `invocation.validate_only(image, account)` describes a
+  [v2 validation request](https://docs.cloud.google.com/run/docs/reference/rest/v2/projects.locations.jobs/create):
+  put the parent in the path, jobId and validateOnly in the query and only
+  job in the body. Validation is not installation. Under separate approval
+  provision one job with one task, parallelism one, explicit **zero retries**,
+  no overrides or extra containers, and a 24-hour timeout. Verify the full
+  resulting Job, not a creation operation or a configuration file. Confirm
+  one exact running execution on an isolated rehearsal using inert records;
+  never spend the production invitation to test it.
+* **Separate identities:** installer, enrolled invoker, runtime service account,
+  independent reviewer and BMB operator. The invoker needs only execution of
+  this job, never execution with overrides, impersonation or edits. Check
+  effective access, including inherited access. The Enable runtime needs
+  current Job and Execution reads, the provider/pool and change-operation
+  reads, and permission for the one reviewed condition change. Google's
+  [provider update](https://docs.cloud.google.com/iam/docs/reference/rest/v1/projects.locations.workloadIdentityPools.providers/patch)
+  is not a field-specific permission or compare-and-swap. Require a real
+  exclusive provider freeze and independent veto through verified completion.
+  Do not delegate this authority to BMB.
+* **Existing data bucket:** confirm versions and
+  [soft-deleted history](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/list)
+  are inspectable (no soft-delete policy means the latter request can fail).
+  Check read scope for the exact objects and create-only access for the new
+  manifest. A metadata GET can require object read permission, and list
+  permissions can cover the bucket. Review these scopes with Enable first.
+  Never treat an inaccessible listing as empty or grant access to BMB.
+* **Independent handoff:** provision the dedicated empty, private, versioned
+  control bucket specified in
+  [release_mail.py](../deploy/confidential/enable/release_mail.py), with public
+  access prevention enforced and uniform bucket access. Apply its exact
+  per-object read/write matrix in IAM, including bucket metadata reads.
+  Immutable objects must have one writer and no deletion, replacement or
+  metadata edits. Only the two designated lease writers may replace their
+  respective leases (replacement requires delete permission). Do not mix this
+  bucket with protected inputs. Use separately authorized, bounded channels
+  for independent observations and decisions, never chat or pasted keys.
+* **BMB:** qualify the matching Hub and worker versions, complete inventory,
+  budget and capacity for five isolated workers, fallback and reconciliation
+  with the partner, no competing launch or one-shot, and sufficient time to
+  finish existing work. Use a single durable reservation and cancellation
+  authority, shared database/locks, and privately controlled inbox/outbox.
+  All external operations need bounded, authenticated clients and independent
+  authorization at the time of action. No deployment or cloud placement
+  client is included in this change.
+
+## Operator integration and stop rules
+
+* The reviewer privately pins exact job UID/generation, approved operator and
+  invoker, executor identity and digest, window, and an independent clearance.
+  Check the same values before and after staging. Give BMB only the matching
+  watch scope, not the private enrollment. An independent Enable-side
+  `enable_once_control.Control` reads current v2 records, returning bounded
+  observations to `enable_once_flow.wait_once`. Authenticate these crossing
+  the boundary. The supplied observation callback is not an identity service.
+* Use `enable_cutover.prepare` and `complete` only via that supervised flow.
+  During drain, maintain the exclusive local veto and retirement check.
+  Stop if there is not enough time left, including the final hour plus
+  preparation margin. After retirement use `enable_once_snapshot.observe` on
+  Enable's side, then `consume` against the independently approved receipt on
+  BMB's side. Use those four pins for the plan and review. Keep the actual
+  accounting snapshot, keys and inputs in the original protected environment.
+* The reviewer must independently approve the exact decision, frozen state,
+  plan and review, then run `enable_once_review.Window.maintain` synchronously
+  on the independent side with bounded first-lease and durable-receipt checks.
+  This is not a scheduler. Refresh both approvals through the ACK within
+  15 seconds per sample (target four seconds).
+  Budget all RPC and readback time; a lapse is terminal. Never auto-approve
+  by echoing BMB's packet. Use `withdraw` only after a durable local veto.
+  The freeze and BMB authorizations continue through placement and admission.
+* Apply the [placement and intake checks](enable-guided-swap.md) and
+  [release requirements](enable-pool-release.md). Active uploads or a changed
+  registration can block the cut. Do not bypass an existing hold, drop an
+  upload, infer readiness from a receipt, or assume the switch has zero
+  queue delay.
+* On missing evidence, duplicate invocation, withdrawal or ambiguity, **stop**.
+  Preserve the ticket, holds, provider generations, charge history and receipts.
+  Reconcile the actual last durable operation with Enable before any recovery.
+  Never replay the job, replace a manifest, accept both images or force a release.
+  Operators own expiry, cleanup and retirement of temporary permissions after
+  reconciliation. Later generations require a separate review.
+
+## Offline acceptance
+
+`tests/test_enable_one_command.py` uses the real Hub store and protocol with
+generated records and simulated Google, time, consent, capacity and workers.
+It covers waiting for a later invocation, a pending execution, finishing an
+old assignment, preserving arrivals during the cut, independent final-state
+checks, one delivery, five intake checks and refusal on uncertainty. It does
+not install anything or establish real permissions, GPU availability or speed.

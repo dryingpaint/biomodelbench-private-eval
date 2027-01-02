@@ -246,9 +246,23 @@ def on_ready(store, raw, *, change, authority, transport, inbox, outbox):
     do NOT schedule a retry. See docs/enable-deferred.md for the contracts.
     """
     try:
+        _require(callable(change.verify) and callable(change.abandon))
+        return _exchange(store, raw, event=request.parse(raw),
+                         admit=lambda prepare: _admit(store, raw, authority=change, prepare=prepare),
+                         change=change, authority=authority, transport=transport, inbox=inbox, outbox=outbox)
+    except Exception:
+        raise ValueError(_STOP) from None
+
+
+def _exchange(store, raw, *, event, admit, change, authority, transport, inbox, outbox):
+    """Common reviewed packet, authenticated relay and five-worker release.
+
+    The calling policy validates its wire type and atomically arms its own
+    ticket via admit(prepare). Neither policy can release using a request alone.
+    """
+    try:
         _require(all(callable(f) for f in (
-            change.verify, change.current, change.frozen_plan, change.review, change.bind,
-            change.abandon,
+            change.current, change.frozen_plan, change.review, change.bind,
             authority.monitoring, authority.authenticate, authority.verify_current,
             authority.still_authorized, authority.initial_inventories, authority.approved_zones,
             authority.current, authority.ready, authority.initial_polls, authority.approve_export,
@@ -283,7 +297,6 @@ def on_ready(store, raw, *, change, authority, transport, inbox, outbox):
             config = handoff._validate(r)
             placement._reviewed(r, enable_placement._specifications(config, r.zones))
             issued = relay._verify(r, packet)
-            event = request.parse(raw)
             _require(max(now - 30, event["issued_at"]) <= issued <= now
                      and now + 2100 < r.expires_at <= event["expires_at"])
             directory = _empty(inbox, ticket)
@@ -301,7 +314,7 @@ def on_ready(store, raw, *, change, authority, transport, inbox, outbox):
             lease = binding
             return r
 
-        r = _admit(store, raw, authority=change, prepare=prepare)
+        r = admit(prepare)
         if r is None:
             return None
         _require(lease and os.path.samestat(directory, _empty(inbox, r.ticket)))

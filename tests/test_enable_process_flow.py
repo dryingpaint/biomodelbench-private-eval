@@ -98,21 +98,26 @@ def _drive(pipe, lane, calls, release):
             pipe.send(("stop", ran))
             return
         if command in ("paused", "empty"):
-            # A skipped poll (disk, approval or GPU failure) is NOT a 204.
+            # Observe the child's own GET and received header. Client.next()
+            # clears its poll ID before returning. A skipped poll is NOT a 204.
             polls = []
-            get = client.next
+            open_request = client._open
 
-            def record():
-                job = get()
-                polls.append((job, client.busy))
-                return job
+            def record(request, **kwargs):
+                response = open_request(request, **kwargs)
+                if request.get_method() == "GET":
+                    polls.append((client.lane, client.boot, client.poll, response.status,
+                                  response.headers.get_all(enable_lanes.BUSY)))
+                return response
 
             with pytest.MonkeyPatch.context() as patch:
-                patch.setattr(client, "next", record)
+                patch.setattr(client, "_open", record)
                 assert lane.step() is False
-            assert polls == [(None, command == "paused")] and client.poll is None
-            assert not worker.store.unposted() and not book.held()
-            reply = None
+            (index, boot, poll, status, flags), = polls
+            assert poll and status == 204 and flags == (["1"] if command == "paused" else ["0"])
+            assert client.busy is (command == "paused") and client.poll is None
+            assert not worker.store.unposted() and not book.held() and not worker._jobs
+            reply = SimpleNamespace(lane=index, boot=boot, poll=poll, busy=flags[0])
         elif command == "start":
             assert lane.job is None and lane.step() is True
             owner, sid, thread, marker = calls.get(timeout=10)

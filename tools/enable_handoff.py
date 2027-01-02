@@ -53,6 +53,9 @@ class Intake(NamedTuple):
     returned_at: float
     status: int
     busy_headers: tuple[str, ...]
+    # An independent device check can have a *shorter* lifetime than
+    # the poll. Carry its exclusive deadline through the last local checks.
+    valid_until: float | None = None
 
 
 def _intake(request, completion, observed, started, now):
@@ -72,6 +75,9 @@ def _intake(request, completion, observed, started, now):
         _require(all(type(x) in (int, float) for x in item[6:9]))
         _require(started <= item.hello_at <= item.requested_at <= item.returned_at <= now)
         _require(item.hello_at > now - 120 and item.requested_at > now - 30)
+        if item.valid_until is not None:
+            _require(type(item.valid_until) in (int, float)
+                     and now < item.valid_until <= request.expires_at)
     return tuple(item.hello_at for item in observed)
 
 
@@ -501,5 +507,10 @@ def run(store, request, *, zones, poll_completion, verify_current, still_authori
         # after the final local lease check, not only at first observation.
         _require(tuple(row[2] for row in rows) ==
                  _intake(r, c, observed, started, now(admission=False)))
+        # A short verifier lease may expire while verifying the final
+        # database state. Check both clocks before leaving the transaction.
+        limits = [item.valid_until for item in observed if item.valid_until is not None]
+        if limits:
+            _require(max(now(admission=False), time.monotonic() - offset) < min(limits))
     _require(status(store, r) == "completed")
     return c

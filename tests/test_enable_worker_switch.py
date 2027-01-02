@@ -9,6 +9,7 @@ from test_enable_cloud_relay import ACK
 from test_enable_intake import Fixture, _drained, _server, flow, h, intake
 from test_enable_intake import event, run_once, standby, switch  # noqa: F401
 from test_enable_ledger import seeded
+from test_enable_place_once import FENCE
 from test_enable_pool_release import insert
 from test_enable_process_flow import _bootstrap, _children, _schema, _settle_wave
 from test_scorer_drain import submit
@@ -52,25 +53,39 @@ def test_one_decision_to_five_process_settlement(standby, tmp_path, monkeypatch)
         assert not store.q("SELECT 1 FROM enable_lane_hello")
         f.reader = _bootstrap(store, url, token, sealed, f.config)
         f.command = children.enter_context(_children(tmp_path, url, sealed, f.config))
-        f.command("paused")
+        delivered.update(f.command("paused"))
         _drained(ob)
         assert ob.polls(scope, fence) is None
-        f.command("paused")
+        following = f.command("paused")
+        assert len({p.poll for wave in (delivered, following) for p in wave.values()}) == 10
         _drained(ob)
-        assert len(ob.polls(scope, fence)) == 5
-        return True
-
-    def corroborate(scope, fence, identities, rows):
-        assert f.current(scope, fence) and identities == f.receipts
-        assert h.status(store, f.r) == "placing"
+        rows = ob.polls(scope, fence)
+        assert len(rows) == 5
         assert [row.boot for row in rows] == f.config["boots"]
         assert all(row.status == 204 and row.busy_headers == ("1",) for row in rows)
+        assert f.current(scope, fence) and identities == f.receipts
+        assert h.status(store, f.r) == "placing"
         assert not store.q("SELECT 1 FROM enable_lane_claims")
         queued = dict(store.q("SELECT id,created FROM submissions WHERE status='queued'"))
         assert len(queued) == 6 and set(queued) == set(ids)
         assert max(queued[sid] for sid in ids[:5]) < queued[ids[-1]]
-        checks.append(rows)
         return True
+
+    def read_wave():
+        assert f.current(f.scope, FENCE)
+        # Only the first replies (confirmed by the following GETs) supply poll
+        # evidence. Placement, attestation and GPU checks are synthetic here.
+        workers = tuple(
+            intake.Worker(p.lane, p.boot, f.zones[i], str(200 + i), str(100 + i),
+                          h.DIGEST, intake.enable_once.CONTRACT, p.poll, p.busy,
+                          True, True, True, True)
+            for i, p in sorted(delivered.items())
+        )
+        now = f.watcher.time.time()
+        wave = intake.Wave(scope_sha256=intake.wave_id(f.scope, FENCE), observed_at=now,
+                           expires_at=min(f.scope.ready_by, now + 25), workers=workers)
+        checks.append(wave)
+        return wave
 
     with _server(store, ob) as url, ExitStack() as children:
         _schema(store, tmp_path, monkeypatch, url, h.DIGEST)
@@ -79,11 +94,11 @@ def test_one_decision_to_five_process_settlement(standby, tmp_path, monkeypatch)
         blobs = hub.DiskBlobs(store.state / "blobs", url)
         token = store.add_agent("agent", evaluations=30)
         ids = [submit(url, blobs, token, "twin", e.TASK) for _ in range(5)]
-        checks = []
+        checks, delivered = [], {}
         monkeypatch.setattr(cutover, "insert", arrive)
         f.state = finish_existing
         f.change.frozen_plan, f.ready = bind_seed, ready
-        verified = intake.IntakeAuthority(f, ob, corroborate=corroborate)
+        verified = intake.IntakeAuthority(f, ob, read_wave=read_wave)
         with closing(ob):
             result = flow.wait_once(store, mail=f.mail, window=f.window, control=f.control,
                                     change=f.change, authority=verified, transport=f,

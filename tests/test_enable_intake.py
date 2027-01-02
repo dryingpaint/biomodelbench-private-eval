@@ -14,7 +14,7 @@ from test_enable_cutover import switch  # noqa: F401
 from test_enable_deferred import event  # noqa: F401
 from test_enable_handoff import proof
 from test_enable_once_flow import flow, standby, run_once  # noqa: F401
-from test_enable_place_once import Fixture
+from test_enable_place_once import FENCE, Fixture
 from test_enable_pool_release import candidate, insert, install
 from test_enable_process_flow import _process_wave, hub  # noqa: F401
 from test_scorer_drain import KEY, setup_enable
@@ -85,7 +85,13 @@ def _hello(client, **edits):
     return client.hello(**{**args, **edits})
 
 
-@pytest.mark.parametrize("fault", [None, "no-attestation", "stale", "revoked", "new-hello"])
+@pytest.mark.parametrize("fault", [
+    None, "no-attestation", "stale", "revoked", "new-hello", "no-gpu", "swapped", "blank",
+    "missing", "wrong-poll", "wrong-device", "wrong-fence", "wrong-zone", "busy", "bool",
+    "unconfirmed", "unreadable", "old-snapshot", "expired", "future", "deadline",
+    "expire-in-match", "expire-before-commit", "wrong-operation", "wrong-contract",
+    "wrong-image", "wrong-boot", "nonempty", "repeated", "lane-type",
+])
 def test_one_decision_through_real_http_with_backlog(standby, monkeypatch, fault):  # noqa: F811
     f, s = standby, standby.store
     monkeypatch.setenv("no_proxy", "*")
@@ -98,7 +104,31 @@ def test_one_decision_through_real_http_with_backlog(standby, monkeypatch, fault
     active = dict(f.initial)
     del active["removed"]
     s.set_setting(intake.enable_once.LAUNCH, active)
-    checked = []
+    checked, delivered = [], []
+    if fault == "expire-before-commit":
+        # The short independent lease can run out *after* the final
+        # callback, while the transaction is still validating the receipt.
+        pair = h._check_pair
+
+        def delayed_pair(db, request, phase, completion=None):
+            pair(db, request, phase, completion)
+            if phase == "completed" and not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name=?", (h._BARRIER,)).fetchone():
+                f.watcher.time.sleep(1)
+
+        monkeypatch.setattr(h, "_check_pair", delayed_pair)
+    if fault == "expire-in-match":
+        matches = ob.matches
+        samples = []
+
+        def delayed_match(*args):
+            ok = matches(*args)
+            samples.append(ok)
+            if len(samples) == 4:
+                f.watcher.time.sleep(1)
+            return ok
+
+        monkeypatch.setattr(ob, "matches", delayed_match)
 
     def finish():
         if len(f.samples) == 1:
@@ -114,7 +144,16 @@ def test_one_decision_through_real_http_with_backlog(standby, monkeypatch, fault
         f.clients = [enable_pool.Client(url, KEY, f.config, i) for i in range(5)]
         for client in f.clients:
             client.timeout = 3
+            # Observe the complete delivery from the client side of this
+            # loopback connection, independently of the Hub's tracker.
+            client.poll = f"{client.lane + 1:02x}" * 16
+            first_poll = client.poll
             assert _hello(client)["ok"] and client.next() is None and client.busy
+            assert client.poll is None
+            delivered.append(intake.Worker(
+                client.lane, client.boot, f.zones[client.lane], str(200 + client.lane),
+                str(100 + client.lane), h.DIGEST, intake.enable_once.CONTRACT,
+                first_poll, "1", True, True, True, True))
         _drained(ob)
         assert ob.polls(scope, fence) is None  # Five first polls do not prove delivery.
         for client in reversed(f.clients):
@@ -123,12 +162,49 @@ def test_one_decision_through_real_http_with_backlog(standby, monkeypatch, fault
         assert len(ob.polls(scope, fence)) == 5
         return True
 
-    def corroborate(scope, fence, identities, rows):
-        assert f.current(scope, fence) and identities == f.receipts
+    def read_wave():
+        assert f.current(f.scope, FENCE)
         assert h.status(s, f.r) == "placing"
-        assert len(rows) == 5 and all(row.busy_headers == ("1",) for row in rows)
         assert not s.q("SELECT 1 FROM enable_lane_claims")
-        checked.append(rows)
+        now = f.watcher.time.time()
+        wave = intake.Wave(intake.wave_id(f.scope, FENCE), now, now + 20, tuple(delivered))
+        checked.append(wave)
+        if fault == "unreadable":
+            raise TimeoutError("unavailable independent verifier")
+        if fault == "bool":
+            return True
+        if fault == "blank":
+            return None
+        if fault == "missing":
+            return wave._replace(workers=wave.workers[:-1])
+        if fault == "wrong-fence":
+            return wave._replace(scope_sha256=intake.wave_id(f.scope, "1" * 32))
+        if fault == "old-snapshot":
+            return wave._replace(observed_at=now - 1)
+        if fault == "expired":
+            return wave._replace(expires_at=now)
+        if fault == "future":
+            return wave._replace(observed_at=now + 1)
+        if fault == "deadline":
+            return wave._replace(expires_at=now + 31)
+        if fault in ("expire-in-match", "expire-before-commit"):
+            return wave._replace(expires_at=now + 1)
+        if fault == "swapped":
+            return wave._replace(workers=wave.workers[::-1])
+        changes = {
+            "no-attestation": dict(attested=False), "no-gpu": dict(gpu_checked=False),
+            "wrong-poll": dict(poll=delivered[1].poll), "busy": dict(busy="0"),
+            "wrong-device": dict(instance=delivered[1].instance),
+            "wrong-zone": dict(zone="other"), "unconfirmed": dict(ready=1),
+            "wrong-operation": dict(operation=delivered[1].operation),
+            "wrong-contract": dict(contract="a" * 64), "wrong-image": dict(image=h.PROOF),
+            "wrong-boot": dict(boot=delivered[1].boot), "nonempty": dict(empty=False),
+            "lane-type": dict(lane=4.0),
+        }
+        if fault in changes:
+            return wave._replace(workers=(*delivered[:-1], delivered[-1]._replace(**changes[fault])))
+        if fault == "repeated":
+            return wave._replace(workers=(*delivered[:-1], delivered[1]))
         if fault == "stale":
             f.watcher.time.sleep(30)
         if fault == "revoked":
@@ -136,11 +212,11 @@ def test_one_decision_through_real_http_with_backlog(standby, monkeypatch, fault
         if fault == "new-hello":
             f.watcher.time.sleep(1)
             assert _hello(f.clients[1])["ok"]
-        return fault != "no-attestation"
+        return wave
 
     with _server(s, ob) as url:
         f.state, f.ready = finish, ready
-        verified = intake.IntakeAuthority(f, ob, corroborate=corroborate)
+        verified = intake.IntakeAuthority(f, ob, read_wave=read_wave)
 
         def run():
             return flow.wait_once(s, mail=f.mail, window=f.window, control=f.control,
@@ -153,6 +229,8 @@ def test_one_decision_through_real_http_with_backlog(standby, monkeypatch, fault
             with pytest.raises(ValueError):
                 run()
         assert len(checked) == 1
+        if fault == "expire-in-match":
+            assert len(samples) == 4 and all(samples)
         assert (h.status(s, f.r) == "completed") == (fault is None)
         assert bool(s.q("SELECT 1 FROM sqlite_master WHERE name=?", (h._BARRIER,))) == bool(fault)
         assert s.q("SELECT id,status FROM submissions ORDER BY id") == [

@@ -8,9 +8,11 @@ each ordered boot/VM/operation and corroborate the observed receipts.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import math
 import os
 import threading
 import time
+from typing import NamedTuple
 
 from bmb_eval import enable_lanes as lanes, enable_once, enable_shared as e
 from tools import enable_handoff as handoff, enable_place_once as place
@@ -254,20 +256,72 @@ class Observation:
             self._changed.release()
 
 
+class Worker(NamedTuple):
+    """One reduced observation from the independent verifier, not a worker POST."""
+    lane: int
+    boot: str
+    zone: str
+    instance: str
+    operation: str
+    image: str
+    contract: str
+    poll: str
+    busy: str
+    ready: bool
+    empty: bool
+    attested: bool
+    gpu_checked: bool
+
+
+class Wave(NamedTuple):
+    """One fresh, ordered read. No raw attestation, headers or machine addresses."""
+    scope_sha256: str
+    observed_at: float
+    expires_at: float
+    workers: tuple[Worker, ...]
+
+
+def wave_id(scope, fence):
+    """Bind the independently enrolled scope, including plan, receipt and expiry."""
+    return lanes.digest(dict(schema="enable-intake/v1", scope=scope._asdict(), fence=fence))
+
+
+def _match(wave, scope, fence, identities, rows, began, now):
+    """Compare to *separately sourced* verifier facts. This does not attest VMs."""
+    _check(type(wave) is Wave and type(wave.scope_sha256) is str
+           and wave.scope_sha256 == wave_id(scope, fence))
+    _check(all(type(t) in (int, float) and math.isfinite(t)
+               for t in (wave.observed_at, wave.expires_at)))
+    _check(began <= wave.observed_at <= now < wave.expires_at
+           <= min(scope.ready_by, wave.observed_at + 30))
+    _check(type(wave.workers) is tuple and len(wave.workers) == len(rows) == len(identities) == 5)
+    for i, (worker, identity, row) in enumerate(zip(wave.workers, identities, rows, strict=True)):
+        _check(type(worker) is Worker and type(worker.lane) is int and worker.lane == i)
+        _check(all(type(item) is str for item in worker[1:9]))
+        _check((worker.boot, worker.instance, worker.operation) == identity
+               and worker.zone == scope.request.zones[i] and worker.image == handoff.DIGEST
+               and worker.contract == enable_once.CONTRACT)
+        _check(row.lane == i and worker.boot == row.boot and worker.poll == row.poll
+               and row.busy_headers == (worker.busy,) and row.status == 204
+               and row.returned_at <= wave.observed_at)
+        _check(worker.ready is True and worker.empty is True and worker.attested is True
+               and worker.gpu_checked is True)
+
+
 class IntakeAuthority:
     """Add passive intake to the independently authorized wave, never grant it.
 
     The existing authority confirms readiness and continuing consent through
-    commit. The bounded corroborate(scope, fence, identities, observations)
-    must independently verify the five physical bindings, empty inventories,
-    current contracts, and delivered replies. Hub data alone cannot do so.
+    commit. The bounded read_wave() must independently verify the five physical
+    bindings, empty inventories, current contracts, and delivered replies.
+    It receives no answers to echo. Hub data alone cannot do this.
     """
 
-    def __init__(self, authority, observation, *, corroborate):
-        _check(type(observation) is Observation and callable(corroborate))
+    def __init__(self, authority, observation, *, read_wave):
+        _check(type(observation) is Observation and callable(read_wave))
         self._authority = authority
         self._observation = observation
-        self._corroborate = corroborate
+        self._read_wave = read_wave
         self._reserved = self._identities = self._reviewed = None
 
     def __getattr__(self, name):
@@ -299,12 +353,20 @@ class IntakeAuthority:
         scope, fence = self._reserved
         _check(self._identities is not None and scope.request == request
                and scope.completion == completion and self._authority.current(scope, fence) is True)
-        checked = int(time.time())
         rows = self._observation.polls(scope, fence)
-        _check(rows is not None and self._corroborate(scope, fence, self._identities, rows) is True)
-        _check(self._authority.current(scope, fence) is True and checked <= time.time() < checked + 30
-               and self._observation.matches(scope, fence, rows))
-        self._reviewed = rows, checked
+        _check(rows is not None)
+        began = time.time()
+        checked = int(began)
+        try:
+            wave = self._read_wave()
+            _match(wave, scope, fence, self._identities, rows, began, time.time())
+        except Exception:
+            raise ValueError("Enable worker verification unconfirmed. Keep assignments held.") from None
+        until = min(checked + 30, wave.expires_at)
+        _check(self._authority.current(scope, fence) is True
+               and self._observation.matches(scope, fence, rows)
+               and wave.observed_at <= time.time() < until)
+        self._reviewed = rows, wave.observed_at, until
         return dict(checked_at=checked, manifest_sha256=request.manifest_sha256,
                     receipt_sha256=completion.receipt_sha256,
                     lanes=[dict(lane=row.lane, boot=row.boot, empty=True,
@@ -312,7 +374,8 @@ class IntakeAuthority:
 
     def initial_polls(self, request, completion):
         _check(self.still_authorized(request, completion, "ready"))
-        return self._reviewed[0]
+        rows, _, until = self._reviewed
+        return tuple(row._replace(valid_until=until) for row in rows)
 
     def still_authorized(self, request, completion, phase):
         if self._authority.still_authorized(request, completion, phase) is not True:
@@ -321,8 +384,8 @@ class IntakeAuthority:
             return True
         if self._reviewed is None:
             return False
-        rows, checked = self._reviewed
+        rows, checked, until = self._reviewed
         scope, fence = self._reserved
         return (scope.request == request and scope.completion == completion
-                and checked <= time.time() < checked + 30
-                and self._observation.matches(scope, fence, rows))
+                and self._observation.matches(scope, fence, rows)
+                and checked <= time.time() < until)

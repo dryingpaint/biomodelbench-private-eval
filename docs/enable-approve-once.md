@@ -156,7 +156,7 @@ For the initial switch on a **single Hub process with a threaded server**, insta
 [`Observation`](../tools/enable_intake.py) in the matching Hub **before**
 serving any requests. Use one instance per approved change. Wrap the class
 returned by `make_handler` with `observation.handler(base)`. In this same
-process, pass `IntakeAuthority(authority, observation, corroborate=verify)`
+process, pass `IntakeAuthority(authority, observation, read_wave=read_verified_wave)`
 as the authority to `enable_once_flow.wait_once`. Close the observer in a
 `finally` block after that one attempt to discard its transient evidence.
 This neither releases a hold nor deletes any operator records. Do not replace a running
@@ -172,12 +172,30 @@ identity evidence in process memory, not payloads, authorization headers or
 client addresses. A new inventory invalidates that boot's earlier proof.
 
 These receipts establish Hub activity, **not five physical GPUs**.
-The external, independently authorized `verify(scope, fence, identities, rows)`
-must verify each ordered boot against its actual attested VM and operation,
-the live contract, a current empty inventory and the received response.
-Keep the independent veto in force through commit. Missing evidence, a lost
-observer, a stale inventory or a failed check must keep assignments held;
-never make the callback echo the Hub's own observations as approval.
+The independent verifier supplies a bounded, zero-argument `read_verified_wave()`
+over its own previously enrolled, authenticated channel. It receives **no**
+Hub rows, poll IDs or placement receipts to copy. Return one immutable
+`Wave` with these independently established facts:
+
+* `wave_id(scope, fence)` from the verifier's authorized reservation,
+  covering the plan, signed build proof, ticket, owner receipt and deadline.
+  This identifier matches records; it does not authenticate the source.
+* `observed_at` from a fresh complete read, between call and return on the
+  trusted supervisor's UTC clock, and an exclusive `expires_at` no later
+  than 30 seconds after the observation or the placement cutoff, whichever
+  is earlier. Never restamp cached evidence.
+* Five ordered `Worker` records. Verify each live lane, boot, zone, VM and
+  insertion operation, the exact running image and public contract, and
+  the delivered poll ID and busy bit of the preceding confirmed 204. Require
+  a current empty inventory, readiness, independent physical attestation
+  and a positive validation GPU check for each distinct machine. A generic
+  self-test exit code or a VM's RUNNING state alone does not establish this.
+
+Keep the independent veto in force through commit. No authenticated
+verifier or standing approval is included. Missing evidence, a stale read,
+loss of oversight, a short lease expiring during the final check or an
+ambiguous response must leave assignments held. Never construct verifier
+evidence from the Hub's own tracker or use the loopback fixture as authority.
 
 ## Offline acceptance
 

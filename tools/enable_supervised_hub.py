@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 from bmb_eval import enable_lanes, hub
 from tools import enable_cutover as cutover, enable_handoff as handoff
+from tools.enable_delivery_review import Reviewer
 from tools import enable_intake as intake, enable_once_flow as flow, enable_relay as relay
 
 _ATTEMPT = "enable_supervised_hub:v1"
@@ -108,6 +109,7 @@ class SupervisedHub:
         the independent reviewer still owns the one-use invitation.
         """
         _require(self._live() and self._attempted.acquire(blocking=False))
+        reviewer = read_wave if type(read_wave) is Reviewer else None
         stack = ExitStack()
         try:
             _require(type(window) is flow.Window and type(mail) is flow.ReleaseMail
@@ -121,6 +123,7 @@ class SupervisedHub:
 
             def check():
                 _require(self._live() and supervisor.current(window, zones) is True and self._live())
+                _require(reviewer is None or reviewer.live())
 
             def marker(db):
                 _require(db.execute("SELECT value FROM settings WHERE key=?",
@@ -154,6 +157,17 @@ class SupervisedHub:
             # Resolve all methods BEFORE entering standby. In particular, never
             # fall back to Hub-side guesses for poll delivery or GPU identity.
             owner = bind(change, "reserve retired frozen_plan review bind", local="current")
+            if reviewer is not None:
+                freeze = owner.frozen_plan
+
+                def frozen(raw, binding, ticket):
+                    # Never edit the provider's immutable plan. Reject a
+                    # different receiver BEFORE review, transfer or placement.
+                    config = freeze(raw, binding, ticket)
+                    reviewer.confirm(ticket, enable_lanes._loads(config))
+                    return config
+
+                owner.frozen_plan = frozen
             channel = bind(transport, "inventory observe wave_snapshot insert_wave")
             auth = bind(authority, "verify_current reserve_wave ready approve_export",
                         local="monitoring authenticate still_authorized approved_zones current wave_approved")
@@ -167,7 +181,7 @@ class SupervisedHub:
                 return records, zones
 
             owner.review = review
-            intake_auth = intake.IntakeAuthority(auth, self._observation,
+            intake_auth = intake.IntakeAuthority(auth, self._observation, reviewer=reviewer,
                                                  read_wave=guarded(read_wave, external=True))
 
             def verify(db):
@@ -232,4 +246,6 @@ class SupervisedHub:
             raise ValueError(_STOP) from None
         finally:
             self._observation.close()  # Ordinary requests continue after either outcome.
+            if reviewer is not None:
+                reviewer.close()
             stack.close()

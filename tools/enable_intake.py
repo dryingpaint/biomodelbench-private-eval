@@ -1,4 +1,4 @@
-"""Passive five-worker intake check for one supervised Enable release.
+"""Five-worker intake check for one supervised Enable release.
 
 Use on one threaded Hub, with the exact handler returned by make_handler.
 No client, probe, enrollment, hardware authority or activation. The untrusted
@@ -14,7 +14,7 @@ import threading
 import time
 from typing import NamedTuple
 
-from bmb_eval import enable_lanes as lanes, enable_once, enable_shared as e
+from bmb_eval import enable_delivery as delivery, enable_lanes as lanes, enable_once, enable_shared as e
 from tools import enable_handoff as handoff, enable_place_once as place
 
 
@@ -42,6 +42,7 @@ class Observation:
         self._invalid = threading.Event()
         self._binding = None
         self._attached = False
+        self._round = None
         self._pending = set()
         self._hellos = {}
         self._ids = set()
@@ -63,6 +64,7 @@ class Observation:
         with self._changed:
             self._invalid.set()
             self._binding = None
+            self._round = None
             self._hellos.clear()
             self._ids.clear()
             self._last.clear()
@@ -118,7 +120,7 @@ class Observation:
                 _check(i not in self._hellos or self._hellos[i][0] < seen)
                 self._confirmed.pop(i, None)
                 self._last.pop(i, None)
-                self._proof[i] = set()
+                self._proof[i] = {}
                 # The HELLO transaction has committed. Its client can already
                 # have received our response while this thread is descheduled
                 # after writing. Allow the GET, but no proof until BOTH reply
@@ -134,7 +136,7 @@ class Observation:
             self._pending.add((i, hello))
             return True
 
-    def _end_reply(self, route, seen, flags):
+    def _end_reply(self, route, seen, flags, headers=None):
         with self._changed:
             now = self._now()
             scope, _ = self._binding
@@ -147,11 +149,16 @@ class Observation:
                 # request on this same boot corroborates receipt of the prior
                 # response. Its own busy flag may differ if an upload arrived.
                 if i in self._last:
-                    self._confirmed[i] = self._last[i]
-                    self._proof[i].add(self._last[i])
+                    row = self._confirmed[i] = self._last[i]
+                    # Poll IDs are unique for the entire attempt. Record the
+                    # confirmation time and order, even on tied clock ticks.
+                    proof = self._proof[i]
+                    proof[row.poll] = (row, now, len(proof))
                 self._last[i] = handoff.Intake(
                     route.generation, route.config_sha256, scope.completion.receipt_sha256,
                     i, route.boot, route.poll, self._hellos[i][0], seen, now, 204, flags)
+            if self._round is not None and headers is not None:
+                self._round.settle(route, headers)
             self._pending.remove((i, route.poll is None))
             self._changed.notify_all()
 
@@ -169,6 +176,10 @@ class Observation:
             def send_header(self, keyword, value):
                 if self._marks is not None and keyword.lower() == lanes.BUSY.lower():
                     self._marks.append(value)
+                    if self._codes == [(204, True)] and self._lane.poll is not None:
+                        check = observer._offer(self._lane)
+                        if check is not None:
+                            super().send_header(delivery.CHECK, check)
                 return super().send_header(keyword, value)
 
             def _send(self, code, obj=None, body=None, ctype="application/json", *, lane_busy=None):
@@ -204,7 +215,8 @@ class Observation:
                 else:
                     try:
                         _check(self._codes == ([(204, True)] if hello is None else [(200, False)]))
-                        observer._end_reply(self._lane, self._seen_at, tuple(self._marks))
+                        args = (self.headers,) if observer._round is not None else ()
+                        observer._end_reply(self._lane, self._seen_at, tuple(self._marks), *args)
                     except Exception:
                         observer._fail()
                 finally:
@@ -219,6 +231,37 @@ class Observation:
                     return super()._lane_next(qs)
 
         return Observed
+
+    def _offer(self, route):
+        # Authenticated 204s only. No I/O or hardware verification
+        # under this lock. A bad exchange vetoes only the transition.
+        with self._changed:
+            if self._round is not None and not self._invalid.is_set():
+                try:
+                    return self._round.offer(route, self._now())
+                except Exception:
+                    self._fail()
+
+    def exchange(self, scope, fence, current, turn, until):
+        """Carry bounded opaque evidence on ordinary traffic. Never poll a VM."""
+        with self._changed:
+            _check(self._binding == (scope, fence) and self._round is None)
+            self._round = turn
+        try:
+            while True:
+                _check(current() is True)
+                with self._changed:
+                    delay = until - self._now()
+                    _check(delay > 0)
+                    if turn.complete() and self.polls(scope, fence) is not None:
+                        return
+                    self._changed.wait(min(delay, 0.25))
+        except BaseException:
+            self._fail()
+            raise
+        finally:
+            with self._changed:
+                self._round = None
 
     def polls(self, scope, fence):
         """Fresh prior polls or None if still awaiting first evidence."""
@@ -240,6 +283,32 @@ class Observation:
                     return
                 self._changed.wait(min(1, scope.ready_by - self._now()))
 
+    def resolve(self, scope, fence, floor, wave):
+        """Match the independent sample to confirmed polls, not a moving head.
+
+        Each lane may have advanced while the verifier was reading. Never
+        go behind the pre-read floor, cross a HELLO or count a poll only
+        corroborated after the sample. The original receipt clocks stand.
+        """
+        _check(type(wave) is Wave and type(wave.workers) is tuple and len(wave.workers) == 5
+               and type(wave.observed_at) in (int, float) and math.isfinite(wave.observed_at))
+        with self._changed:
+            _check(self._binding == (scope, fence) and not self._pending)
+            now = self._now()
+            rows = []
+            for i, worker in enumerate(wave.workers):
+                _check(type(worker) is Worker and type(worker.poll) is str
+                       and handoff.cut._valid_ticket(worker.poll))
+                proof = self._proof[i]
+                _check(floor[i].poll in proof and worker.poll in proof)
+                baseline, _, minimum = proof[floor[i].poll]
+                row, confirmed_at, order = proof[worker.poll]
+                _check(baseline == floor[i] and order >= minimum and confirmed_at <= wave.observed_at)
+                rows.append(row)
+            rows = tuple(rows)
+            handoff._intake(scope.request, scope.completion, rows, self._origin[0], now)
+            return rows
+
     def matches(self, scope, fence, rows):
         """Local veto for the final transaction. Never wait for external I/O."""
         if not self._changed.acquire(blocking=False):
@@ -248,7 +317,7 @@ class Observation:
             _check(self._binding == (scope, fence) and not self._pending)
             seen = handoff._intake(scope.request, scope.completion, rows,
                                    self._origin[0], self._now())
-            return all(self._hellos[i][0] == stamp and rows[i] in self._proof[i]
+            return all(self._hellos[i][0] == stamp and self._proof[i][rows[i].poll][0] == rows[i]
                        for i, stamp in enumerate(seen))
         except Exception:
             return False
@@ -309,7 +378,7 @@ def _match(wave, scope, fence, identities, rows, began, now):
 
 
 class IntakeAuthority:
-    """Add passive intake to the independently authorized wave, never grant it.
+    """Add intake checks to the independently authorized wave, never grant it.
 
     The existing authority confirms readiness and continuing consent through
     commit. The bounded read_wave() must independently verify the five physical
@@ -317,8 +386,13 @@ class IntakeAuthority:
     It receives no answers to echo. Hub data alone cannot do this.
     """
 
-    def __init__(self, authority, observation, *, read_wave):
+    def __init__(self, authority, observation, *, read_wave, reviewer=None):
+        from tools.enable_delivery_review import Reviewer
         _check(type(observation) is Observation and callable(read_wave))
+        if reviewer is None and type(read_wave) is Reviewer:
+            reviewer = read_wave
+        _check(reviewer is None or type(reviewer) is Reviewer)
+        self._reviewer = reviewer
         self._authority = authority
         self._observation = observation
         self._read_wave = read_wave
@@ -345,6 +419,8 @@ class IntakeAuthority:
         _check(all(len({row[j] for row in identities}) == 5 for j in (1, 2)))
         _check(self._authority.ready(scope, fence, identities) is True)
         self._observation.wait(scope, fence, self._authority.current)
+        if self._reviewer is not None:
+            self._reviewer.bind(self._observation, scope, fence, identities, self._authority.current)
         self._identities = identities
         return True
 
@@ -353,13 +429,15 @@ class IntakeAuthority:
         scope, fence = self._reserved
         _check(self._identities is not None and scope.request == request
                and scope.completion == completion and self._authority.current(scope, fence) is True)
-        rows = self._observation.polls(scope, fence)
-        _check(rows is not None)
+        floor = self._observation.polls(scope, fence)
+        _check(floor is not None)
         began = time.time()
         checked = int(began)
         try:
             wave = self._read_wave()
-            _match(wave, scope, fence, self._identities, rows, began, time.time())
+            returned = time.time()
+            rows = self._observation.resolve(scope, fence, floor, wave)
+            _match(wave, scope, fence, self._identities, rows, began, returned)
         except Exception:
             raise ValueError("Enable worker verification unconfirmed. Keep assignments held.") from None
         until = min(checked + 30, wave.expires_at)
@@ -378,6 +456,8 @@ class IntakeAuthority:
         return tuple(row._replace(valid_until=until) for row in rows)
 
     def still_authorized(self, request, completion, phase):
+        if self._reviewer is not None and not self._reviewer.live():
+            return False
         if self._authority.still_authorized(request, completion, phase) is not True:
             return False
         if phase != "ready":
